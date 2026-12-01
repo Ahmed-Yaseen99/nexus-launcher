@@ -1,0 +1,321 @@
+import { PadScrollHook, PadScrollLayer } from "../primitives.slint";
+import { KeyboardTextInput } from "../primitives.slint";
+import { CheckField } from "../primitives.slint";
+// Shared overlay layers (ui-inventory S-12): context/manage menu, modal dialog
+// shell, select picker, tooltip. Each layer is an explicit, anchored surface
+// with one hit target per control; none of them invents motion.
+
+import { ScrollView, TextEdit } from "std-widgets.slint";
+import { Tokens } from "../tokens.slint";
+import { PrimaryButton, SecondaryButton, Ring, Kind, Focus, Spinner, SelectControl } from "../primitives.slint";
+import { MenuItem, MenuEntry } from "../models.slint";
+
+// `game-context-menu` / manage menu: 215px, 5px padding, item hover #464b52.
+export component ContextMenu inherits Rectangle {
+    in property <[MenuItem]> items;
+    in property <length> menu-width: 215px;
+    in property <int> first-focus-id: 0;
+    callback picked(int);
+
+    width: menu-width;
+    height: 10px + items.length * 38px;
+    background: Tokens.menu-background;
+    border-width: 1px;
+    border-color: Tokens.menu-border;
+    border-radius: 5px;
+    clip: true;
+
+    VerticalLayout {
+        x: 5px;
+        y: 5px;
+        width: parent.width - 10px;
+        spacing: 0px;
+        for item[i] in root.items : row := Rectangle {
+            height: 38px;
+            horizontal-stretch: 1.0;
+            border-radius: 3px;
+            background: row-hit.has-hover && item.enabled ? #464b52 : transparent;
+            opacity: item.enabled ? 1.0 : 0.45;
+            Text {
+                x: 10px;
+                width: parent.width - 20px;
+                height: parent.height;
+                text: item.label;
+                color: item.danger ? #ffaaaa : Tokens.text;
+                font-size: 12px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            r := Ring { id: item.focus-id; radius: 3px; enabled: item.enabled; }
+            row-hit := TouchArea {
+                enabled: item.enabled;
+                clicked => { Focus.request(item.focus-id, Kind.MenuItem); root.picked(i); }
+            }
+        }
+    }
+}
+
+// `dialog-backdrop` + `game-dialog`: centred, own scrim, focus-trapped by the
+// controller (Escape and the cancel control both close).
+export component DialogShell inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in property <bool> scroll-detail: false;
+    in property <string> save-import-path;
+    in property <string> save-import-destination;
+    in property <string> save-import-note;
+    in property <bool> editable-detail: false;
+    in property <string> editor-note;
+    callback detail-edited(string);
+    in property <bool> log-style: false;
+    in property <string> cancel-label;
+    in property <string> confirm-label;
+    in property <string> danger-label;
+    in property <string> delete-hint;
+    in property <string> progress-note;
+    in property <string> delete-check-label;
+    in property <bool> delete-checked;
+    callback delete-toggled(bool);
+    in property <bool> show-cancel: true;
+    in property <bool> show-confirm: true;
+    in property <bool> show-danger: false;
+    in property <bool> confirm-enabled: true;
+    in property <bool> busy: false;
+    in property <bool> confirm-danger: false;
+    in property <int> cancel-id: 0;
+    in property <int> confirm-id: 0;
+    in property <int> danger-id: 0;
+    in property <int> field-id: 0;
+    in property <string> folder-label;
+    in property <bool> folder-enabled;
+    callback folder-opened;
+    callback cancelled;
+    callback confirmed;
+    callback danger;
+    callback field-edited(string);
+
+    // The backdrop is behind the dialog, never above its buttons.
+    background: #000000b3;
+    backdrop-hit := TouchArea {
+        x: 0px; y: 0px;
+        width: parent.width; height: parent.height;
+        enabled: root.show-cancel && !root.busy;
+        clicked => { root.cancelled(); }
+    }
+    dialog := Rectangle {
+        width: root.log-style ? min(1000px, root.width * 0.94) : min(root.width - 40px, root.delete-check-label != "" ? 630px : 520px);
+        height: min(root.height - 40px, root.scroll-detail ? min(root.height * 0.85, root.log-style ? 800px : 480px) : dialog-body.preferred-height + 52px);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        background: Tokens.dialog-background;
+        border-width: 1px;
+        border-color: Tokens.dialog-border;
+        border-radius: 6px;
+        clip: true;
+        TouchArea { }
+        dialog-body := VerticalLayout {
+            x: 26px;
+            width: parent.width - 52px;
+            y: 26px;
+            height: parent.height - 52px;
+            spacing: 14px;
+            Text { text: root.title; color: Tokens.text; font-size: 21px; font-weight: 650; wrap: word-wrap; }
+            if !root.scroll-detail && root.detail != "": Text { text: root.detail; color: Tokens.muted; font-size: 12px; wrap: word-wrap; }
+            if root.editable-detail: Text {text:root.editor-note;color:Tokens.muted;font-size:12px;wrap:word-wrap;}
+            if root.editable-detail: Rectangle {
+                height: min(520px,max(120px,root.height * 0.85 - 190px));
+                report-editor := TextEdit {
+                    width: parent.width; height: parent.height; text: root.detail;
+                    read-only: root.busy; wrap: word-wrap; font-family: Tokens.mono-family; font-size: 11px;
+                    private property <int> keyboard-attempt: Focus.keyboard-probe;
+                    changed keyboard-attempt => {
+                        if keyboard-attempt > 0 && self.has-focus && !root.busy {
+                            Focus.keyboard-offer(keyboard-attempt,8820,self.absolute-position.x,self.absolute-position.y,self.width,self.height,1);
+                        }
+                    }
+                    changed has-focus => { if self.has-focus { Focus.request(8820, Kind.Field); } else { Focus.keyboard-left(8820); } }
+                    edited(value) => { if !root.busy { root.detail-edited(value); } }
+                }
+                Ring { id: 8820; enabled: !root.busy; }
+            }
+            if root.scroll-detail && !root.editable-detail: Rectangle {
+                min-height: 0px; vertical-stretch: 1;
+                background: root.log-style ? #16191e : transparent;
+            detail-view := ScrollView {
+                PadScrollHook { layer: PadScrollLayer.dialog; advance(delta) => { detail-view.content-y = max(min(0px, detail-view.visible-height - detail-view.content-height), min(0px, detail-view.content-y - delta)); } }
+                width: parent.width; height: parent.height;
+                content-width: self.visible-width;
+                content-height: detail-copy.preferred-height;
+                detail-copy := TextInput {
+                    x: root.log-style ? 14px : 0px;
+                    width: detail-view.visible-width - (root.log-style ? 28px : 8px);
+                    height: self.preferred-height;
+                    text: root.detail; read-only: true; single-line: false;
+                    color: Tokens.muted;
+                    font-family: root.log-style ? Tokens.mono-family : Tokens.font-family;
+                    font-size: root.log-style ? 11px : 12px;
+                    wrap: word-wrap;
+                }
+            }
+            }
+            if root.save-import-path != "": Text { text: root.save-import-destination; color: Tokens.text; font-size: 12px; font-weight: 650; }
+            if root.save-import-path != "": Rectangle {
+                height: save-path.preferred-height + 22px;
+                background: #212829; border-width: 1px; border-color: #394348; border-radius: 6px;
+                save-path := Text {
+                    x: 12px; y: 11px; width: parent.width - 24px;
+                    text: root.save-import-path; color: Tokens.text; font-family: Tokens.mono-family;
+                    font-size: 12px; wrap: char-wrap;
+                }
+            }
+            if root.save-import-path != "": Text { text: root.save-import-note; color: Tokens.muted; font-size: 11px; wrap: word-wrap; }
+            if root.field-id != 0: Rectangle {
+                field := KeyboardTextInput {
+                    keyboard-id: root.field-id;
+                    x: 12px; width: parent.width - 24px;
+                    height: 44px;
+                    horizontal-stretch: 1.0;
+                    text: "";
+                    read-only: root.busy;
+                    single-line: true;
+                    color: Tokens.text;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    edited => { root.field-edited(self.text); }
+                }
+                height: 44px;
+                background: Tokens.input-background;
+                border-width: 1px;
+                border-color: Tokens.control-border;
+                border-radius: Tokens.control-radius;
+            }
+            if root.delete-check-label != "": CheckField {
+                label: root.delete-check-label; checked: root.delete-checked; enabled: !root.busy;
+                description: root.delete-hint;
+                focus-id: 8825; toggled(value) => { root.delete-toggled(value); }
+            }
+            if root.progress-note != "": Text { text: root.progress-note; color: Tokens.text; font-size: 12px; wrap: word-wrap; }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                if root.folder-label != "": SecondaryButton { label: root.folder-label; enabled: root.folder-enabled; focus-id: 8815; clicked => { root.folder-opened(); } }
+                // An invisible child still reserves layout width. Instantiate
+                // only buttons that belong to this dialog's action row.
+                if root.show-cancel: SecondaryButton { label: root.cancel-label; enabled: !root.busy; focus-id: root.cancel-id; clicked => { root.cancelled(); } }
+                if root.show-danger: SecondaryButton { label: root.danger-label; danger: true; enabled: !root.busy; focus-id: root.danger-id; clicked => { root.danger(); } }
+                if root.show-confirm && !root.confirm-danger: PrimaryButton { label: root.confirm-label; enabled: root.confirm-enabled; busy: root.busy; focus-id: root.confirm-id; clicked => { root.confirmed(); } }
+                if root.show-confirm && root.confirm-danger: SecondaryButton { label: root.confirm-label; enabled: root.confirm-enabled; busy: root.busy; danger: true; focus-id: root.confirm-id; clicked => { root.confirmed(); } }
+            }
+        }
+    }
+
+}
+
+// `gamepad-select-dialog`: 460px list of every option, current one pressed.
+export component SelectPicker inherits Rectangle {
+    in property <string> title;
+    in property <[MenuEntry]> options;
+    in property <string> cancel-label;
+    in property <int> cancel-id: 0;
+    in property <int> active-id;
+    callback navigate(string);
+    callback cancelled;
+    callback picked(string);
+
+    background: #000000aa;
+    TouchArea { clicked => { root.cancelled(); } }
+    keys := FocusScope {
+        width: 0px; height: 0px;
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape { root.cancelled(); }
+            else if event.text == Key.Return || event.text == Key.Space { root.navigate("accept"); }
+            else if event.text == Key.UpArrow { root.navigate("previous"); }
+            else if event.text == Key.DownArrow { root.navigate("next"); }
+            else if event.text == Key.Home { root.navigate("first"); }
+            else if event.text == Key.End { root.navigate("last"); }
+            else if event.text == Key.Tab { root.navigate(event.modifiers.shift ? "previous" : "next"); }
+            accept
+        }
+    }
+    dialog := Rectangle {
+        width: min(root.width - 48px, 460px);
+        height: min(610px, min(root.height - 48px, 120px + root.options.length * 45px));
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        background: #292d33;
+        border-width: 1px;
+        border-color: #636971;
+        border-radius: 6px;
+        clip: true;
+        TouchArea { }
+        Text { x: 18px; y: 18px; text: root.title; color: Tokens.text; font-size: 18px; font-weight: 650; }
+        list := ScrollView {
+            PadScrollHook { layer: PadScrollLayer.picker; advance(delta) => { list.content-y = max(min(0px, list.visible-height - list.content-height), min(0px, list.content-y - delta)); } }
+            x: 18px; y: 58px; width: parent.width - 36px; height: max(0px, cancel.y - self.y - 4px);
+            content-width: self.visible-width;
+            content-height: options-layout.preferred-height;
+            options-layout := VerticalLayout {
+                width: list.visible-width;
+                height: self.preferred-height;
+                spacing: 3px;
+                for option in root.options: row := Rectangle {
+                    property <bool> active-row: option.enabled && root.active-id == option.focus-id;
+                    property <bool> pending-reveal: active-row;
+                    changed active-row => { self.pending-reveal = self.active-row; }
+                    Timer {
+                        interval: 1ms;
+                        running: row.pending-reveal;
+                        triggered => {
+                            row.pending-reveal = false;
+                            if (row.active-row) {
+                                if (row.y + list.content-y < 0px) { list.content-y = -row.y; }
+                                else if (row.y + row.height + list.content-y > list.visible-height) {
+                                    list.content-y = max(list.visible-height - list.content-height, list.visible-height - row.y - row.height);
+                                }
+                            }
+                        }
+                    }
+                    height: option.enabled ? 42px : 27px;
+                    border-radius: 3px;
+                    background: !option.enabled ? transparent : option.checked ? #344b2c : (row-hit.has-hover ? #424a53 : #32373e);
+                    border-width: self.active-row ? 2px : option.enabled ? 1px : 0px;
+                    border-color: self.active-row ? Tokens.focus-ring : #59616a;
+                    Text { x: 12px; width: parent.width - 24px; height: parent.height; text: option.label; color: option.enabled ? Tokens.text : Tokens.muted; font-size: 13px; vertical-alignment: center; overflow: elide; }
+                    if option.enabled: Ring { id: option.focus-id; radius: 3px; }
+                    row-hit := TouchArea { enabled: option.enabled; clicked => { Focus.request(option.focus-id, Kind.MenuItem); root.picked(option.key); } }
+                }
+            }
+        }
+        cancel := SecondaryButton {
+            x: 18px; y: parent.height - self.height - 18px;
+            label: root.cancel-label; focus-id: root.cancel-id; clicked => { root.cancelled(); }
+        }
+        Rectangle {
+            visible: root.active-id == root.cancel-id;
+            x: cancel.x; y: cancel.y; width: cancel.width; height: cancel.height;
+            border-width: 2px; border-radius: Tokens.control-radius; border-color: Tokens.focus-ring;
+        }
+    }
+}
+
+// `nexus-tooltip`: 360px max, 7/10 padding, pointer-transparent.
+export component Tooltip inherits Rectangle {
+    in property <string> text;
+    visible: text != "";
+    width: min(360px, tooltip-text.preferred-width + 20px);
+    height: tooltip-text.preferred-height + 14px;
+    background: #20242a;
+    border-width: 1px;
+    border-color: #59616b;
+    border-radius: 4px;
+    tooltip-text := Text {
+        x: 10px;
+        y: 7px;
+        width: min(340px, parent.width - 20px);
+        text: root.text;
+        color: Tokens.text;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+}

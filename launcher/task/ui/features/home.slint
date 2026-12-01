@@ -1,0 +1,294 @@
+import { PadScrollHook, PadScrollLayer } from "../primitives.slint";
+// Home uses horizontal shelves, not a width-dependent grid of cropped heroes.
+import { Tokens } from "../tokens.slint";
+import { PrimaryButton, SecondaryButton, Ring, Kind, Focus, Spinner } from "../primitives.slint";
+import { GameArt } from "../components.slint";
+import { GameCard } from "../models.slint";
+
+component ShelfCard inherits Rectangle {
+    in property <GameCard> card;
+    in property <string> badge;
+    in property <bool> focus-eligible: true;
+    callback clicked;
+    callback hover(bool);
+    property <bool> hovered: hit.has-hover;
+    property <string> shown-badge: root.badge != "" ? root.badge : root.card.badge;
+    changed hovered => { root.hover(root.hovered); }
+    height: self.width + 80px;
+    background: transparent;
+    GameArt {
+        y: hit.has-hover ? 0px : 3px;
+        width: parent.width; height: parent.width;
+        source: root.card.art; loaded: root.card.loaded; fit: true;
+        border-radius: 7px; border-width: hit.has-hover ? 2px : 1px;
+        border-color: hit.has-hover ? #ffffffaa : #ffffff14;
+        animate y { duration: 120ms; }
+        if root.shown-badge != "": Rectangle {
+            x: 7px; y: parent.height - 26px;
+            width: badge-text.preferred-width + 14px; height: 20px;
+            border-radius: 3px; background: #101216e6;
+            badge-text := Text { x: 7px; height: parent.height; text: root.shown-badge; color: #ecf0ed; font-size: 10px; font-weight: 700; vertical-alignment: center; }
+        }
+    }
+    Text { y: parent.width + 14px; width: parent.width; height: 38px; text: root.card.title; color: Tokens.text; font-size: 14px; font-weight: 650; wrap: word-wrap; vertical-alignment: top; }
+    Text { y: parent.width + 57px; width: parent.width; height: 18px; text: root.card.subtitle; color: #a9aeb5; font-size: 12px; overflow: elide; }
+    Ring { y: 3px; width: parent.width; height: parent.width; id: root.card.focus-id; enabled: root.focus-eligible; radius: 7px; }
+    hit := TouchArea { clicked => { Focus.request(root.card.focus-id, Kind.Card); root.clicked(); } }
+}
+
+component Shelf inherits Rectangle {
+    in property <[GameCard]> cards;
+    in property <string> badge;
+    in property <int> arrow-id;
+    property <length> last-offset: min(0px, view.width - root.extent);
+    property <bool> overflows: root.last-offset < -1px;
+    property <bool> can-left: root.overflows && view.viewport-x < -1px;
+    property <bool> can-right: root.overflows && view.viewport-x > root.last-offset + 1px;
+    // A selected edge arrow keeps focus even when its last page is reached.
+    // Moving away hides the inactive arrow without picking an unrelated control.
+    property <bool> left-held: Focus.pad && Focus.focused == root.arrow-id;
+    property <bool> right-held: Focus.pad && Focus.focused == root.arrow-id + 1;
+    public function step-page(step: int) {
+        view.viewport-x = max(root.last-offset, min(0px, view.viewport-x - step * root.columns * root.stride));
+    }
+    public function reveal-card(index: int) {
+        let start = index * root.stride;
+        let end = start + root.card-width;
+        if start + view.viewport-x < -1px || end + view.viewport-x > view.width + 1px {
+            view.viewport-x = max(root.last-offset, min(0px, -Math.floor(index / root.columns) * root.columns * root.stride));
+        }
+    }
+    callback picked(string);
+    out property <int> columns: max(1, Math.floor((root.width - 84px) / 204px));
+    property <length> card-width: min(210px, (root.width - 104px - (columns - 1) * 20px) / columns);
+    property <length> stride: card-width + 20px;
+    out property <int> first: stride > 0px ? max(0, Math.floor(-view.viewport-x / stride)) : 0;
+    property <int> hot: -1;
+    property <bool> hovered: observer.has-hover || hot >= 0 || left-hit.has-hover || right-hit.has-hover;
+    property <length> extent: max(0px, cards.length * stride - 20px);
+    height: cards.length > 0 ? card-width + 84px : 0px;
+    background: transparent;
+    observer := TouchArea { }
+    view := Flickable {
+        x: (root.width - self.width) / 2; y: 0px; width: root.columns * root.stride - 20px; height: parent.height;
+        viewport-width: max(self.width, root.extent);
+        viewport-height: self.height;
+        interactive: true;
+        animate viewport-x { duration: Focus.pad ? 0ms : 210ms; easing: ease-out; }
+        for card[i] in root.cards: ShelfCard {
+            x: i * root.stride; y: 0px; width: root.card-width;
+            card: card; badge: root.badge;
+            // Offscreen cards must not consume a D-pad step or the A hit.
+            property <bool> selected-by-pad: Focus.pad && Focus.focused == card.focus-id;
+            focus-eligible: self.selected-by-pad || (self.x + view.viewport-x >= -1px && self.x + self.width + view.viewport-x <= view.width + 1px);
+            property <bool> reveal-pending: false;
+            changed selected-by-pad => { self.reveal-pending = self.selected-by-pad; }
+            Timer { interval: 1ms; running: parent.reveal-pending; triggered => {
+                parent.reveal-pending = false;
+                if (parent.selected-by-pad) { root.reveal-card(i); }
+            } }
+            clicked => { root.picked(card.key); }
+            hover(value) => { root.hot = value ? i : -1; }
+        }
+    }
+    left := Rectangle {
+        visible: root.can-left || root.left-held;
+        opacity: Focus.pad || root.hovered ? 1 : 0;
+        x: view.x - 52px; y: (root.card-width - self.height) / 2;
+        width: 44px; height: 58px; border-radius: 5px; background: #20242bef;
+        border-width: 1px; border-color: #ffffff38;
+        Image { source: @image-url("../../../assets/icons/chevron-left.svg"); x: 11px; y: 18px; width: 22px; height: 22px; opacity: root.can-left ? 1 : 0.45; }
+        Ring { id: root.arrow-id; enabled: left.visible && (Focus.pad || root.hovered); radius: 5px; }
+        left-hit := TouchArea { enabled: left.visible && (Focus.pad || root.hovered); clicked => {
+            Focus.request(root.arrow-id, Kind.Button);
+            if (root.can-left) { root.step-page(-1); }
+        } }
+    }
+    right := Rectangle {
+        visible: root.can-right || root.right-held;
+        opacity: Focus.pad || root.hovered ? 1 : 0;
+        x: view.x + view.width + 8px; y: (root.card-width - self.height) / 2;
+        width: 44px; height: 58px; border-radius: 5px; background: #20242bef;
+        border-width: 1px; border-color: #ffffff38;
+        Image { source: @image-url("../../../assets/icons/chevron-right.svg"); x: 11px; y: 18px; width: 22px; height: 22px; opacity: root.can-right ? 1 : 0.45; }
+        Ring { id: root.arrow-id + 1; enabled: right.visible && (Focus.pad || root.hovered); radius: 5px; }
+        right-hit := TouchArea { enabled: right.visible && (Focus.pad || root.hovered); clicked => {
+            Focus.request(root.arrow-id + 1, Kind.Button);
+            if (root.can-right) { root.step-page(1); }
+        } }
+    }
+}
+
+component SectionLink inherits Rectangle {
+    in property <string> label;
+    in property <int> focus-id;
+    callback clicked;
+    width: heading.preferred-width; height: 44px;
+    background: transparent;
+    heading := HorizontalLayout {
+        x: 0px; y: 0px; width: self.preferred-width; height: 44px; spacing: 14px; alignment: start;
+        Text { text: root.label; width: self.preferred-width; horizontal-stretch: 0; color: Tokens.text; font-size: 25px; font-weight: 650; vertical-alignment: center; }
+        Rectangle { width: 20px; height: 44px; horizontal-stretch: 0; background: transparent;
+            Image { x: 0px; y: 13px; width: 18px; height: 18px; source: @image-url("../../../assets/icons/chevron-right.svg"); opacity: hit.has-hover ? 1 : 0.65; }
+        }
+    }
+    Ring { id: root.focus-id; radius: 4px; }
+    hit := TouchArea { clicked => { Focus.request(root.focus-id, Kind.Button); root.clicked(); } }
+}
+
+export component HomePage inherits Rectangle {
+    callback shelf-window(int, int, int);
+    property <int> picks-first: picks-shelf.first;
+    property <int> pass-first: pass-shelf.first;
+    property <int> shelf-columns: picks-shelf.columns;
+    changed picks-first => { root.shelf-window(picks-first, pass-first, shelf-columns); }
+    changed pass-first => { root.shelf-window(picks-first, pass-first, shelf-columns); }
+    changed shelf-columns => { root.shelf-window(picks-first, pass-first, shelf-columns); }
+    init => { root.shelf-window(picks-first, pass-first, shelf-columns); }
+
+    in property <bool> has-featured: false;
+    in property <image> spotlight-art;
+    in property <bool> spotlight-art-loaded;
+    in property <GameCard> featured-card;
+    in property <string> overline;
+    in property <string> title;
+    in property <string> body;
+    in property <string> primary-label;
+    in property <string> primary-mode;
+    in property <bool> primary-enabled: true;
+    in property <bool> primary-busy: false;
+    in property <string> secondary-label;
+    in property <string> publisher-fallback;
+    in property <string> state-label;
+    in property <string> state-tone;
+    in property <bool> cloud-saves;
+    in property <string> cloud-label;
+    in property <[GameCard]> secondary;
+    in property <string> picks-title;
+    in property <bool> picks-busy;
+    in property <string> picks-note;
+    in property <string> recent-title;
+    in property <string> see-all;
+    in property <[GameCard]> recent;
+    in property <string> empty-title;
+    in property <string> empty-detail;
+    in property <string> empty-action;
+    in property <string> gamepass-title;
+    in property <string> gamepass-badge;
+    in property <string> gamepass-loading;
+    in property <string> gamepass-warning;
+    in property <string> gamepass-retry;
+    in property <string> gamepass-stale;
+    in property <[GameCard]> gamepass;
+    in property <bool> gamepass-busy: false;
+    in property <string> gamepass-error;
+    in property <bool> narrow: false;
+    in property <int> primary-id;
+    in property <int> secondary-button-id;
+    in property <int> see-all-id;
+    in property <int> empty-action-id;
+    in property <int> gamepass-retry-id;
+    in property <int> gamepass-more-id;
+    in property <int> picks-arrow-id;
+    in property <int> gamepass-arrow-id;
+    callback primary-clicked;
+    callback featured-opened;
+    callback library-clicked;
+    callback open-game(string);
+    callback see-all-clicked;
+    callback empty-action-clicked;
+    callback gamepass-retry-clicked;
+    callback gamepass-open(string);
+    callback store-clicked;
+    callback gamepass-all-clicked;
+    background: #101215;
+    clip: true;
+    if root.spotlight-art-loaded: Image { x: 0px; y: 0px; width: parent.width; height: parent.height; source: root.spotlight-art; image-fit: cover; opacity: 0.10; }
+    pad-page-view := Flickable {
+        PadScrollHook { layer: PadScrollLayer.page; advance(delta) => { pad-page-view.viewport-y = max(min(0px, pad-page-view.height - pad-page-view.viewport-height), min(0px, pad-page-view.viewport-y - delta)); } }
+        width: parent.width; height: parent.height;
+        viewport-width: self.width; viewport-height: content.preferred-height + 120px;
+        interactive: true;
+        content := VerticalLayout {
+            x: root.narrow ? 56px : 60px; y: 88px;
+            width: parent.width - (root.narrow ? 112px : 120px); spacing: 0px;
+            section := Rectangle {
+                height: tiles.y + tiles.height;
+                property <length> shelf-width: min(1240px, self.width);
+                property <length> left-inset: (self.width - self.shelf-width) / 2;
+                SectionLink { x: section.left-inset; y: 0px; label: root.recent-title; focus-id: root.see-all-id; clicked => { root.see-all-clicked(); } }
+                tiles := Rectangle {
+                    x: section.left-inset; y: 58px; width: section.shelf-width;
+                    height: root.has-featured ? min(420px, max(224px, self.width / 2.7)) : 150px;
+                    property <length> gap: 12px;
+                    property <length> lead-width: root.recent.length > 1 ? (self.width - self.gap) * 0.6667 : self.width;
+                    property <length> small-height: (self.height - self.gap) / 2;
+                    background: transparent;
+                    if root.has-featured: Rectangle {
+                        x: 0px; y: 0px;
+                        width: tiles.lead-width; height: parent.height;
+                        border-radius: 9px; background: #171b20; border-width: 1px; border-color: #ffffff1a; clip: true;
+                        GameArt { x: 0px; y: 0px; width: parent.width; height: parent.height; source: root.featured-card.art; loaded: root.featured-card.loaded; fit: root.featured-card.fit; background: #101418; }
+                        // A single gradient span avoids double-blending at rounded stop boundaries.
+                        Rectangle {
+                            x: 0px; y: parent.height * 0.38; width: parent.width; height: parent.height - self.y;
+                            background: @linear-gradient(0deg, #0a0c10ec, #0a0c1000);
+                        }
+                        Ring { id: root.secondary-button-id; radius: 9px; inset: true; }
+                        TouchArea { clicked => { Focus.request(root.secondary-button-id,Kind.Card); root.featured-opened(); } }
+                        VerticalLayout {
+                            x: 24px; y: 24px; width: parent.width - 48px; height: parent.height - 48px; spacing: 10px;
+                            Rectangle { vertical-stretch: 1.0; }
+                            Text { text: root.featured-card.subtitle; color: #c4ccd2; font-size: 12px; overflow: elide; }
+                             if root.cloud-saves: Text { text: root.cloud-label; color: #c4ccd2; font-size: 12px; overflow: elide; accessible-role: text; }
+                            Text { text: root.title; color: Tokens.text; font-size: 24px; font-weight: 700; overflow: elide; }
+                            HorizontalLayout { spacing: 12px; alignment: start;
+                                PrimaryButton { label: root.primary-label; focus-id: root.primary-id; has-icon: true; icon: root.primary-mode == "stop" ? @image-url("../../../assets/icons/x.svg") : @image-url("../../../assets/icons/play.svg"); enabled: root.primary-enabled; busy: root.primary-busy; clicked => { root.primary-clicked(); } }
+
+                            }
+                        }
+                    }
+                    // Additional tiles only represent actual recorded play history.
+                    for card[i] in root.recent: Rectangle {
+                        visible: root.has-featured && i > 0;
+                        x: tiles.lead-width + tiles.gap; y: (i - 1) * (tiles.small-height + tiles.gap);
+                        width: max(0px, parent.width - self.x); height: tiles.small-height;
+                        background: #161a20; border-radius: 8px; clip: true;
+                        GameArt { width: parent.width; height: parent.height; source: card.art; loaded: card.loaded; fit: card.fit; }
+                        Rectangle { x: 0px; y: parent.height * 0.55; width: parent.width; height: parent.height - self.y; background: @linear-gradient(0deg,#101215ed,transparent); }
+                        Text { x: 14px; y: parent.height - (card.subtitle == "" ? 35px : 50px); width: parent.width - 28px; height: 22px; text: card.title; color: Tokens.text; font-size: 14px; font-weight: 650; overflow: elide; }
+                        if card.subtitle != "": Text { x: 14px; y: parent.height - 26px; width: parent.width - 28px; height: 16px; text: card.subtitle; color: Tokens.muted; font-size: 11px; overflow: elide; }
+                        Ring { id: card.focus-id; enabled: parent.visible; radius: 8px; }
+                        TouchArea { clicked => { Focus.request(card.focus-id, Kind.Card); root.open-game(card.key); } }
+                    }
+                    if !root.has-featured: VerticalLayout {
+                        x: 4px; y: 16px; spacing: 12px;
+                        Text { text: root.empty-title; color: Tokens.text; font-size: 20px; font-weight: 600; }
+                        Text { text: root.empty-detail; color: #b2b8c0; font-size: 14px; }
+                        SecondaryButton { label: root.empty-action; focus-id: root.empty-action-id; clicked => { root.empty-action-clicked(); } }
+                    }
+                }
+            }
+            Rectangle { height: 32px; }
+            HorizontalLayout { height: 44px; spacing: 12px; alignment: start; Text { text: root.picks-title; color: Tokens.text; font-size: 25px; font-weight: 650; vertical-alignment: center; } if root.picks-busy: Spinner { spinner-size: 18px; } }
+            if root.picks-note != "": Text { height: 30px; text: root.picks-note; color: #afb5bc; font-size: 13px; overflow: elide; }
+            Rectangle { height: 12px; }
+            Rectangle { height: picks-shelf.height; background: transparent;
+                picks-shelf := Shelf { x: -52px; y: 0px; width: parent.width + 104px; cards: root.secondary; arrow-id: root.picks-arrow-id; picked(key) => { root.gamepass-open(key); } }
+            }
+            Rectangle { height: 30px; }
+            HorizontalLayout { height: 44px; spacing: 10px; alignment: start;
+                SectionLink { label: root.gamepass-title; focus-id: root.gamepass-more-id; clicked => { root.gamepass-all-clicked(); } }
+                if root.gamepass-busy: Spinner { spinner-size: 18px; }
+                if root.gamepass-stale != "": Text { text: root.gamepass-stale; color: Tokens.muted; font-size: 11px; vertical-alignment: center; }
+            }
+            if root.gamepass-error != "": HorizontalLayout { height: 48px; spacing: 14px; Text { text: root.gamepass-error; color: Tokens.amber; font-size: 13px; overflow: elide; } SecondaryButton { label: root.gamepass-retry; focus-id: root.gamepass-retry-id; clicked => { root.gamepass-retry-clicked(); } } }
+            Rectangle { height: 12px; }
+            Rectangle { height: pass-shelf.height; background: transparent;
+                pass-shelf := Shelf { x: -52px; y: 0px; width: parent.width + 104px; cards: root.gamepass; badge: root.gamepass-badge; arrow-id: root.gamepass-arrow-id; picked(key) => { root.gamepass-open(key); } }
+            }
+            if root.gamepass-warning != "": Text { height: 34px; text: root.gamepass-warning; color: #aeb4bb; font-size: 13px; }
+            Rectangle { height: 40px; }
+        }
+    }
+}

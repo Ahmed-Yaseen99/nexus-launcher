@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "sdkBaseVersion": "0.2.15",
+  "target": "linux-x86_64",
+  "receipts": {
+    "package": "e1145422a45810f478f37b219df4b823e37820437d85743270a103f9f9372b04",
+    "package/readonly-account": "84623f5040bb52006feb709fdd44bda9cdb58440d46babec556aa1c7a66126eb",
+    "signin-package": "ae0b929dc5c267e8f6e1bb5a05557ca88390c3c7e8ed78a1d06009056f1e0acd",
+    "reauth-package": "02e510660aba8c79e4257b7ca79989d45f6f208ff8a01daeab0b4c3578b94e39"
+  },
+  "roles": {
+    "backend-cli": {"path":"package/bin/xodus-cli","size":76107296,"sha256":"6e3cb8a3fe630434619d76cbf50d98321f0df159a2081b1a86d36a180f0fa771"},
+    "game-service": {"path":"package/bin/xodus-service","size":48633888,"sha256":"5993af0aec1a73ca63ac8c27a0aaf64d37ca2c3bc4996d86d0b3da26e93408c1"},
+    "account-reader": {"path":"package/readonly-account/bin/xodus-cli","size":42564208,"sha256":"4e9934161842f80b9b6960ff1f2996dfa2c68d3a86ebba302f2db040de9eef62"},
+    "sign-in": {"path":"signin-package/bin/xodus-cli","size":46669672,"sha256":"330ba11701d48b12aaa85e97b13093e3d9adb88a29206968bd78bf950ad7ab4b"},
+    "reauthentication": {"path":"reauth-package/bin/xodus-cli","size":75832760,"sha256":"8a1877215416e37a989e0c0c24177f93459119ac663d9d0a71a413c69f6d8e41"}
+  }
+}

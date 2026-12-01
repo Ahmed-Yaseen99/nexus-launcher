@@ -1,0 +1,405 @@
+//! Relocatable package paths. The development launcher keeps its original profile.
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+use crate::core::{beneath, directory, invalid};
+
+pub(crate) const APPIMAGE: bool = cfg!(feature = "appimage");
+const RUNNER_DATA_HOME: &str = "NEXUS_RUNNER_DATA_HOME";
+const RUNNER_LAYOUT: &str = "NEXUS_RUNNER_PROFILE_LAYOUT";
+static APP_PATHS: OnceLock<AppPaths> = OnceLock::new();
+
+struct AppPaths {
+    data_home: PathBuf,
+    layout: ProfileLayout,
+}
+
+#[derive(Clone, Copy)]
+enum ProfileLayout {
+    Standard,
+    InitialAppImage,
+}
+impl ProfileLayout {
+    fn directories(self) -> &'static [&'static str] {
+        match self {
+            Self::Standard => &["profile"],
+            Self::InitialAppImage => &["rust-profiles", "default", "service"],
+        }
+    }
+    fn path(self, root: &Path) -> PathBuf {
+        self.directories()
+            .iter()
+            .fold(root.to_owned(), |p, name| p.join(name))
+    }
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Standard => "profile",
+            Self::InitialAppImage => "initial-appimage",
+        }
+    }
+    fn open(self, mut parent: File, owner: u32, create: bool) -> io::Result<File> {
+        for name in self.directories() {
+            parent = private_dir(&parent, name.as_ref(), owner, create)?;
+        }
+        Ok(parent)
+    }
+}
+
+fn absolute(input: OsString) -> Option<PathBuf> {
+    let p = PathBuf::from(input);
+    (p.is_absolute()
+        && p.as_os_str().len() <= 2048
+        && p.to_str().is_some_and(|s| !s.chars().any(char::is_control))
+        && !p.components().any(|c| matches!(c, Component::ParentDir))
+        && p != Path::new("/"))
+    .then(|| p.components().collect())
+}
+
+fn data_home(xdg: Option<OsString>, home: Option<OsString>) -> io::Result<PathBuf> {
+    xdg.and_then(absolute)
+        .or_else(|| home.and_then(absolute).map(|p| p.join(".local/share")))
+        .ok_or_else(|| {
+            invalid(
+                "The user data directory is unavailable. Set HOME or an absolute XDG_DATA_HOME.",
+            )
+        })
+}
+
+// Resolve only the user-selected XDG ancestry (ordinary Fedora/Bazzite HOME
+// aliases are valid). Reopen it component-by-component with no-follow and
+// owner/mode checks before opening or creating any private Nexus descendant.
+fn normalize_data_home(path: &Path) -> io::Result<PathBuf> {
+    let mut ancestor = path;
+    let mut absent = Vec::new();
+    loop {
+        match fs::canonicalize(ancestor) {
+            Ok(mut resolved) => {
+                for part in absent.iter().rev() {
+                    resolved.push(part);
+                }
+                return absolute(resolved.into_os_string())
+                    .ok_or_else(|| invalid("Invalid resolved user data directory"));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // An existing dangling symlink is not a missing directory.
+                match fs::symlink_metadata(ancestor) {
+                    Ok(_) => return Err(e),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e),
+                }
+                absent.push(
+                    ancestor
+                        .file_name()
+                        .ok_or_else(|| invalid("Missing user data directory"))?,
+                );
+                ancestor = ancestor
+                    .parent()
+                    .ok_or_else(|| invalid("Missing user data directory"))?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+pub(crate) fn initialize(runner: bool) -> io::Result<()> {
+    if APPIMAGE {
+        // The Wine runner inherits a private SDK HOME, never the desktop HOME.
+        let path = if runner {
+            std::env::var_os(RUNNER_DATA_HOME)
+                .and_then(absolute)
+                .ok_or_else(|| invalid("The game session has no verified Nexus data directory"))?
+        } else {
+            data_home(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))?
+        };
+        let data_home = normalize_data_home(&path)?;
+        let layout = if runner {
+            // Keep the profile captured by the running game even if another
+            // image is started or the user changes their desktop environment.
+            match std::env::var(RUNNER_LAYOUT).as_deref() {
+                Ok("profile") => ProfileLayout::Standard,
+                Ok("initial-appimage") => ProfileLayout::InitialAppImage,
+                _ => return Err(invalid("The game session has no verified Nexus profile")),
+            }
+        } else {
+            let owner = fs::metadata("/proc/self")?.uid();
+            existing_layout(&data_home, owner)?
+        };
+        APP_PATHS
+            .set(AppPaths { data_home, layout })
+            .map_err(|_| invalid("The data directory is already selected"))?;
+    }
+    Ok(())
+}
+
+fn app_paths() -> &'static AppPaths {
+    APP_PATHS
+        .get()
+        .expect("initialize AppImage paths before dispatch")
+}
+
+fn selected_data_home() -> &'static Path {
+    &app_paths().data_home
+}
+
+pub(crate) fn forward_core(command: &mut Command) {
+    if APPIMAGE {
+        command.env("XDG_DATA_HOME", selected_data_home());
+        if let Ok(entry) = shortcut_entry() {
+            command.env("APPIMAGE", entry);
+        }
+    }
+}
+
+pub(crate) fn forward_runner(command: &mut Command) {
+    if APPIMAGE {
+        command
+            .env(RUNNER_DATA_HOME, selected_data_home())
+            .env(RUNNER_LAYOUT, app_paths().layout.tag());
+    }
+}
+
+pub(crate) fn profiles_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("private/rust-profiles")
+}
+
+pub(crate) fn instance_data_directory() -> io::Result<PathBuf> {
+    if APPIMAGE && !cfg!(test) {
+        return Ok(selected_data_home().join("nexus"));
+    }
+    profiles_root()
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| invalid("Missing native data directory"))
+}
+
+pub(crate) fn default_profile() -> PathBuf {
+    if APPIMAGE && !cfg!(test) {
+        app_paths().layout.path(&selected_data_home().join("nexus"))
+    } else {
+        profiles_root().join("default/service")
+    }
+}
+
+pub(crate) fn admit_profile(profile: &Path) -> io::Result<()> {
+    if APPIMAGE && !cfg!(test) && profile != default_profile() {
+        return Err(invalid(
+            "This AppImage uses the current user's Nexus profile",
+        ));
+    }
+    Ok(())
+}
+
+fn private_dir(
+    parent: &File,
+    leaf: &std::ffi::OsStr,
+    owner: u32,
+    create: bool,
+) -> io::Result<File> {
+    let path = beneath(parent).join(leaf);
+    let dir = match directory(&path) {
+        Ok(dir) => dir,
+        Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => parent.sync_all()?,
+                Err(race) if race.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(e),
+            }
+            directory(&path)?
+        }
+        Err(e) => return Err(e),
+    };
+    let m = dir.metadata()?;
+    if m.uid() != owner || m.mode() & 0o077 != 0 {
+        return Err(invalid(
+            "The Nexus data directory must be private and owned by the current user",
+        ));
+    }
+    Ok(dir)
+}
+
+fn app_data(data_home: &Path, owner: u32, create: bool) -> io::Result<File> {
+    let mut parent = directory(Path::new("/"))?;
+    for piece in data_home
+        .strip_prefix("/")
+        .map_err(|_| invalid("Invalid user data directory"))?
+        .components()
+    {
+        let Component::Normal(name) = piece else {
+            return Err(invalid("Invalid user data directory"));
+        };
+        let m = parent.metadata()?;
+        // Root-owned sticky temporary directories are safe to traverse, but
+        // never create a new XDG ancestor directly in them.
+        if (m.uid() != 0 && m.uid() != owner)
+            || (m.mode() & 0o022 != 0 && !(m.uid() == 0 && m.mode() & 0o1000 != 0))
+        {
+            return Err(invalid("Unsafe user data directory ancestry"));
+        }
+        parent = match directory(&beneath(&parent).join(name)) {
+            Err(e)
+                if create
+                    && e.kind() == io::ErrorKind::NotFound
+                    && m.uid() == owner
+                    && m.mode() & 0o022 == 0 =>
+            {
+                private_dir(&parent, name, owner, true)?
+            }
+            result => result?,
+        };
+    }
+    let m = parent.metadata()?;
+    if m.uid() != owner || m.mode() & 0o022 != 0 {
+        return Err(invalid("Unsafe user data directory"));
+    }
+    private_dir(&parent, "nexus".as_ref(), owner, create)
+}
+
+fn existing_layout(data_home: &Path, owner: u32) -> io::Result<ProfileLayout> {
+    let base = match app_data(data_home, owner, false) {
+        Ok(base) => base,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ProfileLayout::Standard),
+        Err(e) => return Err(e),
+    };
+    let exists = |layout: ProfileLayout| -> io::Result<bool> {
+        match layout.open(base.try_clone()?, owner, false) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    let current = exists(ProfileLayout::Standard)?;
+    let initial = exists(ProfileLayout::InitialAppImage)?;
+    match (current, initial) {
+        (true,true)=>Err(invalid("Two Nexus profiles were found. Neither was changed; keep a backup before choosing which one to use.")),
+        (false,true)=>Ok(ProfileLayout::InitialAppImage),
+        _=>Ok(ProfileLayout::Standard),
+    }
+}
+
+// Retention can run long after startup, while another image may have created
+// the other layout. Keep old runtime generations if the scope is now uncertain.
+pub(crate) fn check_retention_profile(profile: &Path, owner: u32) -> io::Result<()> {
+    let home = selected_data_home();
+    if existing_layout(home, owner)?.path(&home.join("nexus")) != profile {
+        return Err(invalid("The active Nexus profile layout changed"));
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare_instance(owner: u32) -> io::Result<()> {
+    if APPIMAGE && !cfg!(test) {
+        app_data(selected_data_home(), owner, true)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn open_profile(profile: &Path, owner: u32, create: bool) -> io::Result<File> {
+    admit_profile(profile)?;
+    let base = app_data(selected_data_home(), owner, create)?;
+    app_paths().layout.open(base, owner, create)
+}
+
+/// Only the default AppImage destination is created by the launcher.
+/// Never follow a symlink in the private Nexus subtree.
+pub(crate) fn default_runtime_path() -> Option<PathBuf> {
+    (APPIMAGE && !cfg!(test)).then(|| selected_data_home().join("nexus/runtimes"))
+}
+pub(crate) fn existing_default_runtime(owner: u32) -> Option<PathBuf> {
+    let path = default_runtime_path()?;
+    let parent = app_data(selected_data_home(), owner, false).ok()?;
+    private_dir(&parent, "runtimes".as_ref(), owner, false).ok()?;
+    Some(path)
+}
+pub(crate) fn ensure_default_runtime(owner: u32) -> io::Result<()> {
+    let parent = app_data(selected_data_home(), owner, true)?;
+    private_dir(&parent, "runtimes".as_ref(), owner, true).map(drop)
+}
+
+pub(crate) fn application_root() -> io::Result<PathBuf> {
+    if !APPIMAGE {
+        return Ok(Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .ok_or_else(|| invalid("Missing application root"))?
+            .into());
+    }
+    let exe = std::env::current_exe()?;
+    let bin = exe
+        .parent()
+        .ok_or_else(|| invalid("Invalid AppImage layout"))?;
+    let usr = bin
+        .parent()
+        .ok_or_else(|| invalid("Invalid AppImage layout"))?;
+    if exe.file_name() != Some("nexus".as_ref())
+        || bin.file_name() != Some("bin".as_ref())
+        || usr.file_name() != Some("usr".as_ref())
+    {
+        return Err(invalid("Invalid AppImage layout"));
+    }
+    Ok(usr
+        .parent()
+        .ok_or_else(|| invalid("Invalid AppImage layout"))?
+        .into())
+}
+
+/// Persistent user-selected image, not an executable under a temporary mount.
+pub(crate) fn shortcut_entry() -> io::Result<PathBuf> {
+    if !APPIMAGE {
+        return std::env::current_exe();
+    }
+    let bad =
+        || invalid("Save the Nexus AppImage to a permanent location before creating shortcuts");
+    let path = std::env::var_os("APPIMAGE")
+        .and_then(absolute)
+        .ok_or_else(bad)?
+        .canonicalize()?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(&path)?;
+    let m = file.metadata()?;
+    let owner = fs::metadata("/proc/self")?.uid();
+    if !m.is_file()
+        || (m.uid() != owner && m.uid() != 0)
+        || m.mode() & 0o022 != 0
+        || m.mode() & 0o111 == 0
+    {
+        return Err(bad());
+    }
+    let mut hdr = [0u8; 11];
+    file.read_exact(&mut hdr)?;
+    if &hdr[..4] != b"\x7fELF" || &hdr[8..] != b"AI\x02" {
+        return Err(bad());
+    }
+    absolute(path.into_os_string()).ok_or_else(bad)
+}
+
+pub(crate) fn shortcut_data_home() -> Option<&'static Path> {
+    APPIMAGE.then(selected_data_home)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn appimage_paths_follow_xdg_and_reject_traversal() {
+        let home = || Some("/home/test".into());
+        assert_eq!(
+            data_home(Some("/mnt/userdata".into()), home()).unwrap(),
+            Path::new("/mnt/userdata")
+        );
+        assert_eq!(
+            data_home(Some("relative".into()), home()).unwrap(),
+            Path::new("/home/test/.local/share")
+        );
+        assert_eq!(
+            data_home(Some("/home/test/../other".into()), home()).unwrap(),
+            Path::new("/home/test/.local/share")
+        );
+        assert!(data_home(None, None).is_err());
+    }
+}

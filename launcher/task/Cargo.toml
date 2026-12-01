@@ -1,0 +1,119 @@
+[package]
+name = "nexus-launcher"
+version = "0.6.0"
+edition = "2021"
+publish = false
+# Private accounts/games are runtime data, never build-script inputs or package files.
+exclude = ["private/**"]
+description = "Nexus Launcher"
+license = "MIT"
+
+[[bin]]
+name = "nexus"
+path = "src/main.rs"
+
+[features]
+appimage = []
+
+[dependencies]
+# Same pinned Slint and the same winit + software renderer features as the
+# accepted phase 1 proof; every dependency below is already in the shared
+# offline cache.
+slint = { version = "=1.18.1", default-features = false, features = [
+    "std",
+    "compat-1-2",
+    "backend-winit",
+    "renderer-software",
+    # Real winit window events (Focused/Occluded) for the pad activation gate.
+    # Re-exports the already-compiled winit 0.30; no extra dependency.
+    "unstable-winit-030",
+] }
+serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
+sha2 = "=0.10.9"
+# Already in the lock graph: compare the per-launch capability in constant time.
+subtle = "=2.6.1"
+# In-process XZ with a bounded decoder. Tar headers are parsed, never unpacked by the crate.
+lzma-rust2 = { version = "=0.25.0", default-features = false, features = ["std", "xz"] }
+tar = { version = "=0.4.46", default-features = false }
+# Preserve producer order only for the runtime manifest identity contract.
+serde = "=1.0.229"
+chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
+# Same locked ICU 2.4 family already used by the UI, compiled CLDR locale data.
+# Matches Intl.Locale canonicalization/likely subtags without a JS runtime.
+icu_locale = "=2.4.0"
+roxmltree = "=0.21.2"
+# Already locked and cached through Slint; bounded diagnostic redaction patterns.
+regex = "=1.13.2"
+tempfile = "=3.27.0"
+# PNG/JPEG (and the formats the software renderer can use) decoding for the
+# bounded cover/hero artwork cache. Runtime-decoded bytes are validated by
+# dimension and byte limits before upload.
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+# One maintained HTTP client for the bounded native artwork cache (rustls +
+# webpki roots, no system TLS). Transport/redirect/TLS details stay inside the
+# crate; this host owns the allowlist, byte caps, worker pool and cache policy.
+ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+# Real OS clipboard for the native platform port (cached 3.7.0; only the Linux
+# backends enter this build).
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+# Real gamepad input from /dev/input/event* through the maintained evdev crate
+# (documented API instead of hand-rolled ioctl offsets).
+evdev = { version = "0.13.2", default-features = false }
+# Safe fd operations for nonblocking reads and target-filesystem capacity.
+nix = { version = "0.29", default-features = false, features = ["fs", "signal", "process", "poll"] }
+# Existing locked winit dependencies: use the compositor's overlay layer directly.
+wayland-client = "=0.31.15"
+wayland-protocols-wlr = { version = "=0.3.12", features = ["client"] }
+# Already locked through winit. Guide uses the ordinary local X11 protocol,
+# with shaped input regions and monitor geometry but no global key grabs.
+x11rb = { version = "=0.13.2", default-features = false, features = ["shape", "randr", "res"] }
+# Already locked through winit; only interprets compositor-delivered overlay keys.
+xkbcommon-dl = "=0.4.2"
+# Maintained native file dialogs through the XDG desktop portal. `rfd` owns the
+# portal protocol; no GTK/WebKit/Electron and no C dbus headers.
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+# ahpd needs one explicit backend feature; `tokio` reuses the single runtime the
+# tray and rfd already share (default feature of ashpd is the same tokio path).
+ashpd = { version = "0.11", default-features = false, features = ["tokio"] }
+# The single async runtime shared by rfd's portal dialogs, the notification and
+# inhibit portals and ksni. Same tokio 1.54 already in the graph.
+tokio = { version = "1.54", default-features = false, features = ["rt", "time", "sync", "macros"] }
+# Already locked through the portal client; consume the portal's signal streams.
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
+# StatusNotifierItem tray, pure Rust (shares the single tokio/zbus stack above).
+ksni = { version = "0.3", default-features = false, features = ["blocking", "tokio"] }
+# zbus 5.19 is already in the tree via ureq; the `blocking` feature is used ONLY
+# for the session bus name query that distinguishes "cancel" from "no portal".
+zbus = { version = "5.19", default-features = false, features = ["blocking-api"] }
+# URL parsing for the artwork host allowlist (already a transitive dependency of
+# ureq; declared directly because this crate uses it).
+url = "2.5"
+# Optional installed GTK application chooser, loaded only in its own native helper.
+# libloading is already in the locked Slint dependency graph; no GTK is bundled.
+libloading = "=0.8.9"
+# Local Firefox BiDi and the fixed Xbox Party WSS endpoint. Reuse the existing
+# Rustls trust stack rather than a browser or a second TLS implementation.
+tungstenite = { version = "=0.28.0", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+# Already locked; decode WebDriver BiDi's opaque header ByteValue representation.
+base64 = "0.23"
+
+# Browser identity feasibility example only. These are already cached transitive dependencies.
+[dev-dependencies]
+lzma-rust2 = { version = "=0.25.0", default-features = false, features = ["std", "xz", "encoder"] }
+getrandom = "0.3"
+httparse = "1.10"
+x11rb = { version = "=0.13.2", default-features = false, features = ["xtest"] }
+
+[build-dependencies]
+serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
+slint-build = "=1.18.1"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 2
+debug = false

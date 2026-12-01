@@ -1,0 +1,44 @@
+//! Imported-content journals, isolated from native base installation receipts.
+//! Included by core_import_content after queue integration; no SDK work in projection.
+use super::*;
+use std::io::Read;
+const PREFIX:&str="rust-import-content-";
+fn name(id:&str)->io::Result<String>{if !slug(id){return Err(invalid("Invalid imported-content task"));}Ok(format!("{PREFIX}{id}.json"))}
+fn file(dir:&File,id:&str)->io::Result<File>{let f=OpenOptions::new().read(true).custom_flags(FLAGS).open(beneath(dir).join(name(id)?))?;let m=f.metadata()?;if !m.is_file()||m.uid()!=owner()?||m.nlink()!=1||m.mode()&0o077!=0||m.len()>32*1024||m.len()==0{return Err(invalid("Unsafe imported-content journal"));}Ok(f)}
+pub(super) fn read(dir:&File,id:&str)->io::Result<Value>{let mut bytes=Vec::new();file(dir,id)?.take(32*1024+1).read_to_end(&mut bytes)?;if bytes.len()>32*1024{return Err(invalid("Imported-content journal too large"));}let row:Value=serde_json::from_slice(&bytes).map_err(|_|invalid("Invalid imported-content journal"))?;if row["schema"]!=1||row["kind"]!="imported-content"||row["id"]!=id||!row["productId"].as_str().is_some_and(rights::product_id)||row["metadata"]["productId"]!=row["productId"]||!row["metadata"]["contentId"].as_str().is_some_and(crate::core_package_plan::content_id)||!row["market"].as_str().is_some_and(rights::market_code)||!matches!(row["state"].as_str(),Some("prepared"|"complete")){return Err(invalid("Invalid imported-content identity"));}Ok(row)}
+pub(super) fn version(dir:&File,id:&str)->io::Result<String>{let m=file(dir,id)?.metadata()?;Ok(format!("{}:{}:{}:{}:{}:{}:{}",m.dev(),m.ino(),m.ctime(),m.ctime_nsec(),m.mtime(),m.mtime_nsec(),m.len()))}
+pub(super) fn info(profile:&Path,id:&str)->io::Result<Value>{let dir=profile_directory(profile,owner()?)?;read(&dir,id)}
+struct Context{root:Dir,base:Dir,game:Value}
+fn context(profile:&Path,row:&Value,games:&[Value])->io::Result<Context>{
+ let game=games.iter().find(|game|game["id"]==row["game"]["id"]&&game["origin"]=="import"&&game["installState"]=="ready"&&signature(game)==row["game"]).cloned().ok_or_else(||invalid("The saved imported parent changed"))?;let (_,path)=crate::core_play::game_path(profile,&game)?;let base=Dir::open(&path)?;
+ let path=row["dataRoot"].as_str().map(Path::new).ok_or_else(||invalid("Missing recorded data root"))?;let data=Dir::open(path)?;let m=data.fd.metadata()?;if row["rootDevice"].as_u64()!=Some(m.dev())||row["rootInode"].as_u64()!=Some(m.ino())||game["importedRuntimeContext"]["dataRoot"].as_str().map(Path::new).ok_or_else(||invalid("Missing original data root"))?.canonicalize()?!=data.path{return Err(invalid("The imported content root changed"));}
+ let root=Dir::open(&data.path.join("content").join(content_key(game["id"].as_str().unwrap(),&base.path)))?;if root.path.starts_with(&base.path)||base.path.starts_with(&root.path){return Err(invalid("Imported content overlaps base game"));}Ok(Context{root,base,game})
+}
+fn candidate(context:&Context,row:&Value)->io::Result<(Dir,bool)>{
+ let id=row["id"].as_str().unwrap();let product=row["productId"].as_str().unwrap();let leaf=row["stage"].as_str().ok_or_else(||invalid("Missing owned content stage"))?;if leaf!=format!("stage-{id}")&&leaf!=product{return Err(invalid("Invalid saved content stage"));}
+ let open=|leaf:&str|->io::Result<Dir>{let dir=Dir::open(&context.root.path.join(leaf))?;let m=dir.fd.metadata()?;if row["device"].as_u64()!=Some(m.dev())||row["inode"].as_u64()!=Some(m.ino()){return Err(invalid("The owned content stage was replaced"));}Ok(dir)};
+ match open(leaf){Ok(dir)=>Ok((dir,leaf==product)),Err(e)if e.kind()==io::ErrorKind::NotFound&&leaf!=product=>Ok((open(product)?,true)),Err(e)=>Err(e)}
+}
+fn completed(context:&Context,dir:&Dir,row:&Value)->io::Result<()> {
+ let family=row["metadata"]["packageFamilyName"].as_str().ok_or_else(||invalid("Missing content family"))?;let proof=crate::core_content_files::verify(&context.base.fd,&dir.fd,owner()?,context.game["storeId"].as_str().unwrap(),row["productId"].as_str().unwrap(),family)?;
+ let f=OpenOptions::new().read(true).custom_flags(FLAGS).open(beneath(&dir.fd).join(".nexus-content-complete.json"))?;let m=f.metadata()?;if !m.is_file()||m.uid()!=owner()?||m.nlink()!=1||m.mode()&0o022!=0||m.len()>16384{return Err(invalid("Unsafe imported completion marker"));}let marker:Value=serde_json::from_reader(f.take(16385)).map_err(|_|invalid("Invalid imported completion marker"))?;
+ if marker["schema"]!=1||marker["productId"]!=row["productId"]||marker["contentId"]!=row["metadata"]["contentId"]||marker["parent"]!=context.game["storeId"]||marker["name"]!=proof["name"]||marker["version"]!=proof["version"]{return Err(invalid("Imported completion marker does not match admitted package"));}Ok(())
+}
+fn checkpoint(dir:&Dir)->bool{OpenOptions::new().read(true).custom_flags(FLAGS).open(beneath(&dir.fd).join(".nexus-streaming-v1.jsonl")).and_then(|f|f.metadata()).is_ok_and(|m|m.is_file()&&m.uid()==owner().unwrap_or(u32::MAX)&&m.nlink()==1&&m.mode()&0o022==0&&m.len()>0&&m.len()<=16*1024*1024)}
+pub(super) fn projection(profile:&Path,dir:&File,games:&[Value])->io::Result<Vec<Value>>{
+ let mut rows=Vec::new();for(i,entry)in fs::read_dir(beneath(dir))?.enumerate(){if i>=2048{return Err(invalid("Too many profile entries"));}let entry=entry?;let filename=entry.file_name();let Some(id)=filename.to_str().and_then(|s|s.strip_prefix(PREFIX)?.strip_suffix(".json"))else{continue};let row=read(dir,id)?;
+ let found=context(profile,&row,games).and_then(|context|{let(dir,committed)=candidate(&context,&row)?;let valid=completed(&context,&dir,&row).is_ok();let resume=if committed{valid}else{checkpoint(&dir)};Ok((dir.path,committed,valid,resume))});
+ let (path,committed,done,resume)=match found{Ok((path,published,valid,resume))=>(Some(path),published,row["state"]=="complete"&&published&&valid,resume),Err(_)=>(None,false,false,false)};
+ let recovery=!done&&resume;rows.push(json!({"id":id,"kind":"content","importedContent":true,"gameId":row["game"]["id"],"productId":row["productId"],"title":row["metadata"]["title"],"destination":path,"status":if done{"completed"}else if recovery{"paused"}else{"failed"},"downloadedBytes":row["bytes"].as_u64().unwrap_or(0),"committed":committed,"recovered":recovery,"canResumeRecovered":recovery,"error":if done{None}else if committed{Some("Content was published; verify the owned completion before retrying. No automatic rollback was performed.")}else if recovery{Some("Owned partial content was retained. Resume rechecks both licenses and the exact package.")}else{Some("The original content context or owned stage could not be verified.")}}));
+ }Ok(rows)
+}
+pub(super) fn folder(profile:&Path,id:&str)->io::Result<(PathBuf,File)>{let row=info(profile,id)?;let data=snapshot(profile)?;let context=context(profile,&row,data["games"].as_array().ok_or_else(||invalid("No game library"))?)?;let(dir,_)=candidate(&context,&row)?;dir.check()?;Ok((dir.path,dir.fd))}
+pub(crate) enum Recovery<'a>{Partial(Stage<'a>),Published(Stage<'a>)}
+pub(super) fn recover<'a>(prepared:&'a Prepared,id:&str)->io::Result<Recovery<'a>>{
+ if prepared.binding.global.is_none(){return Err(invalid("Recovery needs an owned shared-root reservation"));}prepared.fresh()?;let b=&prepared.binding;let row=read(&b.lease,id)?;
+ if row["game"]!=signature(&b.game)||row["market"]!=b.market||row["productId"]!=b.product||row["accountSha256"]!=format!("{:x}",Sha256::digest(prepared.account.as_bytes())){return Err(invalid("The saved content owner, parent or market changed"));}
+ for key in ["productId","contentId","packageFamilyName","parentProductId"]{if row["metadata"][key]!=prepared.metadata[key]{return Err(invalid("The saved content package changed. Partial bytes were retained."));}}
+ let context=context(&b.profile,&row,&[b.game.clone()])?;let(dir,published)=candidate(&context,&row)?;if published{completed(&context,&dir,&row)?;}else if !checkpoint(&dir){return Err(invalid("No valid owned SDK checkpoint is available"));}
+ let leaf=dir.path.file_name().and_then(|s|s.to_str()).ok_or_else(||invalid("Invalid content stage path"))?.to_owned();let stage=Stage{prepared,root:context.root,dir,id:id.into(),leaf,recovered:true,bytes:row["bytes"].as_u64()};Ok(if published{Recovery::Published(stage)}else{Recovery::Partial(stage)})
+}
+pub(super) fn reconcile(stage:Stage<'_>)->io::Result<Publication>{stage.prepared.fresh()?;stage.root.check()?;stage.dir.check()?;let row=read(&stage.prepared.binding.lease,&stage.id)?;let context=Context{root:Dir::open(&stage.root.path)?,base:Dir::open(&stage.prepared.binding.base.path)?,game:stage.prepared.binding.game.clone()};completed(&context,&stage.dir,&row)?;let sync=stage.root.fd.sync_all().and_then(|_|stage.save("complete",true));Ok(Publication{path:stage.dir.path.clone(),committed:true,durable:sync.is_ok(),error:sync.err().map(|e|e.to_string())})}

@@ -1,0 +1,565 @@
+//! Configured installation roots. Removing a location never removes its games.
+use crate::core::{beneath, directory, ensure_profile_directory, invalid};
+use nix::fcntl::OFlag;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
+
+const FILE: &str = ".nexus-game-libraries-v1.json";
+const LIMIT: u64 = 65536;
+const MAX: usize = 16;
+
+pub(crate) struct Location {
+    pub id: String,
+    pub path: PathBuf,
+    pub dir: File,
+}
+impl Location {
+    pub fn binding(&self) -> io::Result<Value> {
+        let m = self.dir.metadata()?;
+        Ok(json!({"id":self.id,"path":self.path,"device":m.dev(),"inode":m.ino()}))
+    }
+}
+fn id(path: &Path) -> String {
+    format!(
+        "library-{:x}",
+        Sha256::digest(path.as_os_str().as_encoded_bytes())
+    )
+}
+fn path(value: &Value) -> io::Result<PathBuf> {
+    let text = value
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control))
+        .ok_or_else(|| invalid("Invalid library folder"))?;
+    let p = PathBuf::from(text);
+    if !p.is_absolute()
+        || p == Path::new("/")
+        || text.split('/').any(|part| matches!(part,"."|".."))
+        || !p
+            .components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+    {
+        return Err(invalid("Choose an absolute library folder"));
+    }
+    let normalized: PathBuf = p.components().collect();
+    // Native directory pickers may return a trailing slash (or repeated
+    // separators). Normalize those without accepting dot/parent traversal.
+    Ok(normalized)
+}
+fn safe_external(p: &Path, profile: &Path) -> io::Result<()> {
+    let code = crate::app_paths::application_root()?;
+    let private = crate::app_paths::instance_data_directory()?;
+    if [code.as_path(), private.as_path(), profile]
+        .iter()
+        .any(|root| p.starts_with(root) || root.starts_with(p))
+    {
+        return Err(invalid(
+            "Choose a game folder separate from launcher files and account storage",
+        ));
+    }
+    Ok(())
+}
+fn open(p: &Path, owner: u32) -> io::Result<File> {
+    let mut dir = directory(Path::new("/"))?;
+    for c in p
+        .strip_prefix("/")
+        .map_err(|_| invalid("Invalid library folder"))?
+        .components()
+    {
+        let Component::Normal(name) = c else {
+            return Err(invalid("Invalid library folder"));
+        };
+        dir = directory(&beneath(&dir).join(name))?;
+    }
+    let m = dir.metadata()?;
+    if m.uid() != owner || m.mode() & 0o022 != 0 {
+        return Err(invalid(
+            "The library folder must be owned by you and not writable by other users",
+        ));
+    }
+    let actual = fs::metadata(p)?;
+    if (actual.dev(), actual.ino()) != (m.dev(), m.ino()) {
+        return Err(invalid("The library folder changed"));
+    }
+    Ok(dir)
+}
+fn empty() -> Value {
+    json!({"schema":1,"default":"default","libraries":[]})
+}
+fn load(dir: &File, owner: u32) -> io::Result<Value> {
+    let mut f = match OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+        .open(beneath(dir).join(FILE))
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(empty()),
+        Err(e) => return Err(e),
+    };
+    let m = f.metadata()?;
+    if !m.is_file()
+        || m.uid() != owner
+        || m.nlink() != 1
+        || m.mode() & 0o077 != 0
+        || m.len() > LIMIT
+    {
+        return Err(invalid("Unsafe game-library configuration"));
+    }
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut f)
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(invalid("Game-library configuration too large"));
+    }
+    let state: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| invalid("Invalid game-library configuration"))?;
+    let rows = state["libraries"]
+        .as_array()
+        .filter(|r| r.len() <= MAX)
+        .ok_or_else(|| invalid("Invalid game libraries"))?;
+    let mut ids = std::collections::HashSet::new();
+    for row in rows {
+        let p = path(&row["path"])?;
+        if row["id"] != id(&p)
+            || !ids.insert(id(&p))
+            || row["device"].as_u64().is_none()
+            || row["inode"].as_u64().is_none()
+        {
+            return Err(invalid("Invalid game-library identity"));
+        }
+    }
+    if state["schema"] != 1
+        || state.get("setupCompleted").is_some_and(|value|!value.is_boolean())
+        || !state["default"]
+            .as_str()
+            .is_some_and(|s| s == "default" || ids.contains(s))
+    {
+        return Err(invalid("Invalid default game library"));
+    }
+    Ok(state)
+}
+fn save(dir: &File, state: &Value) -> io::Result<()> {
+    let bytes = serde_json::to_vec(state).map_err(|_| invalid("Invalid game libraries"))?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(invalid("Too many game libraries"));
+    }
+    let mut f = tempfile::NamedTempFile::new_in(beneath(dir))?;
+    f.write_all(&bytes)?;
+    f.as_file().sync_all()?;
+    f.persist(beneath(dir).join(FILE)).map_err(|e| e.error)?;
+    dir.sync_all()
+}
+fn capacity(dir: &File) -> Value {
+    let Ok(s) = nix::sys::statvfs::fstatvfs(dir) else {
+        return json!({});
+    };
+    let unit = s.fragment_size() as u64;
+    let mut value = json!({});
+    for (key, blocks) in [
+        ("availableBytes", s.blocks_available() as u64),
+        ("totalBytes", s.blocks() as u64),
+    ] {
+        if let Some(n) = unit
+            .checked_mul(blocks)
+            .filter(|n| unit > 0 && *n < 1u64 << 53)
+        {
+            value[key] = n.into();
+        }
+    }
+    value
+}
+fn external(profile: &Path, row: &Value, owner: u32) -> io::Result<Location> {
+    let p = path(&row["path"])?;
+    safe_external(&p, profile)?;
+    if row["id"] != id(&p) {
+        return Err(invalid("Invalid library identity"));
+    }
+    let dir = open(&p, owner)?;
+    let m = dir.metadata()?;
+    if row["device"].as_u64() != Some(m.dev()) || row["inode"].as_u64() != Some(m.ino()) {
+        return Err(invalid(
+            "The library drive or folder changed; add it again explicitly",
+        ));
+    }
+    Ok(Location {
+        id: id(&p),
+        path: p,
+        dir,
+    })
+}
+pub(crate) fn selected(
+    profile: &Path,
+    lease: &File,
+    owner: u32,
+    key: &str,
+    create: bool,
+) -> io::Result<Location> {
+    if key == "default" {
+        let p = profile.join("Games");
+        if create {
+            match fs::DirBuilder::new()
+                .mode(0o700)
+                .create(beneath(lease).join("Games"))
+            {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(e),
+            }
+        }
+        let dir = directory(&beneath(lease).join("Games"))?;
+        let m = dir.metadata()?;
+        if m.uid() != owner || m.mode() & 0o077 != 0 {
+            return Err(invalid("Unsafe Games folder"));
+        }
+        Ok(Location {
+            id: "default".into(),
+            path: p,
+            dir,
+        })
+    } else {
+        let state = load(lease, owner)?;
+        let row = state["libraries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"].as_str() == Some(key))
+            .ok_or_else(|| invalid("The chosen library is no longer configured"))?;
+        external(profile, row, owner)
+    }
+}
+/// A receipt pins the original root even when its Settings entry was removed.
+pub(crate) fn recorded(
+    profile: &Path,
+    lease: &File,
+    owner: u32,
+    binding: &Value,
+) -> io::Result<Location> {
+    if binding.is_null() {
+        return selected(profile, lease, owner, "default", false);
+    }
+    let location = if binding["id"] == "default" {
+        selected(profile, lease, owner, "default", false)?
+    } else {
+        external(profile, binding, owner)?
+    };
+    let m = location.dir.metadata()?;
+    if binding["path"].as_str() != location.path.to_str()
+        || binding["device"].as_u64() != Some(m.dev())
+        || binding["inode"].as_u64() != Some(m.ino())
+    {
+        return Err(invalid("The saved library folder changed"));
+    }
+    Ok(location)
+}
+pub(crate) fn projection(profile:&Path,lease:Option<&File>,owner:u32)->io::Result<Value> {
+    projection_with_setup(profile,lease,owner).map(|(view,_)|view)
+}
+pub(crate) fn default_path(view:&Value)->Option<&str> {
+    view["locations"].as_array()?.iter().find(|row|row["id"]==view["defaultId"])?["path"].as_str()
+}
+pub(crate) fn projection_with_setup(profile:&Path,lease:Option<&File>,owner:u32)->io::Result<(Value,bool)> {
+    let state = match lease {
+        Some(d) => load(d, owner)?,
+        None => empty(),
+    };
+    let mut rows = vec![
+        json!({"id":"default","path":profile.join("Games"),"name":"Default library","default":state["default"]=="default","removable":false,"available":false}),
+    ];
+    if let Some(d) = lease {
+        match selected(profile, d, owner, "default", false) {
+            Ok(l) => {
+                rows[0]["available"] = true.into();
+                let stats = capacity(&l.dir);
+                for k in ["availableBytes", "totalBytes"] {
+                    if !stats[k].is_null() {
+                        rows[0][k] = stats[k].clone();
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                rows[0]["available"] = true.into();
+                let stats = capacity(d);
+                for k in ["availableBytes", "totalBytes"] {
+                    if !stats[k].is_null() {
+                        rows[0][k] = stats[k].clone();
+                    }
+                }
+            }
+            Err(_) => (),
+        }
+        for row in state["libraries"].as_array().unwrap() {
+            let p = path(&row["path"])?;
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Game library");
+            let mut item = json!({"id":row["id"],"path":p,"name":name,"default":row["id"]==state["default"],"removable":true,"available":false});
+            if let Ok(l) = external(profile, row, owner) {
+                item["available"] = true.into();
+                let stats = capacity(&l.dir);
+                for k in ["availableBytes", "totalBytes"] {
+                    if !stats[k].is_null() {
+                        item[k] = stats[k].clone();
+                    }
+                }
+            }
+            rows.push(item);
+        }
+    }
+    Ok((json!({"defaultId":state["default"],"locations":rows}),state["setupCompleted"]==true))
+}
+fn add_external(state:&mut Value,p:&Path,dir:&File)->io::Result<()> {
+    let rows=state["libraries"].as_array_mut().unwrap();
+    if rows.iter().any(|row|row["path"].as_str().is_some_and(|s|{
+        let other=Path::new(s);p.starts_with(other) || other.starts_with(p)
+    })) {return Err(invalid("This folder overlaps an existing game library"));}
+    if rows.len()>=MAX {return Err(invalid("Too many game libraries"));}
+    // Verify write access without changing the permissions of the chosen folder.
+    let probe=tempfile::NamedTempFile::new_in(beneath(dir))?;
+    probe.close()?;
+    let m=dir.metadata()?;
+    rows.push(json!({"id":id(p),"path":p,"device":m.dev(),"inode":m.ino()}));
+    Ok(())
+}
+
+pub(crate) struct SetupFolder {path:PathBuf,external:Option<File>}
+pub(crate) fn check_setup_folder(profile:&Path,raw:&str,owner:u32)->io::Result<SetupFolder> {
+    let path=path(&json!(raw))?;
+    let external=if path==profile.join("Games") {None} else {
+        safe_external(&path,profile)?;
+        Some(open(&path,owner).map_err(|_|invalid("Choose an existing game folder owned by you, without symlinks"))?)
+    };
+    Ok(SetupFolder{path,external})
+}
+/// Commit the initial default and first-run flag in the same atomic library record.
+/// No receipt or installed game location is changed by configuring a default.
+pub(crate) fn finish_setup(profile:&Path,lease:&File,owner:u32,folder:SetupFolder)->io::Result<()> {
+    let mut state=load(lease,owner)?;
+    if state["setupCompleted"]==true {return Err(invalid("Setup is already complete. Change the default in Settings."));}
+    let SetupFolder{path,external}=folder;
+    let default=if let Some(captured)=external {
+        let current=open(&path,owner)?.metadata()?;
+        let captured_info=captured.metadata()?;
+        if (current.dev(),current.ino())!=(captured_info.dev(),captured_info.ino()) {return Err(invalid("The selected game folder changed"));}
+        let key=id(&path);
+        if let Some(row)=state["libraries"].as_array().unwrap().iter().find(|row|row["id"]==key) {
+            if row["device"].as_u64()!=Some(current.dev()) || row["inode"].as_u64()!=Some(current.ino()) {
+                return Err(invalid("The selected game folder changed"));
+            }
+            tempfile::NamedTempFile::new_in(beneath(&captured))?.close()?;
+        } else {add_external(&mut state,&path,&captured)?;}
+        let current=open(&path,owner)?.metadata()?;
+        if (current.dev(),current.ino())!=(captured_info.dev(),captured_info.ino()) {return Err(invalid("The selected game folder changed"));}
+        key
+    } else {
+        match selected(profile,lease,owner,"default",false) {
+            Ok(_)=>(),Err(error) if error.kind()==io::ErrorKind::NotFound=>(),
+            Err(_)=>return Err(invalid("The default Games folder is unsafe")),
+        }
+        "default".to_owned()
+    };
+    state["default"]=default.into();state["setupCompleted"]=true.into();
+    save(lease,&state)
+}
+
+pub(crate) fn change(profile: &Path, method: &str, value: &str) -> io::Result<Value> {
+    let owner = fs::metadata("/proc/self")?.uid();
+    let lease = ensure_profile_directory(profile, owner)?;
+    lease
+        .try_lock()
+        .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "The launcher profile is busy"))?;
+    change_locked(profile, &lease, owner, method, value)
+}
+fn change_locked(
+    profile: &Path,
+    lease: &File,
+    owner: u32,
+    method: &str,
+    value: &str,
+) -> io::Result<Value> {
+    let mut state = load(lease, owner)?;
+    match method {
+        "add-game-library" => {
+            let p=path(&json!(value))?;
+            safe_external(&p,profile)?;
+            let folder=open(&p,owner)?;
+            add_external(&mut state,&p,&folder)?;
+        }
+        "set-default-game-library" => {
+            if value != "default"
+                && !state["libraries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["id"] == value)
+            {
+                return Err(invalid("Unknown game library"));
+            }
+            if value != "default" {
+                selected(profile, &lease, owner, value, false)?;
+            }
+            state["default"] = value.into();
+        }
+        "remove-game-library" => {
+            if value == "default" {
+                return Err(invalid("The built-in library cannot be removed"));
+            }
+            let rows = state["libraries"].as_array_mut().unwrap();
+            let n = rows.len();
+            rows.retain(|r| r["id"] != value);
+            if rows.len() == n {
+                return Err(invalid("Unknown game library"));
+            }
+            if state["default"] == value {
+                state["default"] = "default".into();
+            }
+        }
+        _ => return Err(invalid("Unknown game-library operation")),
+    }
+    save(lease, &state)?;
+    projection(profile, Some(lease), owner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_directory_picker_paths_normalize_without_allowing_traversal(){
+        assert_eq!(path(&json!("/mnt/data/LibraryNexus/" )).unwrap(),Path::new("/mnt/data/LibraryNexus"));
+        assert_eq!(path(&json!("/mnt/data//LibraryNexus//")).unwrap(),Path::new("/mnt/data/LibraryNexus"));
+        for dirty in ["/mnt/data/../LibraryNexus/","/mnt/data/./LibraryNexus/","/","relative/"]{assert!(path(&json!(dirty)).is_err());}
+    }
+    #[test]
+    fn locations_persist_and_removal_preserves_files_and_recovery_binding() {
+        let profile = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let lease = File::open(profile.path()).unwrap();
+        let owner = lease.metadata().unwrap().uid();
+        let key = id(library.path());
+        let data = change_locked(
+            profile.path(),
+            &lease,
+            owner,
+            "add-game-library",
+            library.path().to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(data["locations"].as_array().unwrap().len(), 2);
+        change_locked(
+            profile.path(),
+            &lease,
+            owner,
+            "set-default-game-library",
+            &key,
+        )
+        .unwrap();
+        assert_eq!(load(&lease, owner).unwrap()["default"], key);
+        let root = selected(profile.path(), &lease, owner, &key, false).unwrap();
+        let binding = root.binding().unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(library.path().join("fixture-stage"))
+            .unwrap();
+        fs::write(
+            library.path().join("fixture-stage/keep.sav"),
+            b"unchanged fixture",
+        )
+        .unwrap();
+        let offer = "AAA000000001";
+        let cid = "12345678-1234-abcd-9876-123456789abc";
+        let receipt = crate::core_install_state::Receipt::begin_in(
+            &lease,
+            owner,
+            "fixture-stage",
+            offer,
+            offer,
+            cid,
+            "CZ",
+            "Fixture",
+            binding.clone(),
+        )
+        .unwrap();
+        drop(receipt);
+        change_locked(profile.path(), &lease, owner, "remove-game-library", &key).unwrap();
+        assert_eq!(load(&lease, owner).unwrap()["default"], "default");
+        assert!(selected(profile.path(), &lease, owner, &key, false).is_err());
+        assert!(recorded(profile.path(), &lease, owner, &binding).is_ok());
+        assert!(crate::core_install_state::Receipt::recover(
+            &lease,
+            owner,
+            "fixture-stage",
+            offer,
+            offer,
+            cid,
+            "CZ"
+        )
+        .is_ok());
+        assert_eq!(
+            fs::read(library.path().join("fixture-stage/keep.sav")).unwrap(),
+            b"unchanged fixture"
+        );
+        assert!(!profile.path().join("Games").exists());
+    }
+    #[test]
+    fn libraries_reject_symlinks_overlaps_and_replaced_roots() {
+        use std::os::unix::fs::symlink;
+        let profile = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let lease = File::open(profile.path()).unwrap();
+        let owner = lease.metadata().unwrap().uid();
+        let game = parent.path().join("library");
+        fs::create_dir(&game).unwrap();
+        let alias = parent.path().join("alias");
+        symlink(&game, &alias).unwrap();
+        assert!(change_locked(
+            profile.path(),
+            &lease,
+            owner,
+            "add-game-library",
+            alias.to_str().unwrap()
+        )
+        .is_err());
+        assert!(change_locked(
+            profile.path(),
+            &lease,
+            owner,
+            "add-game-library",
+            profile.path().to_str().unwrap()
+        )
+        .is_err());
+        change_locked(
+            profile.path(),
+            &lease,
+            owner,
+            "add-game-library",
+            game.to_str().unwrap(),
+        )
+        .unwrap();
+        assert!(change_locked(
+            profile.path(),
+            &lease,
+            owner,
+            "add-game-library",
+            game.to_str().unwrap()
+        )
+        .is_err());
+        let key = id(&game);
+        let binding = selected(profile.path(), &lease, owner, &key, false)
+            .unwrap()
+            .binding()
+            .unwrap();
+        fs::rename(&game, parent.path().join("original-library")).unwrap();
+        fs::create_dir(&game).unwrap();
+        assert!(selected(profile.path(), &lease, owner, &key, false).is_err());
+        assert!(recorded(profile.path(), &lease, owner, &binding).is_err());
+        assert!(
+            !projection(profile.path(), Some(&lease), owner).unwrap()["locations"][1]["available"]
+                .as_bool()
+                .unwrap()
+        );
+    }
+}

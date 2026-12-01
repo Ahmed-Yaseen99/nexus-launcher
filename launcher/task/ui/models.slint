@@ -1,0 +1,391 @@
+// Shared view-model structs passed from Rust to Slint. Every string is already
+// localized/derived in Rust from a real snapshot or API result; these structs
+// carry no logic.
+
+export struct GameArtDto {
+    source: image,
+    // "cover" (object-fit: cover) or "contain" (local installation logo).
+    fit: bool,
+    loaded: bool,
+}
+
+export struct InstallContentRow {
+    content-id: string,
+    title: string,
+    detail: string,
+    checked: bool,
+    enabled: bool,
+}
+
+export struct LibraryLocationRow {
+    id: string,
+    name: string,
+    path: string,
+    capacity: string,
+    is-default: bool,
+    available: bool,
+    removable: bool,
+    default-focus-id: int,
+    remove-focus-id: int,
+}
+
+export struct NavRow {
+    key: string,
+    label: string,
+    active: bool,
+    focus-id: int,
+}
+
+export struct RecentRow {
+    id: string,
+    title: string,
+    detail: string,
+    art: image,
+    loaded: bool,
+    focus-id: int,
+}
+
+// One typed row model per surface. Every list in the UI is a model of these
+// structs; a Window property references each struct so generators and readers
+// see a single stable shape (id, image, focus id, state).
+export struct GameCard {
+    key: string,
+    title: string,
+    subtitle: string,
+    line3: string,
+    art: image,
+    loaded: bool,
+    fit: bool,
+    badge: string,
+    badge-tone: string,
+    status: string,
+    status-tone: string,
+    action: string,
+    action-enabled: bool,
+    busy: bool,
+    focus-id: int,
+    action-id: int,
+    menu-id: int,
+    // true for account products that are not installed yet.
+    product: bool,
+}
+
+export struct CatalogCard {
+    product-id: string,
+    title: string,
+    publisher: string,
+    price: string,
+    support: string,
+    support-tone: string,
+    art: image,
+    loaded: bool,
+    action: string,
+    action-enabled: bool,
+    install-action: bool,
+    busy: bool,
+    verify: bool,
+    focus-id: int,
+    action-id: int,
+}
+
+export struct FeaturedTile {
+    product-id: string,
+    title: string,
+    subtitle: string,
+    art: image,
+    loaded: bool,
+    focus-id: int,
+}
+
+export struct RuntimeFamilyRow {
+    id: string,
+    title: string,
+    detail: string,
+    status: string,
+    tone: string,
+    install-label: string,
+    install-enabled: bool,
+}
+
+export struct QueuePreviewRow {
+    title: string,
+    detail: string,
+    marker: string,
+    progress: float,
+    indeterminate: bool,
+    cover: image,
+    cover-loaded: bool,
+}
+
+export struct DownloadRow {
+    id: string,
+    heading: string,
+    detail: string,
+    percent: string,
+    progress: float,
+    indeterminate: bool,
+    state: string,
+    status: string,
+    cover: image,
+    cover-loaded: bool,
+    log: string,
+    log-label: string,
+    expanded: bool,
+    error: string,
+    show-pause: bool,
+    pause-enabled: bool,
+    pause-busy: bool,
+    paused: bool,
+    pause-label: string,
+    show-cancel: bool,
+    cancel-busy: bool,
+    show-retry: bool,
+    retry-enabled: bool,
+    retry-label: string,
+    show-remove: bool,
+    busy: bool,
+    pause-id: int,
+    cancel-id: int,
+    retry-id: int,
+    log-id: int,
+    show-folder: bool,
+    folder-enabled: bool,
+    folder-id: int,
+    remove-id: int,
+}
+
+export struct MenuItem {
+    label: string,
+    enabled: bool,
+    danger: bool,
+    focus-id: int,
+}
+
+export struct MenuEntry {
+    key: string,
+    label: string,
+    detail: string,
+    checked: bool,
+    enabled: bool,
+    focus-id: int,
+}
+
+export struct Notice {
+    kind: string,
+    key: string,
+    target: string,
+    title: string,
+    detail: string,
+    unread: bool,
+    focus-id: int,
+}
+
+export struct SettingRow {
+    key: string,
+    label: string,
+    detail: string,
+    value: string,
+    action: string,
+    enabled: bool,
+    tone: string,
+    busy: bool,
+}
+
+export struct ButtonRow {
+    key: string,
+    label: string,
+    kind: string, // primary | secondary | danger
+    enabled: bool,
+    busy: bool,
+    tooltip: string,
+    focus-id: int,
+}
+
+export struct FieldRow {
+    key: string,
+    label: string,
+    value: string,
+    placeholder: string,
+    hint: string,
+    kind: string, // text | number | path
+    invalid: bool,
+    focus-id: int,
+    browse-id: int,
+}
+
+export struct ToggleRow {
+    key: string,
+    label: string,
+    detail: string,
+    checked: bool,
+    enabled: bool,
+    as-switch: bool,
+    focus-id: int,
+}
+
+export struct ChoiceRow {
+    key: string,
+    label: string,
+    detail: string,
+    checked: bool,
+    enabled: bool,
+    focus-id: int,
+}
+
+export struct FactRow {
+    label: string,
+    value: string,
+}
+
+export struct TagRow {
+    label: string,
+}
+
+// One grid row of catalog cards: `cards` has at most `columns` entries; empty
+// slots are simply absent, so a row never renders a phantom card.
+export struct CatalogRow {
+    index: int,
+    cards: [CatalogCard],
+}
+
+export struct LibraryRow {
+    index: int,
+    cards: [GameCard],
+}
+
+// One DLC/content row (`GameContentItem`): access + status + per-status action.
+export struct ContentItem {
+    product-id: string,
+    title: string,
+    status: string,
+    detail: string,
+    action: string,
+    action-enabled: bool,
+}
+
+export struct AchievementRow {
+    key: string,
+    name: string,
+    description: string,
+    points: string,
+    state: string,
+    icon: image,
+    icon-loaded: bool,
+    progress: float,
+    show-progress: bool,
+    secret: bool,
+    focus-id: int,
+}
+
+export struct GalleryThumb {
+    index: int,
+    art: image,
+    loaded: bool,
+    focus-id: int,
+}
+
+export struct SocialPerson {
+    xuid: string,
+    gamertag: string,
+    suffix: string,
+    presence: string,
+    online: bool,
+    avatar: image,
+    avatar-loaded: bool,
+    reason: string,
+    focus-id: int,
+    menu-id: int,
+}
+
+export struct SocialConversation {
+    id: string,
+    gamertag: string,
+    preview: string,
+    unread: bool,
+    avatar: image,
+    avatar-loaded: bool,
+    enabled: bool,
+    focus-id: int,
+}
+
+export struct SocialMessage {
+    id: string,
+    text: string,
+    time: string,
+    mine: bool,
+    filtered: bool,
+}
+
+export struct AvatarDto {
+    art: image,
+    loaded: bool,
+    initial: string,
+}
+
+export struct SocialTab {
+    key: string,
+    label: string,
+    selected: bool,
+    focus-id: int,
+}
+
+export struct PartyAction {
+    key: string,
+    label: string,
+    enabled: bool,
+    focus-id: int,
+    member-name: string,
+    member-detail: string,
+}
+
+export struct PartyMember {
+    xuid: string,
+    gamertag: string,
+    role: string,
+    muted: bool,
+    // True for the signed-in player (named `self` in the source; `is-self`
+    // avoids the reserved identifier).
+    is-self: bool,
+    focus-id: int,
+}
+
+export struct InviteRow {
+    id: string,
+    title: string,
+    detail: string,
+    action: string,
+    expired: bool,
+    focus-id: int,
+}
+
+export struct RuntimeInviteRow {
+    id: string,
+    title: string,
+    detail: string,
+    focus-id: int,
+    enabled: bool,
+}
+
+export struct RuntimePickerRow {
+    id: string, title: string, phase: string, choosing: bool, enabled: bool,
+    can-choose: bool, can-send: bool, recipient: string, send-label: string,
+    select-id: int, send-id: int, cancel-id: int,
+}
+
+export struct ProfileCount {
+    label: string,
+    value: string,
+}
+
+export struct ProfileGame {
+    title: string,
+    detail: string,
+    art: image,
+    loaded: bool,
+}
+
+export struct WizardStep {
+    key: string,
+    title: string,
+    detail: string,
+}

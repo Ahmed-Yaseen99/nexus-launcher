@@ -1,0 +1,287 @@
+import { PadScrollHook, PadScrollLayer } from "../primitives.slint";
+// Store (ui-inventory S-04): page header with the Microsoft Store source dot,
+// three artwork-only featured tiles, the paged product grid with support badge,
+// price line and install/Store-page action, and the search results feed.
+
+import { Tokens } from "../tokens.slint";
+import { PrimaryButton, SecondaryButton, CatalogAction, Ring, Kind, Focus, Spinner } from "../primitives.slint";
+import { GameArt } from "../components.slint";
+import { CatalogCard, CatalogRow } from "../models.slint";
+
+// `StoreProductCard`: poster, PC/?/Unsupported badge, title, publisher, price
+// line and the action button (Store page, or licensed Install).
+export component StoreCard inherits Rectangle {
+    in property <CatalogCard> card;
+    in property <bool> hovered: hit.has-hover;
+    callback opened;
+    callback action;
+
+    background: Tokens.card-background;
+    border-width: 1px;
+    border-color: hovered || (card.focus-id > 0 && Focus.focused == card.focus-id) ? #50555b : Tokens.card-border;
+    border-radius: Tokens.card-radius;
+    height: root.width - 2px + 120px;
+    clip: true;
+    horizontal-stretch: 1.0;
+    vertical-stretch: 0.0;
+
+    GameArt { x: 1px; y: 1px; width: parent.width - 2px; height: parent.width - 2px; source: card.art; loaded: card.loaded; }
+    Rectangle {
+        visible: card.support != "";
+        x: 9px; y: 9px; width: card.support == "PC" ? 26px : 80px; height: 18px;
+        background: #0f1113e6;
+        border-width: 1px;
+        border-color: #ffffff2e;
+        Text { x: 0px; width: parent.width; height: parent.height; text: card.support; color: card.support-tone == "ok" ? #b6d5a5 : #e4ad67; font-size: 8px; font-weight: 800; horizontal-alignment: center; vertical-alignment: center; }
+    }
+    VerticalLayout {
+        x: 11px;
+        width: parent.width - 22px;
+        y: root.width + 11px;
+        height: 56px;
+        spacing: 4px;
+        Text { text: card.title; color: Tokens.text; font-size: 13px; font-weight: 650; overflow: elide; }
+        Text { text: card.publisher; color: #9da2a8; font-size: 10px; overflow: elide; }
+        Text { text: card.price; color: #c6c9cc; font-size: 10px; overflow: elide; }
+    }
+    CatalogAction {
+        x: 10px;
+        y: root.width + 74px;
+        width: parent.width - 20px;
+        label: root.card.action;
+        icon: @image-url("../../../assets/icons/download.svg");
+        has-icon: root.card.install-action;
+        enabled: root.card.action-enabled;
+        busy: root.card.busy;
+        focus-id: root.card.action-id;
+        clicked => { root.action(); }
+    }
+    cring := Ring { id: card.focus-id; radius: Tokens.card-radius; }
+    hit := TouchArea {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: root.width + 70px;
+        clicked => { Focus.request(card.focus-id, Kind.Card); root.opened(); }
+    }
+}
+
+// `featured-tile`: artwork-only tile with a bottom scrim and title/publisher.
+export component FeaturedTile inherits Rectangle {
+    in property <string> product-id;
+    in property <string> title;
+    in property <string> subtitle;
+    in property <image> art;
+    in property <bool> art-loaded;
+    in property <int> focus-id: 0;
+    in property <length> tile-height: 240px;
+    callback opened;
+
+    height: root.tile-height;
+    horizontal-stretch: 1.0;
+    background: #31353d;
+    border-width: 1px;
+    border-color: hovered ? #a4aab2 : #ffffff1f;
+    border-radius: 7px;
+    clip: true;
+    property <bool> hovered: hit.has-hover;
+
+    GameArt { x: 0px; y: 0px; width: parent.width; height: parent.height; source: root.art; loaded: root.art-loaded; }
+    Rectangle {
+        x: 0px;
+        y: parent.height * 0.25;
+        width: parent.width;
+        height: parent.height * 0.75;
+        background: @linear-gradient(180deg, #080a0d00 0%, #080a0de6 100%);
+    }
+    VerticalLayout {
+        x: 18px;
+        width: parent.width - 36px;
+        y: parent.height - 16px - self.height;
+        height: self.preferred-height;
+        spacing: 5px;
+        Text { text: root.title; color: #ffffff; font-size: 19px; font-weight: 700; wrap: word-wrap; }
+        Text { text: root.subtitle; color: #e1e3e6; font-size: 11px; overflow: elide; }
+    }
+    fring := Ring { id: root.focus-id; radius: 7px; }
+    hit := TouchArea { clicked => { Focus.request(root.focus-id, Kind.Card); root.opened(); } }
+}
+
+export component StorePage inherits Rectangle {
+    in property <string> title;
+    in property <string> source-label;
+    in property <string> featured-title;
+    in property <string> top-paid-title;
+    in property <string> results-title;
+    in property <string> loading-label;
+    in property <string> try-again;
+    in property <string> no-more-pages;
+    in property <string> load-more;
+    in property <string> empty-title;
+    in property <string> empty-detail;
+    in property <string> error;
+    in property <bool> featured-loading: true;
+    in property <bool> searching: false;
+    in property <bool> search-mode: false;
+    in property <bool> has-more: false;
+    in property <bool> page-loading: false;
+    in property <bool> stalled: false;
+    in property <int> columns: 5;
+    in property <length> window-width: 1440px;
+    property <length> page-inset: root.window-width <= 820px ? 20px : (root.window-width <= 1100px ? 28px : 38px);
+    property <length> tile-height: root.window-width <= 1100px ? 220px : clamp(210px, root.window-width * 0.19, 295px);
+    property <int> rail-columns: root.window-width <= 820px ? 2 : 3;
+    in property <[string]> featured-ids;
+    in property <[string]> featured-titles;
+    in property <[string]> featured-subtitles;
+    in property <[image]> featured-art;
+    in property <[bool]> featured-art-loaded;
+    // Typed rows: each entry is one grid row of at most `columns` cards. Slint
+    // GridLayout does NOT auto-wrap, so the wrap is done in the model.
+    in property <[CatalogRow]> rows;
+    property <length> card-width: (root.width - 2 * root.page-inset - (root.columns - 1) * 13px) / root.columns;
+
+    callback retry;
+    callback load-more-clicked;
+    callback open-product(string);
+    callback action-product(string);
+
+    background: transparent;
+    vertical-stretch: 1.0;
+
+    // The page scrolls the whole content stack; content-height follows the
+    // laid-out content so every grid row is reachable vertically.
+    scroll := Flickable {
+        PadScrollHook { layer: PadScrollLayer.page; advance(delta) => { scroll.viewport-y = max(min(0px, scroll.height - scroll.viewport-height), min(0px, scroll.viewport-y - delta)); } }
+        width: parent.width;
+        height: parent.height;
+        interactive: false;
+        content-height: content-stack.height + 40px;
+        // Dispatch only on a timer turn, never from a layout/change callback.
+        Timer { interval:150ms; running:root.visible && root.has-more && !root.page-loading && !root.stalled && root.error == "" && !root.featured-loading && !root.searching && scroll.content-height + scroll.viewport-y <= scroll.height + 300px; triggered => {root.load-more-clicked();} }
+        content-stack := Rectangle {
+            width: parent.width;
+            height: content.preferred-height + 40px;
+            x: 0px;
+            y: 0px;
+            background: transparent;
+        content := VerticalLayout {
+            width: parent.width - 2 * root.page-inset;
+            x: (parent.width - self.width) / 2;
+            y: root.window-width <= 820px ? 20px : 28px;
+            height: self.preferred-height;
+            spacing: 0px;
+            Rectangle {
+                height: 64px;
+                Text {
+                    x: 0px; y: 0px; height: parent.height;
+                    width: parent.width;
+                    text: root.title; color: Tokens.text;
+                    font-size: root.window-width <= 820px ? 28px : 34px;
+                    font-weight: 650; vertical-alignment: center; overflow: elide;
+                }
+
+            }
+            Rectangle { height: 17px; }
+            if !root.search-mode: Text {
+                height: 32px;
+                text: root.featured-title; color: Tokens.text;
+                font-size: 23px; font-weight: 620; vertical-alignment: center;
+            }
+            if root.search-mode: Text { height: 44px; text: root.results-title; color: Tokens.text; font-size: 23px; font-weight: 620; vertical-alignment: center; }
+            if (root.featured-loading && !root.search-mode) || (root.search-mode && root.searching && root.rows.length == 0): Rectangle {
+                horizontal-stretch: 1.0;
+                height: 260px;
+                background: transparent;
+                border-width: 1px;
+                border-color: #454a50;
+                border-radius: Tokens.card-radius;
+                HorizontalLayout {
+                    x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                    width: self.preferred-width; height: max(18px,self.preferred-height);
+                    alignment: center; spacing: 10px;
+                    Spinner { spinner-size: 18px; }
+                    Text { text: root.loading-label; color: Tokens.muted; font-size: 12px; vertical-alignment: center; }
+                }
+            }
+            if !root.search-mode && !root.featured-loading && root.featured-ids.length > 0 : Rectangle {
+                property <length> tile-width: (self.width - (root.rail-columns - 1) * 13px) / root.rail-columns;
+                height: root.featured-ids.length > root.rail-columns ? 2 * root.tile-height + 13px : root.tile-height;
+                for product-id[i] in root.featured-ids : FeaturedTile {
+                    x: Math.mod(i, root.rail-columns) * (parent.tile-width + 13px);
+                    y: Math.floor(i / root.rail-columns) * (root.tile-height + 13px);
+                    width: parent.tile-width;
+                    tile-height: root.tile-height;
+                    product-id: product-id;
+                    title: root.featured-titles[i];
+                    subtitle: root.featured-subtitles[i];
+                    art: root.featured-art[i];
+                    art-loaded: root.featured-art-loaded[i];
+                    focus-id: 3100 + i;
+                    opened => { root.open-product(product-id); }
+                }
+            }
+            if !root.search-mode && root.rows.length > 0 : Rectangle { height: 26px; }
+            if !root.search-mode && root.rows.length > 0 : Text {
+                height: 32px;
+                text: root.search-mode ? root.results-title : root.top-paid-title;
+                color: Tokens.text;
+                font-size: 23px;
+                font-weight: 620;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            if root.error != "": Rectangle {
+                horizontal-stretch: 1.0;
+                height: 44px;
+                background: #e3bd6914;
+                border-width: 1px;
+                border-color: #e3bd692e;
+                border-radius: 4px;
+                Text { x: 12px; width: parent.width - 140px; y: (parent.height - self.preferred-height) / 2; text: root.error; color: Tokens.amber; font-size: 12px; wrap: word-wrap; }
+                SecondaryButton { label: root.try-again; x: parent.width - self.width - 8px; y: (parent.height - self.height) / 2; focus-id: 3200; clicked => { root.retry(); } }
+            }
+            Rectangle { height: 13px; }
+            // One vertical stack of horizontal rows: every row is inside the
+            // page Flickable, so all cards stay reachable by scrolling.
+            product-grid := Rectangle {
+                height:root.rows.length * (root.card-width + 131px); background:transparent;
+                for grid-row[i] in root.rows: Rectangle {
+                    x:0px; y:i * (root.card-width + 131px); width:parent.width; height:root.card-width + 118px;
+                    for card[j] in grid-row.cards: StoreCard {
+                        x:j * (root.card-width + 13px); y:0px; width:root.card-width; card:card;
+                        opened => {root.open-product(card.product-id);} action => {root.action-product(card.product-id);}
+                    }
+                }
+            }
+            if root.rows.length == 0 && !root.featured-loading && !root.searching && root.error == "": Rectangle {
+                horizontal-stretch: 1.0;
+                height: 240px;
+                background: transparent;
+                border-width: 1px;
+                border-color: #454a50;
+                border-radius: Tokens.card-radius;
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 7px;
+                    HorizontalLayout { alignment: center; height: 70px;
+                    Rectangle { width: 70px; height: 70px; border-radius: 35px; background: #25282c;
+                        Image { x: 18px; y: 18px; width: 34px; height: 34px; source: @image-url("../../../assets/icons/search.svg"); colorize: #90959b; }
+                    }
+                    }
+                    Rectangle { height: 8px; }
+                    Text { text: root.empty-title; color: Tokens.text; font-size: 19px; font-weight: 650; horizontal-alignment: center; wrap: word-wrap; }
+                    Text { text: root.empty-detail; color: Tokens.muted; font-size: 12px; horizontal-alignment: center; wrap: word-wrap; }
+                }
+            }
+            if root.has-more || root.page-loading: HorizontalLayout {
+                height:60px; alignment:center; spacing:10px;
+                if root.page-loading: Spinner {spinner-size:18px;}
+                Text {text:root.page-loading ? root.loading-label : "";color:Tokens.muted;font-size:13px;vertical-alignment:center;}
+            }
+            if root.stalled: Text { height: 24px; text: root.no-more-pages; color: #9da2a8; font-size: 11px; }
+            Rectangle { height: 40px; }
+        }
+    }
+        }
+}

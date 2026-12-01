@@ -1,0 +1,603 @@
+//! Own one install worker; selected add-ons run only after its verified base game.
+#[path="core_import_content_queue.rs"]
+mod imported;
+#[path="core_install_waiting.rs"]
+pub(crate) mod waiting;
+#[path="core_installed_update.rs"]
+pub(crate) mod installed_update;
+use crate::core::invalid;
+use crate::core_content_install::Addon;
+use crate::core_entitlements::{effective_market, market_code, product_id};
+use crate::core_install::Prepared;
+use crate::core_install_job::{Job, Progress};
+use crate::core_package_plan::content_id;
+use serde_json::{json, Value};
+use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+pub(crate) struct Selection<'a> {
+    offer: &'a str,
+    content: &'a str,
+    market: &'a str,
+    library: &'a str,
+    addons: Vec<Addon>,
+    parent: Option<String>,
+    parent_key: Option<String>,
+}
+impl<'a> Selection<'a> {
+    pub(crate) fn parse(args: &'a [Value], configured: &str) -> Option<Self> {
+        let [value] = args else { return None };
+        let object = value.as_object()?;
+        if object.keys().any(|s| {
+            !matches!(
+                s.as_str(),
+                "productId"
+                    | "selectedContentId"
+                    | "selectionMarket"
+                    | "libraryId"
+                    | "selectedAddons"
+            )
+        }) {
+            return None;
+        }
+        let library = match value.get("libraryId") {
+            Some(v) => v.as_str()?,
+            None => "default",
+        };
+        if library != "default"
+            && !(library.len() == 72
+                && library.starts_with("library-")
+                && library[8..]
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+        {
+            return None;
+        }
+        let offer = value["productId"].as_str().filter(|s| product_id(s))?;
+        let content = value["selectedContentId"]
+            .as_str()
+            .filter(|s| content_id(s))?;
+        let market = value["selectionMarket"]
+            .as_str()
+            .filter(|s| market_code(s))?;
+        let addons = Addon::parse(&value["selectedAddons"])?;
+        (effective_market(configured).as_deref() == Some(market)).then_some(Self {
+            offer,
+            content,
+            market,
+            library,
+            addons,
+            parent: None,
+            parent_key: None,
+        })
+    }
+}
+enum Control {
+    Pause(bool, mpsc::Sender<bool>),
+    Limit(u32, mpsc::Sender<bool>),
+    Cancel(mpsc::Sender<bool>),
+    Drain,
+}
+pub(crate) struct Queue {
+    pub id: String,
+    row: Arc<Mutex<Value>>,
+    live: Arc<Mutex<bool>>,
+    play_loan: Arc<Mutex<Option<crate::core_install::DownloadPlay>>>,
+    send: Option<mpsc::SyncSender<Control>>,
+    worker: Option<JoinHandle<()>>,
+}
+impl Queue {
+    pub(crate) fn start(
+        profile: &Path,
+        configured: &str,
+        selection: Selection<'_>,
+        id: String,
+        account: String,
+        row: Value,
+    ) -> io::Result<Self> {
+        Self::spawn(profile, configured, selection, id, false, Some((account,row)), None)
+    }
+    pub(super) fn start_during_play(profile:&Path,configured:&str,s:Selection<'_>,id:String,account:String,row:Value,transfer:crate::core_install::PlayTransfer)->io::Result<Self> {
+        if s.parent.is_some() || !s.addons.is_empty() || account!=transfer.account {
+            return Err(invalid("Only a new standalone game for the active Store account can download during Play"));
+        }
+        Self::spawn(profile,configured,s,id,false,Some((account,row)),Some(transfer))
+    }
+    pub(super) fn start_bound_content(profile:&Path,configured:&str,parent:&str,product:&str,id:&str,key:&str,account:&str,content:Option<&str>)->io::Result<Self> {
+        let (actual,imported)=crate::core_game_content::queued_target(profile,parent)?;
+        if actual!=key {return Err(invalid("The queued add-on parent changed"));}
+        if imported {return Self::start_queued_content(profile,configured,parent,product,id,key,account,content);}
+        let cid=content.filter(|s|content_id(s)).ok_or_else(||invalid("Choose a verified add-on package"))?;
+        let market=effective_market(configured).ok_or_else(||invalid("Store market changed"))?;
+        let s=Selection{offer:product,content:cid,market:&market,library:"default",addons:vec![],parent:Some(parent.into()),parent_key:Some(key.into())};
+        let row=json!({"id":id,"title":product,"productId":product,"kind":"content","gameId":parent,"status":"queued","destination":null});
+        Self::spawn(profile,configured,s,id.into(),false,Some((account.into(),row)),None)
+    }
+    /// Read only the persisted row. A live worker projection cannot authorize recovery.
+    pub(super) fn checkpoint(profile:&Path,id:&str)->io::Result<(Value,String,String)> {
+        let paused=crate::core::snapshot(profile)?["downloads"].as_array().into_iter().flatten()
+            .find(|row|row["id"]==id && row["status"]=="paused" && row["recovered"]==true && row["canResumeRecovered"]==true)
+            .cloned().ok_or_else(||invalid("No matching installation checkpoint is available"))?;
+        let owner=std::fs::metadata("/proc/self")?.uid();
+        let dir=crate::core::profile_directory(profile,owner)?;
+        let (stamp,market)=if installed_update::valid_task(id) {
+            installed_update::checkpoint_identity(&dir,owner,id)?
+        } else if paused["importedContent"]==true {
+            let info=crate::core_import_content::record_info(profile,id)?;
+            (crate::core_import_content::record_version(&dir,id)?,info["market"].clone())
+        } else {
+            let selection=crate::core_install_state::recovery_selection(profile,id)?;
+            let receipt=if selection["pendingContent"]==true {
+                selection["parentInstall"].as_str().ok_or_else(||invalid("Missing saved parent"))?
+            } else {id};
+            (crate::core_install_state::receipt_version(&dir,owner,receipt)?,selection["selectionMarket"].clone())
+        };
+        let market=market.as_str().filter(|market|market_code(market)).ok_or_else(||invalid("Missing saved market"))?;
+        Ok((paused,stamp,market.into()))
+    }
+    pub(super) fn recover(profile: &Path, configured: &str, id: &str, account:&str) -> io::Result<Self> {
+        if installed_update::valid_task(id) { return Self::recover_update(profile, configured, id, account); }
+        if crate::core_import_content::record_exists(profile,id)?{return Self::recover_content(profile,configured,id,account);}
+        let saved = crate::core_install_state::recovery_selection(profile, id)?;
+        let mut value = json!({"productId":saved["productId"],"selectedContentId":saved["selectedContentId"],"selectionMarket":saved["selectionMarket"]});
+        if !saved["selectedAddons"].is_null() {
+            value["selectedAddons"] = saved["selectedAddons"].clone();
+        }
+        let args = [value];
+        let mut selection = Selection::parse(&args, configured)
+            .ok_or_else(|| invalid("The saved content selection or market changed"))?;
+        if let Some(parent) = saved["parentInstall"].as_str() {
+            if parent.is_empty()
+                || parent.len() > 64
+                || !parent
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return Err(invalid("Invalid content parent"));
+            }
+            selection.parent = Some(parent.into());
+        }
+        let row=json!({"id":id,"title":selection.offer,"productId":selection.offer,"status":"queued","destination":null,"libraryId":selection.library,
+            "kind":if selection.parent.is_some(){"content"}else{"install"},"gameId":selection.parent});
+        Self::spawn(profile,configured,selection,id.into(),saved["pendingContent"]!=true,Some((account.into(),row)),None)
+    }
+    fn spawn(
+        profile: &Path,
+        configured: &str,
+        s: Selection<'_>,
+        id: String,
+        recover: bool,
+        queued: Option<(String,Value)>,
+        during_play: Option<crate::core_install::PlayTransfer>,
+    ) -> io::Result<Self> {
+        let (account, row) = queued.map_or((None,None),|(account,row)|(Some(account),Some(row)));
+        let mut state = row.unwrap_or_else(||json!({"id":id,"title":s.offer,"productId":s.offer,"status":"queued","destination":null,"libraryId":s.library,
+            "kind":if s.parent.is_some(){"content"}else{"install"},"gameId":s.parent}));
+        state["waiting"]=false.into();state["canCancel"]=false.into();
+        state["phase"]="Preparing installation…".into();
+        let row = Arc::new(Mutex::new(state));
+        let (send, receive) = mpsc::sync_channel(4);
+        let (profile, configured) = (profile.to_owned(), configured.to_owned());
+        let (offer, content, market, library) = (
+            s.offer.to_owned(),
+            s.content.to_owned(),
+            s.market.to_owned(),
+            s.library.to_owned(),
+        );
+        let (addons, parent, parent_key) = (s.addons, s.parent, s.parent_key);
+        let (job_id, shared) = (id.clone(), row.clone());
+        let live=Arc::new(Mutex::new(false));let transfer=live.clone();
+        let play_loan=Arc::new(Mutex::new(None));let loan=play_loan.clone();
+        let worker=thread::Builder::new().name("rust-install".into()).spawn(move||{
+            let s=Selection{offer:&offer,content:&content,market:&market,library:&library,addons,parent,parent_key};
+            if let Err(error)=perform(profile,&configured,s,&job_id,recover,account.as_deref(),during_play,&shared,&receive,&transfer,&loan){
+                let mut row=shared.lock().unwrap();row["status"]="failed".into();
+                row["error"]=install_failure(&row,&error).into();
+                row["bytesPerSecond"]=Value::Null;
+                for key in ["canPause","canCancel","cancelling","controlPending"]{row[key]=false.into();}
+            }
+        })?;
+        Ok(Self {
+            id,
+            row,
+            live,
+            play_loan,
+            send: Some(send),
+            worker: Some(worker),
+        })
+    }
+    pub(crate) fn row(&self) -> Value {
+        self.row.lock().unwrap().clone()
+    }
+    pub(crate) fn owns(&self, id: &str) -> bool {
+        self.row.lock().unwrap()["id"] == id
+    }
+    pub(crate) fn product_conflicts(&self, product: &str) -> bool {
+        self.row.lock().unwrap()["productId"] == product
+            || self.id.split_once('-').is_some_and(|(offer,_)|offer==product)
+    }
+    pub(crate) fn play_lease(&self,auth:&Value,game:&Value)->Option<crate::core_install::DownloadPlay> {
+        if !*self.live.lock().ok()? {return None;}
+        let row=self.row.lock().ok()?;
+        if row["id"]!=self.id || row["kind"]!="install" || !row["gameId"].is_null() || row["cancelling"]==true ||
+            !matches!(row["status"].as_str(),Some("running"|"paused")) {return None;}
+        let loan=self.play_loan.lock().ok()?;
+        let loan=loan.as_ref().filter(|loan|loan.permits_account(auth,game))?;
+        loan.duplicate().ok()
+    }
+    pub(crate) fn finished(&self) -> bool {
+        self.worker.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+    pub(crate) fn pause(&self, paused: bool) -> bool {
+        let (send, receive) = mpsc::channel();
+        self.send
+            .as_ref()
+            .is_some_and(|c| c.try_send(Control::Pause(paused, send)).is_ok())
+            && receive
+                .recv_timeout(Duration::from_millis(350))
+                .unwrap_or(false)
+    }
+    pub(crate) fn update_live_limit(&self, kib: u32) -> bool {
+        // The same gate covers reading the saved preference and spawning the
+        // SDK, so a change either reaches the existing child or its startup argv.
+        if !*self.live.lock().unwrap() { return true; }
+        let (send, receive) = mpsc::channel();
+        let applied=self.send.as_ref().is_some_and(|tx|tx.try_send(Control::Limit(kib,send)).is_ok())
+            && receive.recv_timeout(Duration::from_millis(350)).unwrap_or(false);
+        applied || !*self.live.lock().unwrap()
+    }
+    pub(crate) fn cancel_keep(&self) -> Option<mpsc::Receiver<bool>> {
+        let (send, receive) = mpsc::channel();
+        self.send.as_ref()?.try_send(Control::Cancel(send)).ok()?;
+        Some(receive)
+    }
+    /// Normal shutdown settles the current transfer, not new add-on transfers.
+    pub(crate) fn drain(&self) {
+        if let Some(c) = &self.send {
+            let _ = c.try_send(Control::Drain);
+        }
+    }
+}
+impl Drop for Queue {
+    fn drop(&mut self) {
+        self.send.take();
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+    }
+}
+
+fn perform(
+    profile: PathBuf,
+    configured: &str,
+    s: Selection<'_>,
+    id: &str,
+    recover: bool,
+    account: Option<&str>,
+    during_play: Option<crate::core_install::PlayTransfer>,
+    row: &Mutex<Value>,
+    rx: &mpsc::Receiver<Control>,
+    live: &Mutex<bool>,
+    play_loan: &Mutex<Option<crate::core_install::DownloadPlay>>,
+) -> io::Result<()> {
+    if crate::core::snapshot(&profile)?["settings"]["market"].as_str() != Some(configured) {
+        return Err(invalid("The Store market changed"));
+    }
+    if let Some(parent) = s.parent {
+        let p = crate::core_content_install::Prepared::capture(
+            &profile,
+            configured,
+            s.market,
+            &parent,
+            Addon {
+                product: s.offer.into(),
+                content: s.content.into(),
+            },
+        )?;
+        if account.is_some_and(|expected|!p.account_matches(expected)) || s.parent_key.as_ref().is_some_and(|key|
+            !crate::core_game_content::queued_target(&profile,&parent).is_ok_and(|(actual,imported)|!imported&&actual==*key)) {
+            return Err(invalid("The queued add-on account or parent changed"));
+        }
+        let (mut command, receipt) = if recover {
+            p.recover(configured, id)?
+        } else {
+            p.claim(configured, id)?
+        };
+        row.lock().unwrap()["title"] = p.title.clone().into();
+        set_destination(row, &command);
+        drive_with_limit(&profile, live, &mut command, |c|Job::spawn(c,receipt),row,rx)?;
+        return Ok(());
+    }
+    let addons = {
+        let p = match during_play {
+            Some(transfer)=>Prepared::capture_during_play(&profile,configured,s.market,s.offer,s.content,s.library,transfer)?,
+            None=>Prepared::capture_bundle(&profile,configured,s.market,s.offer,s.content,s.library,&s.addons)?,
+        };
+        if account.is_some_and(|account|!p.account_matches(account)) {
+            return Err(invalid("The current Store account no longer matches this queued installation"));
+        }
+        let (mut command, receipt) = if recover {
+            p.recover_streaming(configured, id)?
+        } else {
+            p.claim_streaming(configured, id)?
+        };
+        row.lock().unwrap()["title"] = p.title.clone().into();
+        set_destination(row, &command);
+        // Publish only the exact, already verified standalone destination. A
+        // resumed or selected add-on chain can never lend its operation lease.
+        *play_loan.lock().unwrap()=if !recover && p.addons.is_empty(){p.lend_play(&command).ok()}else{None};
+        let transfer=drive_with_limit(&profile, live, &mut command, |c|Job::spawn(c,receipt),row,rx);
+        *play_loan.lock().unwrap()=None;
+        if !transfer? {return Ok(());}
+        p.addons.clone()
+    }; // Release the base profile lease before preparing the next content.
+    for (index, addon) in addons.iter().enumerate() {
+        while let Ok(control) = rx.try_recv() {
+            match control {
+                Control::Drain => return Ok(()),
+                Control::Limit(_, r) => { let _=r.send(true); }
+                Control::Pause(_, r) | Control::Cancel(r) => {
+                    let _ = r.send(false);
+                }
+            }
+        }
+        let child = format!("{id}-{}", addon.product);
+        {
+            let mut state = row.lock().unwrap();
+            *state = json!({"id":child,"title":addon.product,"productId":addon.product,"kind":"content","gameId":id,"status":"queued","destination":null,"contentStep":index+1,"contentCount":addons.len()});
+        }
+        let p = crate::core_content_install::Prepared::capture(
+            &profile,
+            configured,
+            s.market,
+            id,
+            addon.clone(),
+        )?;
+        if account.is_some_and(|account|!p.account_matches(account)) {
+            return Err(invalid("The current Store account no longer matches this queued add-on"));
+        }
+        let (mut command, receipt) = p.claim(configured, &child)?;
+        row.lock().unwrap()["title"] = p.title.clone().into();
+        set_destination(row, &command);
+        if !drive_with_limit(&profile, live, &mut command, |c|Job::spawn(c,receipt),row,rx)? {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn content_license_stderr_takes_the_real_install_failure_path() {
+        use std::os::unix::fs::{DirBuilderExt,MetadataExt};
+        let slot=tempfile::Builder::new().prefix("license-install-terminal-").tempdir_in(crate::core::profiles_root()).unwrap();
+        let profile=slot.path().join("service");
+        for path in [&profile,&profile.join("Games"),&profile.join("Games/inert")] {std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();}
+        let uid=std::fs::metadata("/proc/self").unwrap().uid();
+        let dir=crate::core::profile_directory(&profile,uid).unwrap();dir.try_lock().unwrap();
+        let initial=crate::core_install_state::Receipt::begin(&dir,uid,"inert","AAA000000001","AAA000000001","12345678-1234-abcd-9876-123456789abc","CZ","Inert").unwrap();
+        let output=|
+            receipt:crate::core_install_state::Receipt<'_>,line:&str,status:u8| {
+            let mut child=std::process::Command::new("/bin/sh");
+            child.env_clear().args(["-c",r#"printf '%s' "$1" >&2; exit "$2""#,"fixture",line,&status.to_string()]);
+            let (_tx,rx)=mpsc::sync_channel(4);
+            let row=Mutex::new(json!({"kind":"install"}));
+            let error=drive(Job::spawn(&mut child,receipt).unwrap(),&row,&rx).unwrap_err();
+            install_failure(&row.into_inner().unwrap(),&error)
+        };
+        let quota="NEXUS_CONTENT_LICENSE_DIAGNOSTIC_V1 content-device-limit 200\n";
+        let message=output(initial,&format!("{quota}private@example.invalid t=DO_NOT_EXPOSE\n"),1);
+        assert!(message.contains("https://account.microsoft.com/devices/content"));
+        assert!(!message.contains("DO_NOT_EXPOSE"));
+        let recover=||crate::core_install_state::Receipt::recover(&dir,uid,"inert","AAA000000001","AAA000000001","12345678-1234-abcd-9876-123456789abc","CZ").unwrap();
+        assert!(output(recover(),&format!("{quota}NEXUS_CONTENT_LICENSE_DIAGNOSTIC_V1 content-http 501\n"),1).contains("server error (HTTP 501)"));
+        assert!(!output(recover(),&format!("{quota}NEXUS_CONTENT_LICENSE_DIAGNOSTIC_V1 content-parsed 200\n"),1).contains("device limit"));
+        assert!(!output(recover(),quota,0).contains("device limit"));
+        assert!(crate::core::snapshot(&profile).unwrap()["games"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn download_telemetry_keeps_last_counters_when_owned_child_exits_in_one_poll() {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        let slot=tempfile::Builder::new().prefix("telemetry-terminal-").tempdir_in(crate::core::profiles_root()).unwrap();
+        let profile=slot.path().join("service");
+        for path in [&profile,&profile.join("Games"),&profile.join("Games/inert")] {
+            std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        }
+        let uid=std::fs::metadata("/proc/self").unwrap().uid();
+        let dir=crate::core::profile_directory(&profile,uid).unwrap();
+        dir.try_lock().unwrap();
+        let receipt=crate::core_install_state::Receipt::begin(&dir,uid,"inert","AAA000000001","AAA000000001","12345678-1234-abcd-9876-123456789abc","CZ","Inert").unwrap();
+        let record=|sequence, phase, completed, network| format!("NEXUS_PROGRESS {}",json!({"schema":1,"event":"progress","sequence":sequence,"phase":phase,"completedBytes":completed,"totalBytes":20,"bytesPerSecond":10,"networkBytes":network,"reusedBytes":3,"paused":false,"canPause":false}));
+        let mut child=std::process::Command::new("/bin/sh");
+        child.env_clear().args(["-c",r#"printf '%s\n%s\n' "$1" "$2"; exit 1"#,"fixture",&record(1,"downloading",7,4),&record(2,"failed",8,5)]);
+        let (_tx,rx)=mpsc::sync_channel(4);
+        let row=Mutex::new(json!({"kind":"install"}));
+        assert!(drive(Job::spawn(&mut child,receipt).unwrap(),&row,&rx).is_err());
+        let row=row.into_inner().unwrap();
+        assert_eq!(row["downloadedBytes"],8);
+        assert_eq!(row["networkBytes"],5);
+        assert_eq!(row["reusedBytes"],3);
+        assert!(row["bytesPerSecond"].is_null());
+        assert!(crate::core::snapshot(&profile).unwrap()["games"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn download_limit_applies_at_spawn_and_dispatches_live_to_the_owned_job() {
+        use std::os::unix::fs::{DirBuilderExt,MetadataExt};
+        let slot=tempfile::Builder::new().prefix("download-limit-").tempdir_in(crate::core::profiles_root()).unwrap();
+        let profile=slot.path().join("service");
+        for path in [profile.clone(),profile.join("Games"),profile.join("Games/inert")] {std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();}
+        crate::core_download_limit::save(&profile,&json!(0.5),true).unwrap();
+        let output=slot.path().join("observed");let observed=output.clone();
+        let (tx,rx)=mpsc::sync_channel(4);let (started,started_rx)=mpsc::channel();
+        let live=Arc::new(Mutex::new(false));let running=live.clone();let worker_profile=profile.clone();
+        let worker=thread::spawn(move||{
+            let uid=std::fs::metadata("/proc/self").unwrap().uid();
+            let dir=crate::core::profile_directory(&worker_profile,uid).unwrap();dir.try_lock().unwrap();
+            let receipt=crate::core_install_state::Receipt::begin(&dir,uid,"inert","AAA000000001","AAA000000001","12345678-1234-abcd-9876-123456789abc","CZ","Inert").unwrap();
+            let mut child=std::process::Command::new("/bin/sh");
+            child.args(["-c",r#"printf '%s\n' "$@" > "$OUT"; IFS= read -r line; printf '%s\n' "$line" >> "$OUT"; exit 1"#,"fixture"]).env("OUT",observed);
+            let row=Mutex::new(json!({"status":"queued"}));
+            let result=drive_with_limit(&worker_profile,&running,&mut child,|cmd|{
+                let job=Job::spawn(cmd,receipt)?;
+                let _=started.send(());
+                Ok(job)
+            },&row,&rx);
+            assert!(result.is_err(),"The inert process intentionally cannot finish an install");
+        });
+        let mut queue=Queue{id:"fixture".into(),row:Arc::new(Mutex::new(json!({}))),live,play_loan:Arc::new(Mutex::new(None)),send:Some(tx),worker:Some(worker)};
+        started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        // This write must succeed while the installer owns the profile lease.
+        crate::core_download_limit::save(&profile,&json!(2.25),true).unwrap();
+        assert!(queue.update_live_limit(2304));
+        queue.worker.take().unwrap().join().unwrap();
+        drop(queue);
+        let text=std::fs::read_to_string(output).unwrap();let lines=text.lines().collect::<Vec<_>>();
+        assert_eq!(&lines[..3],["--download-limit-kib","512","--control-stdin"]);
+        assert_eq!(serde_json::from_str::<Value>(lines[3]).unwrap(),json!({"schema":1,"command":"set-download-limit","kibPerSecond":2304}));
+        assert_eq!(crate::core_download_limit::current(&profile).unwrap(),2304);
+        eprintln!("[download-rate] startup-512-kib=true live-frame-2304-kib=true persisted-while-owned=true");
+    }
+
+    #[test]
+    fn content_feature_rejects_unbound_duplicate_and_extra_selection_fields() {
+        let base = json!({"productId":"AAA000000001","selectedContentId":"12345678-1234-abcd-9876-123456789abc","selectionMarket":"CZ","libraryId":"default","selectedAddons":[{"productId":"AAA000000002","contentId":"22345678-1234-abcd-9876-123456789abc"}]});
+        assert_eq!(
+            Selection::parse(&[base.clone()], "CZ")
+                .unwrap()
+                .addons
+                .len(),
+            1
+        );
+        assert!(Selection::parse(&[base.clone()], "US").is_none());
+        let mut duplicate = base.clone();
+        let row = duplicate["selectedAddons"][0].clone();
+        duplicate["selectedAddons"]
+            .as_array_mut()
+            .unwrap()
+            .push(row);
+        assert!(Selection::parse(&[duplicate], "CZ").is_none());
+        let mut extra = base.clone();
+        extra["parentInstall"] = "arbitrary".into();
+        assert!(Selection::parse(&[extra], "CZ").is_none());
+        let mut path = base;
+        path["libraryId"] = "/outside".into();
+        assert!(Selection::parse(&[path], "CZ").is_none());
+    }
+}
+
+fn set_destination(row: &Mutex<Value>, command: &std::process::Command) {
+    if let Some(path) = command.get_current_dir() {
+        row.lock().unwrap()["destination"] = json!(path);
+    }
+}
+fn drive_with_limit<'a>(profile: &Path, live: &Mutex<bool>, command: &mut std::process::Command,
+                      spawn: impl FnOnce(&mut std::process::Command) -> io::Result<Job<'a>>,
+                      row: &Mutex<Value>, rx: &mpsc::Receiver<Control>) -> io::Result<bool> {
+    struct Active<'a>(&'a Mutex<bool>);
+    impl Drop for Active<'_> { fn drop(&mut self) { *self.0.lock().unwrap()=false; } }
+    let job = {
+        let mut is_live=live.lock().unwrap();
+        let kib=crate::core_download_limit::current(profile)?;
+        command.arg("--download-limit-kib").arg(kib.to_string());
+        let job=spawn(command)?;
+        *is_live=true;
+        job
+    };
+    let _active=Active(live);
+    drive(job,row,rx)
+}
+
+/// true means the completed job may be followed by another explicitly selected item.
+fn install_failure(row:&Value,error:&io::Error)->String {
+    if let Some(license)=crate::core_content_license::Failure::from_io(error) {return license.to_string();}
+    if row["kind"]=="content" {"The add-on could not complete. The installed base game and all partial files were kept."}
+    else {"The installation could not complete. Check the account, Store package and available disk space."}.into()
+}
+
+fn drive(mut job: Job<'_>, row: &Mutex<Value>, rx: &mpsc::Receiver<Control>) -> io::Result<bool> {
+    let mut cancel_reply: Option<mpsc::Sender<bool>> = None;
+    let mut draining = false;
+    let update = row.lock().unwrap()["kind"] == "update";
+    let mut interrupted_on_close = false;
+    loop {
+        let progress = job.poll().inspect_err(|_| job.settle_telemetry(&mut row.lock().unwrap()))?;
+        match progress {
+            Progress::Idle => (),
+            Progress::Updated => job.update_row(&mut row.lock().unwrap()),
+            Progress::Published(bytes,publication)=>{
+                job.settle_telemetry(&mut row.lock().unwrap());
+                imported::published(row,publication,bytes);return Ok(false);
+            }
+            Progress::Complete(bytes) => {
+                let mut state = row.lock().unwrap();
+                job.settle_telemetry(&mut state);
+                state["status"] = "completed".into();
+                state["downloadedBytes"] = bytes.into();
+                for key in ["canPause", "canCancel", "cancelling", "controlPending"] { state[key] = false.into(); }
+                return Ok(!draining);
+            }
+            Progress::Cancelled => {
+                let mut state = row.lock().unwrap();
+                job.settle_telemetry(&mut state);
+                state["status"] = "cancelled".into();
+                for key in ["canPause", "canCancel", "cancelling", "controlPending"] {
+                    state[key] = false.into();
+                }
+                if let Some(r) = cancel_reply.take() {
+                    let _ = r.send(true);
+                }
+                return Ok(false);
+            }
+            Progress::UpdateReady(_)=>return Err(invalid("A staged update requires its owned update controller")),
+            Progress::Failed => {
+                job.settle_telemetry(&mut row.lock().unwrap());
+                return Err(job.license_failure().map_or_else(||invalid("The native installation did not finish"),io::Error::other));
+            }
+        }
+        if draining && cancel_reply.is_none() && !job.control_pending() {
+            if update && !interrupted_on_close && job.cancel_keep().is_ok() { interrupted_on_close = true; }
+            else if !update && job.paused() { job.set_paused(false)?; }
+        }
+        match rx.recv_timeout(Duration::from_millis(30)) {
+            Ok(Control::Pause(paused, reply)) => {
+                let accepted = !draining && job.set_paused(paused).is_ok();
+                if accepted {
+                    job.update_row(&mut row.lock().unwrap());
+                }
+                let _ = reply.send(accepted);
+            }
+            Ok(Control::Cancel(reply)) => {
+                if !draining
+                    && cancel_reply.is_none()
+                    && !job.control_pending()
+                    && job.cancel_keep().is_ok()
+                {
+                    let mut state = row.lock().unwrap();
+                    state["cancelling"] = true.into();
+                    state["bytesPerSecond"] = Value::Null;
+                    state["canCancel"] = false.into();
+                    state["canPause"] = false.into();
+                    cancel_reply = Some(reply);
+                } else {
+                    let _ = reply.send(false);
+                }
+            }
+            Ok(Control::Limit(kib,reply)) => {
+                let accepted=!draining && cancel_reply.is_none() && job.set_limit(kib).is_ok();
+                let _=reply.send(accepted);
+            }
+            Ok(Control::Drain) => draining = true,
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(invalid("The installer controller closed"))
+            }
+        }
+    }
+}

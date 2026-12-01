@@ -1,0 +1,581 @@
+//! Read-only native SDK message9. No catalog/version inference or install action.
+use crate::core::invalid;
+use serde_json::{json, Map, Value};
+use std::{
+    io::{self, Read, Write},
+    os::unix::{
+        fs::{MetadataExt, OpenOptionsExt},
+        net::UnixStream,
+    },
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+const MAGIC: u32 = 0x58445358;
+pub(crate) fn version(value: &str) -> Option<[u16; 4]> {
+    if value.len() > 64 {
+        return None;
+    }
+    let parts = value.split('.').collect::<Vec<_>>();
+    if parts.len() != 4
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some([
+        parts[0].parse().ok()?,
+        parts[1].parse().ok()?,
+        parts[2].parse().ok()?,
+        parts[3].parse().ok()?,
+    ])
+}
+fn field<'a>(doc: &'a roxmltree::Document<'_>, name: &str) -> io::Result<Option<&'a str>> {
+    let mut nodes = doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == name);
+    let value = nodes.next().and_then(|n| n.text());
+    if nodes.next().is_some() {
+        return Err(invalid("Ambiguous update response"));
+    }
+    Ok(value)
+}
+pub(crate) fn result(xml: &str, installed: &str) -> io::Result<Value> {
+    if xml.len() > 65535 {
+        return Err(invalid("Update response too large"));
+    }
+    let doc = roxmltree::Document::parse(xml).map_err(|_| invalid("Invalid update response"))?;
+    let latest =
+        field(&doc, "LatestVersion")?.ok_or_else(|| invalid("No verified latest version"))?;
+    let left = version(installed).ok_or_else(|| invalid("Invalid installed package version"))?;
+    let right = version(latest).ok_or_else(|| invalid("Invalid latest package version"))?;
+    let hr = field(&doc, "HResult")?.and_then(|s| s.parse::<u32>().ok());
+    let verified = (hr == Some(0) && field(&doc, "Checked")? == Some("true"))
+        || (hr == Some(0x80004001) && field(&doc, "ErrorStage")? == Some("version-comparison"));
+    if !verified {
+        return Err(invalid(
+            "The account service did not verify update availability",
+        ));
+    }
+    Ok(
+        json!({"checking":false,"checkedAt":chrono::Utc::now().to_rfc3339(),"latestVersion":latest,"available":right>left}),
+    )
+}
+fn read_exact(
+    stream: &mut UnixStream,
+    buffer: &mut [u8],
+    stop: &AtomicBool,
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut offset = 0;
+    while offset < buffer.len() {
+        if stop.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Update check cancelled",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Update check timed out",
+            ));
+        }
+        match stream.read(&mut buffer[offset..]) {
+            Ok(0) => return Err(invalid("Update service disconnected")),
+            Ok(n) => offset += n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                ()
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+fn exchange(
+    stream: &mut UnixStream,
+    product: &str,
+    installed: &str,
+    stop: &AtomicBool,
+) -> io::Result<Value> {
+    if !crate::core_entitlements::product_id(product) || version(installed).is_none() {
+        return Err(invalid(
+            "A Store id and four-part installed version are required",
+        ));
+    }
+    stream.set_read_timeout(Some(Duration::from_millis(75)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let body=format!("<Request><ProductId>{product}</ProductId><InstalledVersion>{installed}</InstalledVersion></Request>");
+    let mut header = [0u8; 8];
+    header[..4].copy_from_slice(&MAGIC.to_le_bytes());
+    header[4..6].copy_from_slice(&9u16.to_le_bytes());
+    header[6..].copy_from_slice(&(body.len() as u16).to_le_bytes());
+    stream.write_all(&header)?;
+    stream.write_all(body.as_bytes())?;
+    let deadline = Instant::now() + Duration::from_secs(65);
+    read_exact(stream, &mut header, stop, deadline)?;
+    if u32::from_le_bytes(header[..4].try_into().unwrap()) != MAGIC
+        || !matches!(u16::from_le_bytes(header[4..6].try_into().unwrap()), 9 | 10)
+    {
+        return Err(invalid("Unsupported update service response"));
+    }
+    let mut raw = vec![0; u16::from_le_bytes(header[6..8].try_into().unwrap()) as usize];
+    read_exact(stream, &mut raw, stop, deadline)?;
+    result(
+        std::str::from_utf8(&raw).map_err(|_| invalid("Invalid update response encoding"))?,
+        installed,
+    )
+}
+fn error() -> Value {
+    json!({"checking":false,"checkedAt":chrono::Utc::now().to_rfc3339(),"error":"Update availability could not be verified by the captured account service."})
+}
+fn run(profile: PathBuf, games: Vec<Value>, stop: Arc<AtomicBool>) -> Map<String, Value> {
+    let mut rows = Map::new();
+    let work = (|| -> io::Result<()> {
+        let owner = std::fs::metadata("/proc/self")?.uid();
+        let root = crate::core::profile_directory(&profile, owner)?;
+        let dir = tempfile::Builder::new()
+            .prefix("update-check-")
+            .tempdir_in(crate::core::beneath(&root))?;
+        let log = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.path().join("service.log"))?;
+        let service = crate::core_game_service::GameService::start_update_check(
+            &profile,
+            dir.path(),
+            &stop,
+            &log,
+        )?;
+        for game in &games {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            let checked = (|| -> io::Result<Value> {
+                let path = game["path"]
+                    .as_str()
+                    .ok_or_else(|| invalid("Missing saved game directory"))?;
+                let inspected = crate::core_import::inspect(Path::new(path))?;
+                let product = inspected["storeId"]
+                    .as_str()
+                    .ok_or_else(|| invalid("Missing installed Store id"))?;
+                let installed = inspected["installedVersion"]
+                    .as_str()
+                    .ok_or_else(|| invalid("Missing installed version"))?;
+                let mut stream = UnixStream::connect(&service.socket_path)?;
+                exchange(&mut stream, product, installed, &stop)
+            })();
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            rows.insert(
+                game["id"].as_str().unwrap().into(),
+                checked.unwrap_or_else(|_| error()),
+            );
+        }
+        drop(service);
+        Ok(())
+    })();
+    if work.is_err() && !stop.load(Ordering::Acquire) {
+        for game in &games {
+            rows.insert(game["id"].as_str().unwrap().into(), error());
+        }
+    }
+    rows
+}
+fn valid_targets(games: &[Value]) -> bool {
+    !games.is_empty()
+        && games.len() <= 2048
+        && games
+            .iter()
+            .all(|g| g["id"].is_string() && g["path"].is_string())
+}
+pub(crate) fn read_one(profile: &Path, game: &Value, stop: Arc<AtomicBool>) -> io::Result<Value> {
+    let id = game["id"]
+        .as_str()
+        .ok_or_else(|| invalid("Missing saved game id"))?;
+    let value = run(profile.to_owned(), vec![game.clone()], stop)
+        .remove(id)
+        .ok_or_else(|| invalid("Update verification cancelled"))?;
+    if value.get("error").is_some() {
+        Err(invalid("The account service could not verify this update"))
+    } else {
+        Ok(value)
+    }
+}
+pub(crate) struct Check {
+    pub request: String,
+    pub owner: String,
+    pub background: bool,
+    previous: Map<String, Value>,
+    ids: Vec<String>,
+    stop: Arc<AtomicBool>,
+    job: Option<JoinHandle<Map<String, Value>>>,
+}
+impl Check {
+    pub fn start(
+        profile: &Path,
+        request: &str,
+        owner: &str,
+        games: Vec<Value>,
+        data: &mut Value,
+        background: bool,
+    ) -> io::Result<Self> {
+        if !valid_targets(&games) {
+            return Err(invalid("Choose saved installed games for the update check"));
+        }
+        if !background {
+            let uid = std::fs::metadata("/proc/self")?.uid();
+            crate::core_account::game_service(uid)?;
+            crate::core_account::existing_store(profile, uid)?
+                .ok_or_else(|| invalid("Sign in before checking game updates"))?;
+        }
+        let ids = games
+            .iter()
+            .map(|g| g["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        let mut previous = Map::new();
+        if !data["gameUpdates"].is_object() {
+            data["gameUpdates"] = json!({});
+        }
+        for id in &ids {
+            if let Some(old) = data["gameUpdates"].get(id) {
+                previous.insert(id.clone(), old.clone());
+            }
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let profile = profile.to_owned();
+        let cancel = stop.clone();
+        let job = thread::Builder::new()
+            .name("game-update-read".into())
+            .spawn(move || run(profile, games, cancel))?;
+        for id in &ids {
+            let mut row = data["gameUpdates"]
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            row["checking"] = true.into();
+            data["gameUpdates"][id] = row;
+        }
+        Ok(Self {
+            request: request.into(),
+            owner: owner.into(),
+            background,
+            previous,
+            ids,
+            stop,
+            job: Some(job),
+        })
+    }
+    pub fn cancel(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+    // Called by Core before it dispatches Play. Joining the cancelled helper
+    // belongs to the preparation worker, never the UI/Core request loop.
+    pub(crate) fn preempt(&mut self, data: &mut Value) -> Drain {
+        self.cancel();
+        restore(data, &self.ids, &self.previous);
+        Drain(self.job.take())
+    }
+    pub fn finished(&self) -> bool {
+        self.job.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+    pub fn settle(&mut self, data: &mut Value, owner: Option<&str>) -> bool {
+        let rows = self.job.take().and_then(|j| j.join().ok());
+        let cancelled = self.stop.load(Ordering::Acquire) || owner != Some(self.owner.as_str());
+        if owner != Some(self.owner.as_str()) {
+            if let Some(map) = data["gameUpdates"].as_object_mut() {
+                for id in &self.ids {
+                    map.remove(id);
+                }
+            }
+        } else if cancelled || self.background {
+            restore(data, &self.ids, &self.previous);
+            if let Some(rows) = rows {
+                for (id, row) in rows {
+                    if !self.background || row.get("error").is_none() {
+                        data["gameUpdates"][&id] = row;
+                    }
+                }
+            }
+        } else {
+            for id in &self.ids {
+                data["gameUpdates"][id] = rows
+                    .as_ref()
+                    .and_then(|r| r.get(id))
+                    .cloned()
+                    .unwrap_or_else(error);
+            }
+        }
+        cancelled
+    }
+}
+pub(crate) struct Drain(Option<JoinHandle<Map<String, Value>>>);
+impl Drop for Drain {
+    fn drop(&mut self) {
+        if let Some(job) = self.0.take() {
+            let _ = job.join();
+        }
+    }
+}
+
+pub(crate) fn eligible(game: &Value) -> bool {
+    game["installState"] == "ready"
+        && game["id"].is_string()
+        && game["path"].is_string()
+        && game["storeId"]
+            .as_str()
+            .is_some_and(crate::core_entitlements::product_id)
+        && game["installedVersion"]
+            .as_str()
+            .and_then(version)
+            .is_some()
+}
+pub(crate) fn blocks_request(comparison: bool, preview: bool, method: &str) -> bool {
+    (preview || (comparison && method != "launch-game"))
+        && crate::core_vc_runtime::blocks_mutation(method)
+}
+pub(crate) fn background_arg(args: &[Value]) -> bool {
+    matches!(args,[arg] if *arg==json!({"background":true}))
+}
+fn restore(data: &mut Value, ids: &[String], previous: &Map<String, Value>) {
+    for id in ids {
+        if let Some(old) = previous.get(id) {
+            data["gameUpdates"][id] = old.clone();
+        } else if let Some(map) = data["gameUpdates"].as_object_mut() {
+            map.remove(id);
+        }
+    }
+}
+impl Drop for Check {
+    fn drop(&mut self) {
+        self.cancel();
+        if let Some(job) = self.job.take() {
+            let _ = job.join();
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn startup_updates_play_preempts_a_real_pending_socket_without_waiting_for_store() {
+        use std::sync::mpsc::channel;
+        let (mut client, mut remote) = UnixStream::pair().unwrap();
+        remote
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let (drained, drain_result) = channel();
+        let (finish, hold_worker) = channel();
+        let worker = thread::spawn(move || {
+            let result = exchange(&mut client, "9NJDD0JGPP2Q", "1.0.0.0", &worker_stop);
+            drained.send(result.unwrap_err().kind()).unwrap();
+            hold_worker.recv_timeout(Duration::from_secs(3)).unwrap();
+            Map::new()
+        });
+        let mut header = [0; 8];
+        remote.read_exact(&mut header).unwrap();
+        assert_eq!(u16::from_le_bytes(header[4..6].try_into().unwrap()), 9);
+        let mut check = Check {
+            request: "startup".into(),
+            owner: "same".into(),
+            background: true,
+            previous: Map::new(),
+            ids: vec!["a".into()],
+            stop,
+            job: Some(worker),
+        };
+        let mut data = json!({"gameUpdates":{"a":{"checking":true}}});
+        assert!(!blocks_request(true, false, "launch-game"));
+        assert!(blocks_request(true, false, "update-game"));
+        assert!(
+            blocks_request(true, true, "launch-game"),
+            "explicit update preparation still protects its target"
+        );
+        let pending = check.preempt(&mut data);
+        drop(check);
+        assert!(data["gameUpdates"].get("a").is_none());
+        // The peer never sends any version result. Core can immediately send
+        // the Play preparation snapshot while the owned worker is still joined
+        // later in its background cleanup path.
+        assert_eq!(
+            drain_result
+                .recv_timeout(Duration::from_millis(500))
+                .unwrap(),
+            io::ErrorKind::Interrupted
+        );
+        finish.send(()).unwrap();
+        drop(pending);
+    }
+
+    #[test]
+    fn startup_updates_only_targets_ready_store_games_and_background_failures_are_silent() {
+        let ready = json!({"id":"a","path":"/inert","storeId":"9NJDD0JGPP2Q","installedVersion":"1.0.0.0","installState":"ready"});
+        assert!(eligible(&ready));
+        for patch in [
+            json!({"installedVersion":"1.0"}),
+            json!({"installState":"incomplete"}),
+            json!({"storeId":null}),
+        ] {
+            let mut game = ready.clone();
+            game.as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            assert!(!eligible(&game));
+        }
+        assert!(background_arg(&[json!({"background":true})]));
+        assert!(!background_arg(&[json!({"background":true,"gameId":"a"})]));
+        let job = thread::spawn(|| {
+            Map::from_iter([
+                ("a".into(), error()),
+                (
+                    "b".into(),
+                    json!({"checking":false,"available":true,"latestVersion":"2.0.0.0"}),
+                ),
+            ])
+        });
+        let before = json!({"checking":false,"available":false,"latestVersion":"1.0.0.0"});
+        let mut check = Check {
+            request: "startup".into(),
+            owner: "store".into(),
+            background: true,
+            previous: Map::from_iter([("a".into(), before.clone())]),
+            ids: vec!["a".into(), "b".into()],
+            stop: Arc::new(AtomicBool::new(false)),
+            job: Some(job),
+        };
+        let mut data = json!({"gameUpdates":{"a":{"checking":true},"b":{"checking":true}}});
+        assert!(!check.settle(&mut data, Some("store")));
+        assert_eq!(data["gameUpdates"]["a"], before);
+        assert_eq!(data["gameUpdates"]["b"]["available"], true);
+    }
+
+    #[test]
+    fn check_admission_matches_existing_2048_saved_game_contract() {
+        let rows = vec![json!({"id":"fixture","path":"/unexecuted"}); 2048];
+        assert!(valid_targets(&rows));
+        let mut too_many = rows;
+        too_many.push(json!({"id":"extra","path":"/unexecuted"}));
+        assert!(!valid_targets(&too_many));
+        assert!(!valid_targets(&[]));
+        assert!(!valid_targets(&[json!({"id":"missing-path"})]));
+    }
+    #[test]
+    fn accepts_only_authenticated_comparison_including_sanitized_sdk_e_notimpl() {
+        assert_eq!(result("<Response><HResult>0</HResult><Checked>true</Checked><LatestVersion>2.0.0.0</LatestVersion></Response>","1.65535.0.0").unwrap()["available"],true);
+        assert_eq!(result("<Response><HResult>2147500033</HResult><ErrorStage>version-comparison</ErrorStage><LatestVersion>1.0.0.0</LatestVersion></Response>","2.0.0.0").unwrap()["available"],false);
+        for xml in ["<Response><HResult>0</HResult><Checked>false</Checked><LatestVersion>3.0.0.0</LatestVersion></Response>","<Response><HResult>2147500033</HResult><ErrorStage>license</ErrorStage><LatestVersion>3.0.0.0</LatestVersion></Response>","<Response><HResult>0</HResult><Checked>true</Checked><LatestVersion>65536.0.0.0</LatestVersion></Response>"]{assert!(result(xml,"1.0.0.0").is_err());}
+        assert!(version("1.2.3").is_none());
+        assert!(version("1.2.3.-1").is_none());
+    }
+    #[test]
+    fn actual_unix_stream_uses_original_message9_frame_and_cancellation() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let job = thread::spawn(move || {
+            let mut header = [0; 8];
+            server.read_exact(&mut header).unwrap();
+            assert_eq!(u32::from_le_bytes(header[..4].try_into().unwrap()), MAGIC);
+            assert_eq!(u16::from_le_bytes(header[4..6].try_into().unwrap()), 9);
+            let mut body = vec![0; u16::from_le_bytes(header[6..].try_into().unwrap()) as usize];
+            server.read_exact(&mut body).unwrap();
+            assert_eq!(std::str::from_utf8(&body).unwrap(),"<Request><ProductId>9NJDD0JGPP2Q</ProductId><InstalledVersion>1.0.0.0</InstalledVersion></Request>");
+            let response=b"<Response><HResult>0</HResult><Checked>true</Checked><LatestVersion>2.0.0.0</LatestVersion></Response>";
+            header[4..6].copy_from_slice(&10u16.to_le_bytes());
+            header[6..].copy_from_slice(&(response.len() as u16).to_le_bytes());
+            server.write_all(&header).unwrap();
+            server.write_all(response).unwrap();
+        });
+        assert_eq!(
+            exchange(
+                &mut client,
+                "9NJDD0JGPP2Q",
+                "1.0.0.0",
+                &AtomicBool::new(false)
+            )
+            .unwrap()["available"],
+            true
+        );
+        job.join().unwrap();
+        let (mut a, _b) = UnixStream::pair().unwrap();
+        a.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        assert_eq!(
+            read_exact(
+                &mut a,
+                &mut [0; 8],
+                &AtomicBool::new(true),
+                Instant::now() + Duration::from_secs(1)
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+    #[test]
+    fn changed_account_drops_previous_owner_evidence() {
+        let job =
+            thread::spawn(|| serde_json::from_value(json!({"a":{"available":true}})).unwrap());
+        let mut check = Check {
+            request: "fixture".into(),
+            owner: "old".into(),
+            background: false,
+            previous: serde_json::from_value(json!({"a":{"available":true}})).unwrap(),
+            ids: vec!["a".into()],
+            stop: Arc::new(AtomicBool::new(false)),
+            job: Some(job),
+        };
+        let mut data = json!({"gameUpdates":{"a":{"checking":true}}});
+        assert!(check.settle(&mut data, Some("new")));
+        assert!(data["gameUpdates"].get("a").is_none());
+    }
+    #[test]
+    fn stop_keeps_already_verified_rows_but_restores_unfinished_targets() {
+        let job = thread::spawn(|| {
+            serde_json::from_value(
+                json!({"a":{"checking":false,"available":true,"latestVersion":"3.0.0.0"}}),
+            )
+            .unwrap()
+        });
+        let mut check = Check {
+            request: "fixture".into(),
+            owner: "same".into(),
+            background: false,
+            previous: serde_json::from_value(
+                json!({"b":{"checking":false,"available":false,"latestVersion":"1.0.0.0"}}),
+            )
+            .unwrap(),
+            ids: vec!["a".into(), "b".into()],
+            stop: Arc::new(AtomicBool::new(true)),
+            job: Some(job),
+        };
+        let mut data = json!({"gameUpdates":{"a":{"checking":true},"b":{"checking":true}}});
+        assert!(check.settle(&mut data, Some("same")));
+        assert_eq!(data["gameUpdates"]["a"]["latestVersion"], "3.0.0.0");
+        assert_eq!(data["gameUpdates"]["b"]["available"], false);
+    }
+    #[test]
+    fn cancelled_check_restores_previous_versions_and_drops_unverified_new_rows() {
+        let mut data = json!({"gameUpdates":{"a":{"checking":true},"b":{"checking":true}}});
+        let previous = serde_json::from_value(
+            json!({"a":{"checking":false,"available":true,"latestVersion":"2.0.0.0"}}),
+        )
+        .unwrap();
+        restore(&mut data, &["a".into(), "b".into()], &previous);
+        assert_eq!(data["gameUpdates"]["a"]["available"], true);
+        assert!(data["gameUpdates"].get("b").is_none());
+    }
+}

@@ -1,0 +1,118 @@
+import { PadScrollHook, PadScrollLayer } from "../primitives.slint";
+// DLC / game content management (ui-inventory S-13, `GameContentDialog`).
+// Modal 760 px (94vw, max 85vh): title + policy line, loading/error, the item
+// list with access+status and per-status action enablement, the queue note and
+// Refresh/Close. The confirmation for an install reuses the shared dialog.
+
+import { ScrollView } from "std-widgets.slint";
+import { Tokens } from "../tokens.slint";
+import { SecondaryButton, Ring, Kind, Focus, Spinner } from "../primitives.slint";
+import { ContentItem } from "../models.slint";
+
+export component ContentDialog inherits Rectangle {
+    in property <string> title;
+    in property <string> game-title;
+    in property <string> policy;
+    in property <string> loading-label;
+    in property <string> error;
+    in property <string> runtime-warning;
+    in property <string> queue-note;
+    in property <string> refresh-label;
+    in property <string> close-label;
+    in property <string> empty-label;
+    in property <bool> loading: false;
+    in property <bool> busy: false;
+    in property <string> pending: "";
+    in property <[ContentItem]> items;
+    callback refreshed;
+    callback closed;
+    callback install(string);
+
+    changed loading => { results.content-y = 0px; }
+
+    background: #000000b3;
+    TouchArea {
+        enabled: root.pending == "";
+        clicked => { root.closed(); }
+    }
+    dialog := Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: max(12px, (parent.height - self.height) / 2);
+        width: min(parent.width - 40px, 760px);
+        height: min(parent.height * 0.85, header.preferred-height + rows.preferred-height + 124px);
+        background: Tokens.dialog-background;
+        border-width: 1px;
+        border-color: Tokens.dialog-border;
+        border-radius: 8px;
+        clip: true;
+        TouchArea { }
+        body := VerticalLayout {
+            x: 24px;
+            y: 22px;
+            width: parent.width - 48px;
+            height: parent.height - 44px;
+            spacing: 10px;
+            header := VerticalLayout {
+                spacing: 4px;
+                Text { text: root.title; color: Tokens.text; font-size: 22px; font-weight: 650; wrap: word-wrap; }
+                Text { text: root.game-title; color: Tokens.muted; font-size: 13px; wrap: word-wrap; }
+                if root.policy != "": Text { text: root.policy; color: Tokens.muted; font-size: 12px; wrap: word-wrap; }
+            }
+            results := ScrollView {
+                PadScrollHook { layer: PadScrollLayer.content; advance(delta) => { results.content-y = max(min(0px, results.visible-height - results.content-height), min(0px, results.content-y - delta)); } }
+                min-height: 0px;
+                vertical-stretch: 1;
+                content-width: self.visible-width;
+                content-height: rows.preferred-height;
+                rows := VerticalLayout {
+                    width: results.visible-width - 8px;
+                    height: self.preferred-height;
+                    spacing: 10px;
+                    if root.loading: HorizontalLayout {
+                        spacing: 8px;
+                        height: 28px;
+                        Spinner { spinner-size: 16px; }
+                        Text { text: root.loading-label; color: Tokens.muted; font-size: 12px; vertical-alignment: center; }
+                    }
+                    if root.error != "": Text { text: root.error; color: Tokens.danger; font-size: 12px; wrap: word-wrap; }
+                    if root.runtime-warning != "": Text { text: root.runtime-warning; color: Tokens.danger; font-size: 12px; wrap: word-wrap; }
+                    for item[i] in root.items : Rectangle {
+                        height: max(64px, item-copy.preferred-height + 24px);
+                        background: transparent;
+                        border-width: 1px;
+                        border-color: #40444a;
+                        border-radius: 6px;
+                        item-copy := VerticalLayout {
+                            x: 14px;
+                            y: 12px;
+                            width: parent.width - (item.action != "" ? 190px : 28px);
+                            height: self.preferred-height;
+                            spacing: 4px;
+                            Text { text: item.title; color: Tokens.text; font-size: 14px; font-weight: 600; wrap: word-wrap; }
+                            Text { text: item.status; color: #b6bec8; font-size: 12px; wrap: word-wrap; }
+                            if item.detail != "": Text { text: item.detail; color: Tokens.muted; font-size: 11px; wrap: word-wrap; }
+                        }
+                        if item.action != "": SecondaryButton {
+                            x: parent.width - self.width - 14px;
+                            y: (parent.height - self.height) / 2;
+                            label: item.action;
+                            enabled: item.action-enabled && !root.busy && root.pending == "";
+                            busy: root.pending == item.product-id;
+                            focus-id: 10100 + i;
+                            clicked => { root.install(item.product-id); }
+                        }
+                    }
+                    if root.items.length == 0 && !root.loading && root.error == "": Text { text: root.empty-label; color: Tokens.muted; font-size: 13px; wrap: word-wrap; }
+                    if root.queue-note != "": Text { text: root.queue-note; color: Tokens.muted; font-size: 12px; wrap: word-wrap; }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                height: 44px;
+                SecondaryButton { label: root.refresh-label; enabled: !root.loading && root.pending == ""; focus-id: 10190; clicked => { root.refreshed(); } }
+                SecondaryButton { label: root.close-label; enabled: root.pending == ""; focus-id: 10191; clicked => { root.closed(); } }
+            }
+        }
+    }
+}

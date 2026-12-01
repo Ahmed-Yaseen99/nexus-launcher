@@ -1,0 +1,91 @@
+// Design tokens. Controls use the approved Soft B design (2026-11-22).
+// Existing primary-action and Xbox accent greens are preserved.
+// Source of truth: upstream/src/renderer/styles.css (tokens block plus the
+// desktop storefront overrides), controls.css (control geometry, focus ring,
+// switch), game-details.css, xbox-social.css, xbox-desktop-social.css,
+// notifications.css and tooltip.css. Approved control tokens override that baseline.
+
+export global Tokens {
+    // styles.css :root and the later desktop-storefront block.
+    out property <color> background: #17191c;
+    out property <color> canvas: #1d1f24;
+    out property <color> sidebar: #25282e;
+    out property <color> surface: #282b31;
+    out property <color> surface-hover: #343840;
+    out property <color> card-hover: #24272b;
+    out property <color> line: #ffffff1f;
+    out property <color> text: #f5f5f5;
+    out property <color> muted: #b4b8bf;
+    out property <color> faint: #737980;
+    out property <color> green: #65a945;
+    out property <color> green-hover: #75b755;
+    out property <color> action-green: #2e7d32;
+    out property <color> action-green-hover: #358237;
+    out property <color> danger: #f17070;
+    out property <color> focus-ring: #a9d792;
+    out property <color> control-border: #303640;
+    out property <color> amber: #e3bd69;
+    out property <color> scroll-track: #2a2d31;
+
+    // Topbar and navigation (desktop overrides).
+    out property <color> topbar: #202228;
+    out property <color> search-background: #303640;
+    out property <color> search-border: #303640;
+    out property <color> nav-active: #383d46;
+    out property <color> nav-hover: #30343a;
+    out property <color> nav-bar: #8e969e;
+
+    // Approved shared controls, including desktop-select chrome.
+    out property <length> control-font-size: 14px;
+    out property <length> control-icon-size: 18px;
+    // Buttons.
+    out property <color> secondary-background: #303640;
+    out property <color> secondary-hover: #414d5d;
+    out property <color> primary-text: #ffffff;
+
+    // Cards and inputs.
+    out property <color> card-background: #282b31;
+    out property <color> card-border: #ffffff0f;
+    out property <color> input-background: #303640;
+    out property <color> placeholder-background: #30343a;
+    out property <color> menu-background: #30343a;
+    out property <color> menu-border: #575d65;
+    out property <color> dialog-background: #292d33;
+    out property <color> dialog-border: #636971;
+    out property <color> backdrop: #000000b3;
+    out property <color> progress-track: #3b3f44;
+    out property <color> progress-fill: #529b48;
+
+    // Social surface palette (xbox-social.css --social-* and the Xbox accent).
+    out property <color> social-app: #1a1b1e;
+    out property <color> social-surface: #24262a;
+    out property <color> social-button: #303640;
+    out property <color> social-hover: #414d5d;
+    out property <color> social-muted: #ffffffa6;
+    out property <color> social-divider: #ffffff1f;
+    out property <color> social-accent: #00cc6a;
+    out property <color> social-own-bubble: #006d3b;
+    out property <color> social-other-bubble: #3a3e46;
+
+    // Geometry from the effective CSS.
+    out property <length> sidebar-width: 242px;
+    out property <length> sidebar-compact-width: 82px;
+    out property <length> topbar-height: 62px;
+    out property <length> nav-item-height: 51px;
+    out property <length> control-height: 44px;
+    out property <length> control-radius: 14px;
+    out property <length> card-radius: 7px;
+    out property <length> button-min-height: 40px;
+    out property <length> button-radius: 14px;
+    out property <length> tooltip-max-width: 360px;
+    out property <length> shelf-width: 440px;
+    out property <length> breakpoint-narrow-sidebar: 1100px;
+    out property <length> breakpoint-narrow-page: 820px;
+    out property <length> breakpoint-page-1280: 1280px;
+    out property <length> breakpoint-details: 1000px;
+
+    // Typography: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif with
+    // Noto Sans fallback for the CJK catalogs. No downloaded font.
+    out property <string> font-family: "Noto Sans";
+    out property <string> mono-family: "DejaVu Sans Mono";
+}
