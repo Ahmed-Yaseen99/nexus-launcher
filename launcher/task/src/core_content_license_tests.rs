@@ -70,3 +70,20 @@ fn content_license_framing_ignores_partial_overlong_and_superseded_output() {
     pipe.consume(b"NEXUS_CONTENT_LICENSE_DIAGNOSTIC_V1 content-request 0\nNEXUS_CONTENT_LICENSE_DIAGNOSTIC_V1 content-cache-used 0\n");
     assert_eq!(pipe.trail.failure(), None);
 }
+
+#[test]
+fn transfer_diagnostics_report_the_stage_without_raw_backend_text() {
+    let mut pipe=Pipe::default();
+    pipe.consume(b"NEXUS_TRANSFER_DIAGNOSTIC_V1 metadata-http 403\n");
+    assert_eq!(pipe.trail.failure(), Some(Failure::DownloadHttp(403)));
+    pipe.consume(b"NEXUS_TRANSFER_DIAGNOSTIC_V1 metadata-invalid 0\n");
+    assert_eq!(pipe.trail.failure(), Some(Failure::PackageMetadata));
+    pipe.consume(b"NEXUS_TRANSFER_DIAGNOSTIC_V1 transfer-io 0 private-token\n");
+    assert_eq!(pipe.trail.failure(), Some(Failure::PackageMetadata));
+    pipe.consume(b"NEXUS_TRANSFER_DIAGNOSTIC_V1 msixvc2-unsupported 403\n");
+    assert_eq!(pipe.trail.failure(), Some(Failure::PackageMetadata));
+    pipe.consume(b"NEXUS_TRANSFER_DIAGNOSTIC_V1 msixvc2-unsupported 0\n");
+    let failure = pipe.trail.failure().unwrap();
+    assert_eq!(failure, Failure::Msixvc2Unsupported);
+    assert!(failure.to_string().contains("cannot install or update it yet"));
+}

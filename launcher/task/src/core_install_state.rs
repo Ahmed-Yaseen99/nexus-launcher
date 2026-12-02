@@ -14,6 +14,8 @@ use crate::core_package_plan::content_id;
 
 #[path = "core_install_evidence.rs"]
 pub(crate) mod evidence;
+#[path = "core_msixvc2_receipt.rs"]
+mod msixvc2_receipt;
 
 const PREFIX: &str = "rust-install-";
 const RECORD_LIMIT: u64 = 16384;
@@ -381,7 +383,22 @@ impl<'a> Receipt<'a> {
             .ok_or_else(||invalid("No completed bytes"))?;
         let stage=checked_stage(self.profile,self.owner,&self.leaf,&self.row)?;
         let base = self.row["base"].as_str().ok_or_else(||invalid("Invalid base ID"))?;
-        let proof = if self.row["kind"]=="content" {
+        let proof = if final_frame["installFormat"] == "MSIXVC2" {
+            if !self.uses_named_destination() || !self.fresh_evidence || self.recovered
+                || self.row["selectedAddons"].as_array().is_none_or(|rows| !rows.is_empty())
+                || final_frame["launchAvailable"] != false || final_frame["totalBytes"].as_u64() != Some(bytes)
+            {
+                return Err(invalid("MSIXVC2 requires a fresh standalone installation without launch"));
+            }
+            let content = self.row["content"].as_str().ok_or_else(|| invalid("Invalid content ID"))?;
+            let digest = msixvc2_receipt::verified(&stage, self.owner, base, content)?;
+            self.row["installFormat"] = "MSIXVC2".into();
+            self.row["msixvc2ReceiptSha256"] = digest.into();
+            if let Some(logical) = final_frame["declaredLogicalBytes"].as_u64().filter(|n| *n <= (1_u64 << 53) - 1) {
+                self.row["declaredLogicalBytes"] = logical.into();
+            }
+            None
+        } else if self.row["kind"]=="content" {
             verify_content(self.profile,self.owner,&stage,&self.row)?;
             None
         } else {
@@ -410,6 +427,7 @@ pub(crate) fn has_update_container(path: &Path, owner: u32) -> io::Result<bool> 
 pub(crate) fn update_target(profile: &Path, dir: &File, owner: u32, id: &str) -> io::Result<Value> {
     if !valid_leaf(id) { return Err(invalid("Invalid saved game id")); }
     let row = read_json(dir, &format!("{PREFIX}{id}.json"), owner)?;
+    if row["installFormat"] == "MSIXVC2" { return Err(invalid("Updating an MSIXVC2 installation is not supported")); }
     if row["state"] != "complete" || row["kind"] == "content" || !matches!(row["schema"].as_u64(), Some(1|2|3|NAMED_BASE_SCHEMA)) { return Err(invalid("No complete saved installation to update")); }
     let stage = checked_stage(dir, owner, id, &row)?;
     let library = crate::core_game_libraries::recorded(profile, dir, owner, &row["library"])?;
@@ -491,6 +509,7 @@ pub(crate) fn complete_folder(profile: &Path, id: &str) -> io::Result<(PathBuf,F
     let owner = fs::metadata("/proc/self")?.uid();
     let dir = crate::core::profile_directory(profile,owner)?;
     let row = read_json(&dir,&format!("{PREFIX}{id}.json"),owner)?;
+    if row["installFormat"] == "MSIXVC2" { return Err(invalid("This MSIXVC2 installation cannot be launched yet")); }
     if row["state"] != "complete" || !row["kind"].is_null() || !row["parentInstall"].is_null() {
         return Err(invalid("No completed base installation is recorded"));
     }
@@ -568,7 +587,24 @@ pub(crate) fn projection(profile: &Path, dir: &File, owner: u32) -> io::Result<(
         if schema==Some(4) && row["state"]=="complete" && bytes.is_some(){
             completed=checked_stage(dir,owner,leaf,&row).and_then(|stage|verify_content(dir,owner,&stage,&row)).is_ok();
         }
-        if schema!=Some(4) && row["state"]=="complete" && bytes.is_some() {
+        if row["installFormat"] == "MSIXVC2" {
+            if schema == Some(NAMED_BASE_SCHEMA) && row["state"] == "complete" && bytes.is_some()
+                && row["content"].as_str().is_some_and(|content| {
+                    checked_stage(dir, owner, leaf, &row)
+                        .and_then(|stage| msixvc2_receipt::verified(&stage, owner, base, content))
+                        .is_ok_and(|digest| row["msixvc2ReceiptSha256"].as_str() == Some(digest.as_str()))
+                })
+            {
+                completed = true;
+                let mut game = json!({"id":leaf,"title":title,"path":destination,"storeId":base,"library":row["library"],
+                    "offerProductId":offer,"installFormat":"MSIXVC2","installState":"staged",
+                    "launchAvailable":false,"installMessage":"Installed. Playing is not supported for this package yet."});
+                if let Some(account) = crate::core_saved_accounts::license_account(&row["licenseAccount"]) {
+                    game["licenseAccount"] = account.into();
+                }
+                games.push(game);
+            }
+        } else if schema!=Some(4) && row["state"]=="complete" && bytes.is_some() {
             if let Ok((package,executable))=checked_stage(dir,owner,leaf,&row).and_then(|stage|verified_game(&stage,base,owner)) {
                 completed=true;
                 let addons=crate::core_content_install::Addon::parse(&row["selectedAddons"]).ok_or_else(||invalid("Invalid saved add-on selection"))?;
@@ -581,10 +617,16 @@ pub(crate) fn projection(profile: &Path, dir: &File, owner: u32) -> io::Result<(
             }
         }
         let recover = !completed && resumable(dir, owner, leaf, &row);
-        downloads.push(json!({"id":leaf,"title":title,"productId":offer,"baseProductId":base,"kind":if schema==Some(4){"content"}else{"install"},"gameId":row["parentInstall"],
+        let mut download = json!({"id":leaf,"title":title,"productId":offer,"baseProductId":base,"kind":if schema==Some(4){"content"}else{"install"},"gameId":row["parentInstall"],
             "status":if completed {"completed"} else if recover {"paused"} else {"failed"},"downloadedBytes":bytes.unwrap_or(0),
             "destination":destination,"recovered":recover,"canResumeRecovered":recover,
-            "error":if completed || recover {None} else {Some("The install was interrupted or its files could not be verified.")}}));
+            "error":if completed || recover {None} else {Some("The install was interrupted or its files could not be verified.")}});
+        if completed && row["installFormat"] == "MSIXVC2" {
+            download["installFormat"] = "MSIXVC2".into();
+            download["totalBytes"] = bytes.into();
+            download["declaredLogicalBytes"] = row["declaredLogicalBytes"].clone();
+        }
+        downloads.push(download);
     }
     for row in pending{if !downloads.iter().any(|d|d["id"]==row["id"]||(d["kind"]=="content"&&d["gameId"]==row["gameId"]&&d["productId"]==row["productId"])){downloads.push(row);}}
     games.sort_by(|a,b|a["id"].as_str().cmp(&b["id"].as_str()));

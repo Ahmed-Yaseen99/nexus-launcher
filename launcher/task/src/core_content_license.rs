@@ -20,6 +20,12 @@ pub(crate) enum Failure {
     CacheAccount,
     CacheClock,
     CachePurged,
+    DownloadHttp(u16),
+    DownloadTimeout,
+    PackageMetadata,
+    Msixvc2Unsupported,
+    DownloadInterrupted,
+    DownloadIo,
 }
 
 impl fmt::Display for Failure {
@@ -33,6 +39,12 @@ impl fmt::Display for Failure {
             Http(429) => "Microsoft content licensing is rate-limiting requests (HTTP 429). Wait before trying again.",
             Http(code @ 500..=599) => return write!(f, "Microsoft content licensing returned a server error (HTTP {code}). Try again later."),
             Http(_) => "Microsoft content licensing returned an unexpected HTTP status. Share the backend diagnostic log.",
+            DownloadHttp(code) => return write!(f, "The download server returned HTTP {code}. Resume to request a new download link."),
+            DownloadTimeout => "The download server timed out. Resume to try again.",
+            PackageMetadata => "The package metadata could not be read. The update could not continue.",
+            Msixvc2Unsupported => "This game uses the new MSIXVC2 package format. This version of Nexus cannot install or update it yet.",
+            DownloadInterrupted => "The download was interrupted or the server returned incomplete data. Resume to try again.",
+            DownloadIo => "The installer could not read or write download data. Check drive access and free space.",
             Timeout => "Microsoft content licensing timed out. Check your connection and try again.",
             Request => "The Microsoft content-license request could not be completed. Check your connection and try again.",
             Size => "The content-license response exceeded the safety limit. Share the backend diagnostic log.",
@@ -60,7 +72,8 @@ fn record(line: &[u8]) -> Option<Option<Failure>> {
     if line.len() > MAX_LINE {
         return None;
     }
-    let raw = line.strip_prefix(PREFIX)?;
+    let transfer = line.strip_prefix(b"NEXUS_TRANSFER_DIAGNOSTIC_V1 ");
+    let raw = transfer.or_else(||line.strip_prefix(PREFIX))?;
     let split = raw.iter().position(|&byte| byte == b' ')?;
     let code = match &raw[split + 1..] {
         b"0" => 0,
@@ -69,6 +82,17 @@ fn record(line: &[u8]) -> Option<Option<Failure>> {
         }
         _ => return None,
     };
+    if transfer.is_some() {
+        return Some(Some(match &raw[..split] {
+            b"metadata-http" | b"transfer-http" if (400..=599).contains(&code) => DownloadHttp(code),
+            b"metadata-headers-timeout" | b"transfer-headers-timeout" | b"transfer-idle-timeout" => DownloadTimeout,
+            b"metadata-invalid" | b"metadata-encoding" => PackageMetadata,
+            b"msixvc2-unsupported" if code == 0 => Msixvc2Unsupported,
+            b"metadata-request" | b"transfer-eof" | b"transfer-range" | b"transfer-encoding" | b"transfer-size" => DownloadInterrupted,
+            b"transfer-io" => DownloadIo,
+            _ => return None,
+        }));
+    }
     Some(match &raw[..split] {
         b"content-parsed"
         | b"content-cache-used"

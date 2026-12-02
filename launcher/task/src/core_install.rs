@@ -160,6 +160,11 @@ fn selected_base<'a>(plan: &'a Value, offer: &str, market: &str, content: &str) 
     row["productId"].as_str().filter(|id| product_id(id)).ok_or_else(refuse)
 }
 
+fn supports_fresh_msixvc2(help: &[u8]) -> bool {
+    help.split(|b| *b == b'\n')
+        .any(|line| line.strip_suffix(b"\r").unwrap_or(line) == b"Nexus capabilities: msixvc2-fresh-v1")
+}
+
 impl Prepared {
     pub(crate) fn account_matches(&self, account: &str) -> bool { self.account == account }
     pub(crate) fn lend_play(&self,command:&Command)->io::Result<DownloadPlay> {
@@ -278,7 +283,17 @@ impl Prepared {
             &self.market, &self.title, &location, &leaf, &stage, &self.account, &self.addons)?.with_fresh_evidence();
         let destination = receipt.streaming_destination()?;
         if let Some(protected) = &self.play_protected { allow_play_destination(&destination, protected)?; }
-        Ok((self.streaming_into(&destination, Path::new(".")), receipt))
+        let mut command = self.streaming_into(&destination, Path::new("."));
+        if self.addons.is_empty() {
+            let mut capabilities = portable_command(&self.profile, &self.binary);
+            capabilities.args(["streaming", "--help"]);
+            if crate::core_account::read_bounded(&mut capabilities, 16 * 1024, std::time::Duration::from_secs(3))
+                .is_ok_and(|bytes| supports_fresh_msixvc2(&bytes))
+            {
+                command.arg("--fresh-msixvc2");
+            }
+        }
+        Ok((command, receipt))
     }
 
     pub(crate) fn recover_streaming(&self, configured: &str, id: &str) -> io::Result<(Command, Receipt<'_>)> {
@@ -356,6 +371,13 @@ impl Prepared {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn msixvc2_is_negotiated_only_with_the_exact_backend_capability() {
+        assert!(supports_fresh_msixvc2(b"Usage: streaming\nNexus capabilities: msixvc2-fresh-v1\r\n"));
+        assert!(!supports_fresh_msixvc2(b"Nexus capabilities: update-recovery-v1\n"));
+        assert!(!supports_fresh_msixvc2(b"Nexus capabilities: msixvc2-fresh-v10\n"));
+    }
 
     #[test]
     fn install_folder_reservation_never_reuses_a_case_variant_file_or_symlink() {

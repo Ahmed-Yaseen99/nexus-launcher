@@ -565,7 +565,8 @@ fn drive(mut job: Job<'_>, row: &Mutex<Value>, rx: &mpsc::Receiver<Control>) -> 
             Progress::UpdateReady(_)=>return Err(invalid("A staged update requires its owned update controller")),
             Progress::Failed => {
                 job.settle_telemetry(&mut row.lock().unwrap());
-                return Err(job.license_failure().map_or_else(||invalid("The native installation did not finish"),io::Error::other));
+                let fallback=if row.lock().unwrap()["kind"]=="update"{"The game update could not finish. Resume to try again."}else{"The native installation did not finish"};
+                return Err(job.license_failure().map_or_else(||invalid(fallback),io::Error::other));
             }
         }
         if draining && cancel_reply.is_none() && !job.control_pending() {

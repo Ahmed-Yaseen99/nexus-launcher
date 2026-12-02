@@ -61,6 +61,10 @@ impl Stream {
         let total = progress["totalBytes"].as_u64();
         row["downloadedBytes"] = completed.into();
         row["totalBytes"] = total.into();
+        if progress["installFormat"] == "MSIXVC2" && progress["launchAvailable"] == false {
+            row["installFormat"] = "MSIXVC2".into();
+            row["declaredLogicalBytes"] = counter("declaredLogicalBytes").into();
+        }
         row["progress"] = total.filter(|n| *n > 0 && completed <= *n)
             .map(|n| (100.0 * completed as f64 / n as f64).min(99.9)).into();
         row["networkBytes"] = counter("networkBytes").into();

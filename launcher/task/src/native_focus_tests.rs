@@ -3326,6 +3326,43 @@ fn download_telemetry_compiled_queue_shows_rate_breakdown_and_eta_only_when_know
 }
 
 #[test]
+fn compiled_msixvc2_download_shows_payload_size_and_installed_without_play() {
+    use serde_json::json;
+    use slint::Model;
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform { window: window.clone(), clock })).unwrap();
+    let ui = crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(1280, 800));
+    ui.show().unwrap();
+    let mut ctrl = Controller::new(crate::i18n::Lang::new("en"));
+    ctrl.page = "downloads".into();
+    let mut installed = json!({"settings":{"firstRunCompleted":true},"portablePlay":true,
+        "games":[],"downloads":[{"id":"fixture","title":"Morrowind","status":"running","kind":"install",
+            "installFormat":"MSIXVC2","phase":"downloading","downloadedBytes":16_777_216,
+            "totalBytes":812_383_792,"progress":2.0,"canPause":false}]});
+    ctrl.apply_snapshot(&ui, &installed);
+    let row = ui.get_queue_rows().row_data(0).unwrap();
+    assert!(row.status.contains("Downloading game files"));
+    let size = crate::domain::snapshot::size_text(812_383_792.0);
+    assert!(row.status.contains(&size));
+    assert!(!row.pause_enabled);
+
+    installed["downloads"][0]["status"] = "completed".into();
+    installed["downloads"][0]["downloadedBytes"] = 812_383_792u64.into();
+    installed["games"] = json!([{"id":"fixture","title":"Morrowind","path":"/unexecuted",
+        "installState":"staged","installFormat":"MSIXVC2","launchAvailable":false}]);
+    ctrl.apply_snapshot(&ui, &installed);
+    let row = ui.get_queue_rows().row_data(0).unwrap();
+    assert_eq!(row.percent, "100%");
+    assert!(row.status.contains("Installed, launch unavailable") && row.status.contains(&size));
+    let (wire, _requests) = crate::wire::Wire::capturing_for_tests();
+    ctrl.intent(&ui, &wire, "fixture", &crate::domain::connection::Connection::Ready, "open-library-game", "fixture", "");
+    assert_eq!(ui.get_detail_readiness(), "Installed, launch unavailable");
+    assert!(!ui.get_detail_play_enabled() && !ui.get_detail_update_enabled());
+}
+
+#[test]
 fn compiled_content_license_failure_shows_safe_actionable_guidance() {
     use serde_json::json;
     use slint::Model;

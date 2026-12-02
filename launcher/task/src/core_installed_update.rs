@@ -401,8 +401,28 @@ fn run(
     if imported::draining_before_spawn(rx) {
         return Ok(());
     }
-    drive_with_limit(profile,live,&mut command,|c|Job::spawn_installed_update(c,completion),row,rx)?;
-    Ok(())
+    let result=drive_with_limit(profile,live,&mut command,|c|Job::spawn_installed_update(c,completion),row,rx);
+    if let Err(error)=&result {
+        if crate::core_content_license::Failure::from_io(error)==Some(crate::core_content_license::Failure::PackageMetadata)
+            && zip_update_header(&path,uid).unwrap_or(false) {
+            return Err(invalid("Microsoft Store sent an update in a package format Nexus cannot install yet."));
+        }
+    }
+    result.map(|_| ())
+}
+
+// Read only the pinned install folder's partial package header, never arbitrary
+// backend stderr or archive contents. This changes presentation, not recovery.
+fn zip_update_header(path:&Path,uid:u32)->io::Result<bool> {
+    let root=crate::core::directory(path)?;
+    let mut file=OpenOptions::new().read(true)
+        .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW|nix::fcntl::OFlag::O_NONBLOCK).bits())
+        .open(beneath(&root).join(".xodus-streaming-tmp.msixvc"))?;
+    let meta=file.metadata()?;
+    if !meta.is_file() || meta.uid()!=uid || meta.nlink()!=1 {return Ok(false);}
+    let mut header=[0;4];
+    file.read_exact(&mut header)?;
+    Ok(header==*b"PK\x03\x04")
 }
 
 pub(crate) struct Completion<'a> {

@@ -306,6 +306,10 @@ pub fn paint(ctrl: &mut Controller, ui: &App) {
         spotlight_art = ctrl.peek_blur(art.as_deref());
         state = match game.install_state.as_str() {
             "ready" => t.t("ui.ready_5fa7aac"),
+            "staged" => {
+                tone = "amber";
+                t.text_cs("Installed, launch unavailable", "Nainstalováno, spuštění není dostupné")
+            }
             "incomplete" => {
                 tone = "amber";
                 t.t("ui.incomplete_75f33cd")
@@ -1155,6 +1159,7 @@ fn paint_detail(ctrl: &mut Controller, ui: &App) {
         Some(game) => {
             let label = match game.install_state.as_str() {
                 "ready" => t.t("ui.installed_f8b32f4"),
+                "staged" => t.text_cs("Installed, launch unavailable", "Nainstalováno, spuštění není dostupné"),
                 "incomplete" => t.t("ui.incomplete_75f33cd"),
                 "imported" => t.t("ui.imported_321f179"),
                 _ => t.t("ui.not_installed_d177cdc"),
@@ -1183,7 +1188,8 @@ fn paint_detail(ctrl: &mut Controller, ui: &App) {
         else if ctrl.detail_bundle_install() { t.text_cs("Verify and install","Ověřit a instalovat") }
         else if ctrl.detail_subscription_base().is_some() { t.text_cs("Install base game","Instalovat základní hru") }
         else { t.t("ui.install_569ca49") }.into());
-    ui.set_detail_play_enabled(can_stop || ctrl.can_launch_detail() || ctrl.can_install_detail());
+    let staged = game.as_ref().is_some_and(|game| game.install_state == "staged");
+    ui.set_detail_play_enabled(!staged && (can_stop || ctrl.can_launch_detail() || ctrl.can_install_detail()));
     ui.set_detail_play_busy(launch_busy && !can_stop);
     let update = if installed && !launch_busy {ctrl.game_update_button(&detail.id)} else {None};
     ui.set_detail_update_enabled(update.as_ref().is_some_and(|item|item.enabled));
@@ -1539,13 +1545,20 @@ fn paint_queue(ctrl: &mut Controller, ui: &App) {
         } else { match task.phase.as_str() {
             "initializing"=>t.text_cs("Preparing download","Připravuji stahování"),
             "metadata"=>t.text_cs("Reading package metadata","Načítám metadata balíčku"),
+            "downloading" if task.msixvc2 => t.text_cs("Downloading game files", "Stahuji soubory hry"),
             "downloading" if task.reused_bytes.is_some()=>t.text_cs("Updating files from local data and downloads","Aktualizuji soubory z místních dat a stahování"),
             "downloading"=>t.text_cs("Downloading and extracting game files","Stahuji a rozbaluji soubory hry"),
             "finalizing"|"complete" if !complete=>t.text_cs("Finalizing installation","Dokončuji instalaci"),
             _=>t.text(&task.phase),
         }};
         if recovering { phase = t.text("Checking saved download…"); }
-        if complete { phase = t.t("message.installation_complete_2cee7aa"); }
+        if complete {
+            phase = if task.msixvc2 {
+                t.text_cs("Installed, launch unavailable", "Nainstalováno, spuštění není dostupné")
+            } else {
+                t.t("message.installation_complete_2cee7aa")
+            };
+        }
         else if phase.is_empty() { phase = title_case(&task.status); }
         if let Some(total) = task.total_bytes.or_else(|| complete.then_some(task.downloaded_bytes).flatten()).filter(|total| *total > 0.0) {
             phase.push_str(&format!(" · {} / {}", snapshot::size_text(task.downloaded_bytes.unwrap_or(0.0)), snapshot::size_text(total)));
@@ -2325,13 +2338,23 @@ fn paint_overlays(ctrl: &mut Controller, ui: &App) {
     if content_open && !location_step {
         let (plan,content,selected)=ctrl.install_content_selection().unwrap();
         let mut rows=Vec::new();
-        let size=|row:&Json,key:&str|package_bytes(row,key).map(snapshot::size_text).unwrap_or_else(||t.text("Unavailable"));
+        let package_sizes=|row:&Json| {
+            let download=package_bytes(row,"downloadBytes");
+            let installed=package_bytes(row,"installBytes");
+            let size=|bytes:Option<f64>|bytes.map(snapshot::size_text).unwrap_or_else(||t.text("Unavailable"));
+            // A catalog size can describe only a descriptor, not the payload it references.
+            if download.is_some() && installed.is_none() {
+                format!("{}: {} · {}",t.text_cs("Store reports","Store uvádí"),size(download),t.text_cs("Total size unavailable","Celková velikost není k dispozici"))
+            } else {
+                format!("{}: {} · {}: {}",t.text("Download"),size(download),t.text("Installed"),size(installed))
+            }
+        };
         if let Some(base)=plan.items("choices").iter().find(|r|r.text("contentId")==Some(content)) {
-            rows.push(crate::generated::InstallContentRow{content_id:content.into(),title:format!("{} ({})",base.text("title").unwrap_or("Base game"),t.text("Required")).into(),detail:format!("{}: {} · {}: {}",t.text("Download"),size(base,"downloadBytes"),t.text("Installed"),size(base,"installBytes")).into(),checked:true,enabled:false});
+            rows.push(crate::generated::InstallContentRow{content_id:content.into(),title:format!("{} ({})",base.text("title").unwrap_or("Base game"),t.text("Required")).into(),detail:package_sizes(base).into(),checked:true,enabled:false});
             for addon in base.items("addons") {
                 let cid=addon.text("contentId").unwrap_or("");let checked=selected.iter().any(|s|s==cid);
                 let enabled=addon.bool_or("installable",false)&&!cid.is_empty()&&(checked||selected.len()<32);
-                let detail=if addon.bool_or("licenseOnly",false){t.text("No separate download. The game verifies this license.")}else{format!("{}: {} · {}: {}",t.text("Download"),size(addon,"downloadBytes"),t.text("Installed"),size(addon,"installBytes"))};
+                let detail=if addon.bool_or("licenseOnly",false){t.text("No separate download. The game verifies this license.")}else{package_sizes(addon)};
                 rows.push(crate::generated::InstallContentRow{content_id:cid.into(),title:addon.text("title").unwrap_or("Add-on").into(),detail:detail.into(),checked,enabled});
             }
         }
@@ -2546,6 +2569,7 @@ fn paint_library(ctrl: &mut Controller, ui: &App, snapshot: &Json, games: &[Game
             _ => t.t("ui.local_installation_e5d8322"),
         };
         let (status, tone) = match game.install_state.as_str() {
+            "staged" => (t.text_cs("Installed, launch unavailable", "Nainstalováno, spuštění není dostupné"), "amber"),
             "incomplete" => (t.t("ui.incomplete_75f33cd"), "amber"),
             "imported" => (t.t("ui.imported_321f179"), "grey"),
             _ => {
