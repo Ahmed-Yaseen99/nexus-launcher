@@ -56,8 +56,15 @@ impl ReleaseFixture {
         assert!(service.approve_release(&self.state,"nexus",&"f".repeat(64)).is_err());
         assert!(service.approve_release(&json!({"settings":{}}),"nexus",result["available"]["candidateSha256"].as_str().unwrap()).is_err());
         let digest=&result["available"]["candidateSha256"];
-        assert!(service.approve_install(state,&[json!("nexus"),digest.clone(),json!({"allowCachyos":false,"allowPrerelease":true})]).is_err());
-        service.approve_install(state,&[json!("nexus"),digest.clone(),json!({"allowCachyos":false,"allowPrerelease":false})]).unwrap()
+        let mut args=vec![json!("nexus"),digest.clone(),json!({"allowCachyos":false,"allowPrerelease":true})];
+        if result["planId"].is_string() {
+            let mut unscoped=args.clone();unscoped[2]["allowPrerelease"]=false.into();
+            assert!(service.approve_install(state,&unscoped).is_err());
+            args.push(result["planId"].clone());
+        }
+        assert!(service.approve_install(state,&args).is_err());
+        args[2]["allowPrerelease"]=false.into();
+        service.approve_install(state,&args).unwrap()
     }
     fn scratch_count(&self)->usize {
         fs::read_dir(&self.root).unwrap().filter(|row|row.as_ref().unwrap().file_name().to_string_lossy().starts_with(".nexus-published-stage-")).count()

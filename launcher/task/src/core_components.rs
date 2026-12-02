@@ -297,6 +297,51 @@ fn family(root:&Path,id:&'static str,cancel:&AtomicBool,backend:Option<&str>,
     };
     (item,target)
 }
+
+fn installed_review_view(family: &str, root: &Path, row: &Value, target: Option<&ApprovedRelease>) -> Value {
+    let mut view = json!({
+        "id": family, "runtimeRoot": root, "currentVersion": row["currentVersion"],
+        "checking": false, "installSupported": true,
+        "updateAvailable": row["targetVersion"].is_string() && row["state"] != "unchanged",
+        "compatible": matches!(row["state"].as_str(), Some("ready" | "unchanged")),
+        "allowPrerelease": row["channel"] == "prerelease",
+    });
+    if let Some(target) = target {
+        view["updateAvailable"] = true.into();
+        view["compatible"] = true.into();
+        view["allowPrerelease"] = target.allow_prerelease.into();
+        view["available"] = json!({"version": target.tag, "channel": if target.prerelease {"prerelease"} else {"stable"},
+            "candidateSha256": target.candidate_sha256});
+    } else if row["targetVersion"].is_string() {
+        view["available"] = json!({"version": row["targetVersion"], "channel": row["channel"],
+            "candidateSha256": row["targetCandidateSha256"]});
+    }
+    if row["state"] == "deferred" { view["error"] = row["reason"].clone(); }
+    view
+}
+
+fn checked_runtime_review(policy: Review, root: Option<&Path>, sdk: Option<&str>, cancel: &AtomicBool,
+    read: impl FnMut(&str, u64) -> io::Result<Vec<u8>>,
+) -> io::Result<(Value, Vec<ApprovedRelease>)> {
+    if let Some(root) = root {
+        if review_pointer(Some(root), policy.family)?.is_some_and(|(_, pointer)| pointer["local"] != true) {
+            // An installed published build always follows its verified recorded
+            // channel, even when Check releases was clicked instead of Update all.
+            let (row, target) = family(root, policy.family, cancel, sdk, read);
+            check(cancel)?;
+            let mut view = installed_review_view(policy.family, root, &row, target.as_ref());
+            if target.is_some() {
+                view["planId"] = json!(nonce()?);
+                view["createdAt"] = json!(chrono::Utc::now().to_rfc3339());
+                view["scope"] = json!("runtime-family");
+            }
+            return Ok((view, target.into_iter().collect()));
+        }
+    }
+    review_release(policy, root, env!("CARGO_PKG_VERSION"), sdk.unwrap_or("0.0.0"), read)
+        .map(|view| (view, Vec::new()))
+}
+
 #[cfg(test)]
 pub(crate) fn batch_family_fixture(root:&Path,id:&'static str,read:impl FnMut(&str,u64)->io::Result<Vec<u8>>)->(Value,Option<ApprovedRelease>) {
     family(root,id,&AtomicBool::new(false),Some("0.2.15"),read)
@@ -425,12 +470,21 @@ impl Drop for Job {
         }
     }
 }
+pub(crate) const RUNTIME_UPDATE_MAX_AGE: Duration = Duration::from_secs(300);
+
+struct RuntimeUpdateReview {
+    approval: ApprovedRelease,
+    at: std::time::Instant,
+    view: Value,
+}
+
 #[derive(Default)]
 pub(crate) struct Planner {
     job: Option<Job>,
     last: Option<(Option<PathBuf>, Value)>,
     reviews: std::collections::BTreeMap<&'static str, Value>,
     policies: std::collections::BTreeMap<&'static str, (Review,Option<String>)>,
+    runtime_updates: std::collections::BTreeMap<&'static str, RuntimeUpdateReview>,
     batch:batch::State,
     backend_review:Option<(String,std::time::Instant)>,
     backend_plan:Option<(std::time::Instant,Value)>,
@@ -481,7 +535,7 @@ impl Planner {
         let worker = std::thread::Builder::new()
             .name("nexus-component-check".into())
             .spawn(move || discover(&snapshot, &signal))?;
-        self.last = None;self.batch.reset(Vec::new());
+        self.clear_batch_plan();
         self.job = Some(Job {
             request: request.into(),
             root,
@@ -543,15 +597,24 @@ impl Planner {
         let captured=root.clone();let cancel=Arc::new(AtomicBool::new(false));let signal=cancel.clone();
         let worker=std::thread::Builder::new().name("nexus-runtime-release-check".into()).spawn(move||{
             use std::os::unix::fs::MetadataExt;
-            let backend=crate::core_account::sdk_version(fs::metadata("/proc/self")?.uid()).unwrap_or_else(|_|"0.0.0".into());
-            review_release(policy,captured.as_deref(),env!("CARGO_PKG_VERSION"),&backend,|url,max|fetch(url,max,&signal)).map(|view|(view,Vec::new()))
+            let backend=crate::core_account::sdk_version(fs::metadata("/proc/self")?.uid()).ok();
+            checked_runtime_review(policy,captured.as_deref(),backend.as_deref(),&signal,|url,max|fetch(url,max,&signal))
         })?;
-        self.reviews.remove(policy.family);self.policies.remove(policy.family);
+        self.reviews.remove(policy.family);self.policies.remove(policy.family);self.runtime_updates.remove(policy.family);
         self.job=Some(Job{request:request.into(),root,kind:CheckKind::Runtime(policy),cancel,worker:Some(worker)});
         Ok(())
     }
-    pub fn reviews(&self)->Value {json!(self.reviews)}
-    pub fn clear_reviews(&mut self) {self.reviews.clear();self.policies.clear();}
+    pub fn reviews(&self)->Value {
+        let mut view = json!(self.reviews);
+        for (&family, update) in &self.runtime_updates { view[family] = update.view.clone(); }
+        view
+    }
+    pub fn clear_reviews(&mut self) {self.reviews.clear();self.policies.clear();self.runtime_updates.clear();}
+    pub fn clear_batch_plan(&mut self) {
+        self.last = None;
+        self.batch.reset(Vec::new());
+        self.runtime_updates.clear();
+    }
     pub(crate) fn approve_release(&self,snapshot:&Value,family:&str,expected:&str)->io::Result<ApprovedRelease> {
         if self.busy() {return Err(invalid("Wait for the active runtime check"));}
         let ((policy,active_pointer),review)=self.policies.get(family).zip(self.reviews.get(family)).ok_or_else(||invalid("Check this published runtime first"))?;
@@ -561,13 +624,41 @@ impl Planner {
             || !hex(&candidate["candidateSha256"]) || candidate["candidateSha256"]!=expected {
             return Err(invalid("The approved runtime release or folder changed. Check the release again."));
         }
+        let pointer = review_pointer(Some(&root), family)?;
+        if pointer.as_ref().is_some_and(|(_, value)| value["local"] != true) {
+            return Err(invalid("Review and confirm the installed runtime update before applying it."));
+        }
+        if pointer.as_ref().map(|(bytes, _)| pointer_digest(bytes)).as_ref() != active_pointer.as_ref() {
+            return Err(stale("The selected runtime changed. Check the release again."));
+        }
         Ok(ApprovedRelease{family:policy.family,allow_prerelease:policy.allow_prerelease,root,
             candidate_sha256:expected.into(),tag:candidate["version"].as_str().ok_or_else(||invalid("Missing approved release tag"))?.into(),
             prerelease:candidate["channel"]=="prerelease",active_pointer:active_pointer.clone(),exact_channel:None})
     }
     pub(crate) fn approve_install(&self,snapshot:&Value,args:&[Value])->io::Result<ApprovedRelease> {
-        let [family,digest,options]=args else {return Err(invalid("Choose one reviewed runtime release"));};
+        let (family, digest, options, plan_id) = match args {
+            [family, digest, options] => (family, digest, options, None),
+            [family, digest, options, Value::String(plan_id)] => (family, digest, options, Some(plan_id.as_str())),
+            _ => return Err(invalid("Choose one reviewed runtime release")),
+        };
         let policy=Review::parse(&[family.clone(),options.clone()])?;
+        if let Some(plan_id) = plan_id {
+            if self.busy() {return Err(invalid("Wait for the active runtime check"));}
+            let changed = || stale("The reviewed runtime update changed or expired. Check again.");
+            let review = self.runtime_updates.get(policy.family).ok_or_else(changed)?;
+            let approval = &review.approval;
+            let root = crate::core_runtime::configured_root(snapshot)?;
+            if review.at.elapsed() >= RUNTIME_UPDATE_MAX_AGE || review.view["planId"].as_str() != Some(plan_id)
+                || digest.as_str() != Some(approval.candidate_sha256.as_str()) || approval.root() != root.as_path()
+                || approval.exact_channel != Some(policy.allow_prerelease) {
+                return Err(changed());
+            }
+            let pointer = review_pointer(Some(&root), policy.family)?;
+            if !approval.matches_pointer(pointer.as_ref().map(|(bytes, _)| bytes.as_slice())) {
+                return Err(changed());
+            }
+            return Ok(approval.clone());
+        }
         if !hex(digest) || self.policies.get(policy.family).is_none_or(|(recorded,_)|*recorded!=policy) {
             return Err(invalid("Check this published runtime again before installing"));
         }
@@ -593,13 +684,33 @@ impl Planner {
         }
         self.refresh_review_compatibility();
     }
+    fn record_runtime_updates(&mut self, plan: &Value, targets: &[ApprovedRelease]) {
+        // Keep the exact channel and installed-pointer binding discovered for each family.
+        self.runtime_updates.clear();
+        let Some(items) = plan["items"].as_array() else { return; };
+        for approval in targets.iter().filter(|target| target.requires_installed_build()) {
+            let id = format!("runtime-{}", approval.family);
+            let Some(row) = items.iter().find(|row| row["id"] == id && row["state"] == "ready") else { continue; };
+            let mut view = installed_review_view(approval.family, approval.root(), row, Some(approval));
+            view["planId"] = plan["id"].clone();
+            view["createdAt"] = plan["createdAt"].clone();
+            self.record_runtime_update(approval.clone(), view);
+        }
+    }
+    fn record_runtime_update(&mut self, approval: ApprovedRelease, view: Value) {
+        let family = approval.family;
+        self.reviews.remove(family);
+        self.policies.remove(family);
+        self.runtime_updates.insert(family, RuntimeUpdateReview { approval, at: std::time::Instant::now(), view });
+    }
     #[cfg(test)]
     pub(crate) fn review_fixture(&mut self,snapshot:&Value,args:&[Value],
         read:impl FnMut(&str,u64)->io::Result<Vec<u8>>)->io::Result<Value> {
         let policy=Review::parse(args)?;
         let root=crate::core_runtime::configured_root(snapshot).ok();
-        let mut result=review_release(policy,root.as_deref(),env!("CARGO_PKG_VERSION"),"0.2.15",read)?;
-        self.record_review(policy,root.as_deref(),&mut result);
+        let (mut result, targets) = checked_runtime_review(policy, root.as_deref(), Some("0.2.15"), &AtomicBool::new(false), read)?;
+        if let Some(target) = targets.into_iter().next() { self.record_runtime_update(target, result.clone()); }
+        else { self.record_review(policy, root.as_deref(), &mut result); }
         Ok(result)
     }
     pub fn start_batch(&mut self,profile:&Path,request:&str,snapshot:&Value,args:&[Value],retry:bool)->io::Result<()> {
@@ -612,7 +723,9 @@ impl Planner {
         if crate::core_runtime::configured_root(snapshot).ok().as_ref()!=context.as_ref() {
             return Err(stale("The component update folder changed. Check again."));
         }
-        self.batch.start(profile,request,plan,args,retry)
+        self.batch.start(profile,request,plan,args,retry)?;
+        self.runtime_updates.clear();
+        Ok(())
     }
     pub fn poll_batch(&mut self)->Option<(String,io::Result<Value>)> {
         if let Some(result)=self.batch.poll() {
@@ -622,7 +735,7 @@ impl Planner {
         let result=self.backend_batch.poll()?;
         // A general plan can contain stale backend/runtime dependencies after
         // the backend pointer changes. A check alone must not discard it.
-        if backend_committed(&result.1){self.last=None;self.batch.reset(Vec::new());}
+        if backend_committed(&result.1){self.clear_batch_plan();}
         Some(result)
     }
     pub fn ready(&self) -> bool {
@@ -650,13 +763,18 @@ impl Planner {
         let result=result.map(|(mut plan,targets)| {
             match job.kind {
                 CheckKind::Runtime(policy) => {
-                    use std::os::unix::fs::MetadataExt;
-                    let sdk=fs::metadata("/proc/self").and_then(|m|crate::core_account::sdk_version(m.uid())).ok();
-                    review_compatibility(&mut plan,sdk.as_deref());
-                    self.record_review(policy, job.root.as_deref(), &mut plan);
+                    if let Some(target) = targets.into_iter().next() {
+                        self.record_runtime_update(target, plan.clone());
+                    } else {
+                        use std::os::unix::fs::MetadataExt;
+                        let sdk=fs::metadata("/proc/self").and_then(|m|crate::core_account::sdk_version(m.uid())).ok();
+                        review_compatibility(&mut plan,sdk.as_deref());
+                        self.record_review(policy, job.root.as_deref(), &mut plan);
+                    }
                 }
                 CheckKind::Batch => {
                     self.record_initial_runtime_reviews(job.root.as_deref(),&mut plan);
+                    self.record_runtime_updates(&plan, &targets);
                     self.last = Some((job.root.clone(),plan.clone()));
                     self.batch.reset(targets);
                 }

@@ -1876,14 +1876,14 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
             }
             if let Some(error) = state.text("error") { lines.push(t.text(error)); }
         }
-        let install_label=ctrl.runtime_install_offer(id).map(|_|if installed.is_some() {
-            t.t_values("runtime.families_update",&[("name",&title)])
+        let install_label=ctrl.runtime_install_offer(id).map(|offer|if installed.is_some() || offer.text("planId").is_some() {
+            t.text_cs("Update", "Aktualizovat")
         } else {t.t("ui.install_569ca49")});
         crate::generated::RuntimeFamilyRow {id:id.into(),title:title.into(),detail:lines.join("\n").into(),status:status.into(),tone:tone.into(),
             install_label:install_label.unwrap_or_default().into(),install_enabled:ctrl.can_install_runtime_release(id)}
     }).collect();
     ui.set_settings_runtime_families(model(families));
-    ui.set_settings_storage_title(t.t("ui.storage_and_launch_paths_d3c8c4d").into());
+    ui.set_settings_storage_title(t.text_cs("Advanced", "Pokročilé").into());
     ui.set_settings_install_root_label(t.t("ui.default_game_location_5e830cb").into());
     ui.set_settings_market_label(t.text_cs("Store region", "Region obchodu").into());
     ui.set_settings_market_help(t.text_cs("Controls which Microsoft Store catalog Nexus uses. Keep neutral unless you need a specific region, such as US or GB (UK).", "Určuje katalog Microsoft Store. Nech neutral, pokud nepotřebuješ konkrétní region, třeba US nebo GB (Spojené království).").into());

@@ -1404,7 +1404,7 @@ impl Controller {
         let roots=self.snapshot.items("games").iter().filter_map(|g|g.child("importedRuntimeContext")?.text("runtimeRoot")).filter(|v|crate::platform::chooser::valid_path(v)).collect::<std::collections::BTreeSet<_>>();
         (roots.len()==1).then(||roots.into_iter().next().unwrap().to_owned())
     }
-    fn runtime_input_idle(&self)->bool{self.page=="settings"&&self.has_snapshot&&self.picker.is_none()&&self.companion_note.is_empty()&&!self.snapshot.child("runtimeImport").is_some_and(|v|v.bool_or("running",false))&&!self.pending.values().any(|m|matches!(m.as_str(),"runtime-family-import"|"runtime-family-install"|"runtime-family-check"|"runtime-families"|"component-updates-plan"|"update-settings"))}
+    fn runtime_input_idle(&self)->bool{self.page=="settings"&&self.has_snapshot&&self.picker.is_none()&&self.companion_note.is_empty()&&!self.snapshot.child("runtimeImport").is_some_and(|v|v.bool_or("running",false))&&!self.pending.values().any(|m|matches!(m.as_str(),"runtime-family-import"|"runtime-family-install"|"runtime-family-check"|"runtime-families"|"component-updates-plan"|"component-updates-apply"|"component-updates-retry"|"update-settings"))}
     pub(crate) fn can_check_runtime_release(&self)->bool {
         self.runtime_input_idle() && self.implemented("runtime-family-check") && self.dialog.is_none()
             && self.pending_chooser.is_none() && !self.snapshot.child("componentUpdates").is_some_and(|v|v.bool_or("running",false))
@@ -1414,7 +1414,20 @@ impl Controller {
     }
     pub(crate) fn runtime_release_review(&self,family:&str)->Option<&Json> {
         let view=self.snapshot.child("runtimeReleaseReviews")?.child(family)?;
-        (view.text("id")==Some(family) && view.text("runtimeRoot")==self.runtime_import_root().as_deref()).then_some(view)
+        if view.text("id")!=Some(family) || view.text("runtimeRoot")!=self.runtime_import_root().as_deref() {return None;}
+        if let Some(id) = view.text("planId") {
+            if view.text("scope") != Some("runtime-family") {
+                let status = self.snapshot.child("componentUpdates")?;
+                if status.child("plan").and_then(|plan| plan.text("id")) != Some(id)
+                    || status.child("result").and_then(|result| result.text("planId")) == Some(id) { return None; }
+            }
+            if !view.text("createdAt").and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                    .is_some_and(|at| (0..crate::core_components::RUNTIME_UPDATE_MAX_AGE.as_secs() as i64)
+                        .contains(&chrono::Utc::now().signed_duration_since(at).num_seconds())) {
+                return None;
+            }
+        }
+        Some(view)
     }
     fn check_runtime_release(&mut self,ui:&App,wire:&Wire,family:&str) {
         if !self.can_check_runtime_release() || !matches!(family,"all"|"nexus-cachyos") {return;}
@@ -1441,10 +1454,33 @@ impl Controller {
     }
     fn install_runtime_release(&mut self,ui:&App,wire:&Wire,family:&str) {
         if !self.can_install_runtime_release(family) {return;}
-        let Some(view)=self.runtime_install_offer(family) else {return;};
-        let Some(hash)=view.child("available").and_then(|value|value.text("candidateSha256")) else {return;};
-        if hash.len()!=64 || !hash.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return;}
-        let args=vec![json!(family),json!(hash),json!({"allowCachyos":family=="nexus-cachyos","allowPrerelease":view.flag("allowPrerelease")==Some(true)})];
+        let Some((view, args)) = self.runtime_install_request(family) else {return;};
+        if view.text("planId").is_some() {
+            let name = self.lang.text(if family=="nexus" {"Standard Runtime"} else {"CachyOS Runtime"});
+            let version = view.child("available").and_then(|available| available.text("version"));
+            let version_line = match (view.text("currentVersion"), version) {
+                (Some(current), Some(target)) => format!("{name}: {current} → {target}"),
+                _ => name,
+            };
+            let explanation = self.lang.text_cs("Only this runtime family will be updated. Games, prefixes and saves stay in place.",
+                "Aktualizuje se jen tato rodina runtime. Hry, prefixy a uložené pozice zůstanou beze změny.");
+            self.dialog=Some(DialogState{kind:"runtime-update-confirm".into(),target:json!(args).to_string(),
+                title:self.lang.text_cs("Update runtime?","Aktualizovat runtime?"),detail:format!("{version_line}\n\n{explanation}"),
+                cancel:self.lang.t("ui.cancel_19766ed"),confirm:Some(self.lang.text_cs("Update","Aktualizovat")),danger:None,busy:false});
+            self.paint(ui);
+            return;
+        }
+        self.start_runtime_release(ui,wire,family,args);
+    }
+    fn runtime_install_request(&self, family:&str)->Option<(&Json, Vec<Value>)> {
+        if !matches!(family,"nexus"|"nexus-cachyos") {return None;}
+        let view = self.runtime_install_offer(family)?;
+        let hash = view.child("available")?.text("candidateSha256").filter(|hash|crate::core_backend_release::hex(hash,64))?;
+        let mut args=vec![json!(family),json!(hash),json!({"allowCachyos":family=="nexus-cachyos","allowPrerelease":view.flag("allowPrerelease")==Some(true)})];
+        if let Some(plan_id) = view.text("planId") {args.push(json!(plan_id));}
+        Some((view,args))
+    }
+    fn start_runtime_release(&mut self,ui:&App,wire:&Wire,family:&str,args:Vec<Value>) {
         match self.send(ui,wire,"runtime-family-install",args,&format!("runtime-install:{family}")) {
             Ok(request)=>self.dialog=Some(DialogState{kind:"runtime-import-running".into(),target:request,title:self.lang.text("Installing runtime"),
                 detail:self.lang.text("Downloading and verifying the reviewed release before selecting it for this family."),
@@ -6114,6 +6150,22 @@ impl Controller {
     fn dialog_confirm(&mut self, ui: &App, wire: &Wire) {
         let Some(dialog) = self.dialog.clone().filter(|dialog| !dialog.busy) else { return };
         match dialog.kind.as_str() {
+            "runtime-update-confirm" if dialog.confirm.is_some() => {
+                self.dialog = None;
+                let expected = serde_json::from_str::<Vec<Value>>(&dialog.target).ok();
+                if let Some(expected) = expected.as_ref() {
+                    if let Some(family) = expected.first().and_then(Value::as_str).filter(|family|self.can_install_runtime_release(family)) {
+                        if let Some((_, args)) = self.runtime_install_request(family) {
+                            if &args == expected {
+                                self.start_runtime_release(ui,wire,family,args);
+                                return;
+                            }
+                        }
+                    }
+                }
+                self.toast(ui,"error",&self.lang.text_cs("The runtime update changed or expired. Check again.","Aktualizace runtime se změnila nebo vypršela. Zkontroluj ji znovu."));
+                self.paint(ui);
+            }
             "save-import-preview" if self.implemented(crate::core_save_import::APPLY) => {
                 match self.send(ui,wire,crate::core_save_import::APPLY,vec![json!(dialog.target)],"save-import-apply") {
                     Ok(request)=>self.dialog=Some(DialogState{kind:"save-import-running".into(),target:request,title:self.lang.text_cs("Importing saved data","Import uložených dat"),detail:self.lang.text_cs("Copying and verifying the game folders. The original saves are not being changed.","Kopírujeme a ověřujeme herní složky. Původní savy se nemění."),cancel:self.lang.text_cs("Cancel import","Zrušit import"),confirm:None,danger:None,busy:true}),

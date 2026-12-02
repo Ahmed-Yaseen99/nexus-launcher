@@ -583,6 +583,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
         if let Some((request,result))=runtime_import.poll(){
             if result["committed"]==true {
                 components.clear_reviews();data["runtimeReleaseReviews"]=components.reviews();
+                components.clear_batch_plan();data["componentUpdates"]=components.status(&data);
                 if let Ok(root)=crate::core_runtime::configured_root(&data) {data["runtime"]=crate::core_runtime::families(&root);}
             }
             data["runtimeImport"]=runtime_import.view();
@@ -1339,6 +1340,9 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 if method==Some("cancel-runtime-family-import"){let request=args.first().and_then(Value::as_str).filter(|_|args.len()==1).ok_or_else(||invalid("Choose the active import request"))?;return runtime_import.cancel(request).map(Some);}
                 if play.is_some()||launching.is_some()||install.is_some()||vc.is_some()||login.is_some()||cancel_download.is_some()||runtime_probe.is_some()||components.busy(){return Err(invalid("Finish the current launcher operation before changing a runtime"));}
                 if method==Some("runtime-family-install") {
+                    if args.len()==4 && (game_updates.is_some()||update_preview.busy()||vc_probe.busy()||steam.busy()||content.busy()) {
+                        return Err(invalid("Finish the active launcher operation before applying component updates"));
+                    }
                     let approval=components.approve_install(&snapshot(profile)?,args)?;
                     if crate::app_paths::default_runtime_path().as_deref()==Some(approval.root()) {
                         crate::app_paths::ensure_default_runtime(std::fs::metadata("/proc/self")?.uid())?;

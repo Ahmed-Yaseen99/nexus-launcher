@@ -2511,6 +2511,34 @@ fn search_header_shares_the_tab_background_without_a_divider() {
 }
 
 #[test]
+fn settings_runtime_row_updates_one_reviewed_family_after_confirmation() {
+    use serde_json::{json,Value};
+    use slint::Model;
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(ScenePlatform{window,clock:Rc::new(Cell::new(Duration::ZERO))})).unwrap();
+    let ui=crate::generated::App::new().unwrap();
+    let mut c=Controller::new(crate::i18n::Lang::new("en"));c.page="settings".into();
+    c.implemented.extend(["runtime-family-install","component-updates-plan"].map(str::to_owned));
+    let hash="a".repeat(64);
+    let view=|id:&str|json!({"id":id,"runtimeRoot":"/owned/runtime-fixture","planId":"verified-batch","createdAt":chrono::Utc::now().to_rfc3339(),
+        "currentVersion":"1","installSupported":true,"updateAvailable":true,"compatible":true,
+        "allowPrerelease":false,"available":{"version":"2","channel":"stable","candidateSha256":hash}});
+    c.apply_snapshot(&ui,&json!({"settings":{"firstRunCompleted":true,"runtimeRoot":"/owned/runtime-fixture"},
+        "runtime":{"variants":[{"id":"nexus"},{"id":"nexus-cachyos"}]},"componentUpdates":{"plan":{"id":"verified-batch"}},
+        "runtimeReleaseReviews":{"nexus":view("nexus"),"nexus-cachyos":view("nexus-cachyos")}}));
+    let rows=ui.get_settings_runtime_families();assert_eq!(rows.row_count(),2);
+    assert!(rows.iter().all(|row| row.install_label=="Update" && row.install_enabled));
+    let (wire,frames)=crate::wire::Wire::capturing_for_tests();let ready=&crate::domain::connection::Connection::Ready;
+    c.intent(&ui,&wire,"fixture",ready,"runtime-install-release","nexus","");
+    assert_eq!(c.dialog.as_ref().map(|d|d.kind.as_str()),Some("runtime-update-confirm"));assert!(frames.try_recv().is_err());
+    c.intent(&ui,&wire,"fixture",ready,"dialog-confirm","","");
+    let request:Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+    assert_eq!(request["method"],"runtime-family-install");
+    assert_eq!(request["args"],json!(["nexus",hash,{"allowCachyos":false,"allowPrerelease":false},"verified-batch"]));
+    assert!(frames.try_recv().is_err());
+}
+
+#[test]
 fn settings_have_a_scoped_backend_update_and_no_saved_data_import() {
     use serde_json::json;
     let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
