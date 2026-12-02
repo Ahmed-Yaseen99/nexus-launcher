@@ -448,10 +448,6 @@ fn compiled_overlay_settings_match_reference_and_route_real_controls() {
         }
     };
     draw();
-    let location = slint::LogicalPosition::new(920., 740.);
-    ui.window().dispatch_event(WindowEvent::PointerMoved {position:location});
-    ui.window().dispatch_event(WindowEvent::PointerScrolled {position:location, delta_x:0., delta_y:-2600.});
-    draw();
     if let Some(path) = std::env::var_os("NEXUS_OVERLAY_SETTINGS_CAPTURE") {
         let buffer = ui.window().take_snapshot().unwrap();
         image::RgbaImage::from_raw(buffer.width(), buffer.height(), buffer.as_bytes().to_vec()).unwrap().save(path).unwrap();
@@ -480,6 +476,11 @@ fn compiled_overlay_settings_match_reference_and_route_real_controls() {
     click(side);draw();assert!(!ui.get_picker_open(), "Mouse must open the anchored combo, not the handheld modal");
     key(slint::platform::Key::DownArrow);key(slint::platform::Key::Return);draw();
     assert_eq!(controller.borrow().guide_shortcut.side, crate::native_overlay::Side::Right);
+    let location=slint::LogicalPosition::new(920.,740.);
+    ui.window().dispatch_event(WindowEvent::PointerMoved{position:location});
+    ui.window().dispatch_event(WindowEvent::PointerScrolled{position:location,delta_x:0.,delta_y:-3200.});draw();
+    let advanced=positions.borrow()[&6174];click(advanced);draw();
+    ui.window().dispatch_event(WindowEvent::PointerScrolled{position:location,delta_x:0.,delta_y:-3200.});draw();
     let diag=positions.borrow()[&6193];
     click(diag);draw();assert!(!ui.get_picker_open());
     key(slint::platform::Key::DownArrow);key(slint::platform::Key::Return);draw();
@@ -1851,7 +1852,7 @@ fn compiled_settings_saves_parallel_streams_without_resaving_market() {
      c.apply_snapshot(&ui,&json!({"settings":{"firstRunCompleted":true,"market":"CZ","parallelDownloads":4},"editableSettings":["parallelDownloads"]}));}
     let hits=Rc::new(RefCell::new(std::collections::BTreeMap::new()));let observed=hits.clone();
     ui.global::<crate::generated::Focus>().on_publish(move|_,id,_,x,y,w,h,enabled|{
-        if matches!(id,6160|6161|6173|6180) && enabled { observed.borrow_mut().insert(id,(x+w/2.,y+h/2.)); }
+        if matches!(id,6160|6161|6162|6173|6174|6180) && enabled { observed.borrow_mut().insert(id,(x+w/2.,y+h/2.)); }
     });
     let (wire, frames)=crate::wire::Wire::capturing_for_tests();
     let c=ctrl.clone();let weak=ui.as_weak();let w=wire.clone();ui.on_intent(move|action,target,value|{
@@ -1864,14 +1865,18 @@ fn compiled_settings_saves_parallel_streams_without_resaving_market() {
     }};
     ctrl.borrow_mut().paint(&ui);draw();
     assert!(ui.get_settings_market_only());assert!(ui.get_settings_parallel_supported());
-    let (x,y)=hits.borrow()[&6173];
+     assert!(!hits.borrow().contains_key(&6173));
+     let (x,y)=hits.borrow()[&6174];
     let wheel=LogicalPosition::new(x,650.);
     ui.window().dispatch_event(WindowEvent::PointerMoved{position:wheel});
     ui.window().dispatch_event(WindowEvent::PointerScrolled{position:wheel,delta_x:0.,delta_y:590.-y});draw();
-    let click=|(x,y)|{assert!((80.0..1000.0).contains(&y),"control y={y}");let position=LogicalPosition::new(x,y);
+     let click=|(x,y)|{assert!((80.0..1000.0).contains(&y),"control y={y}");let position=LogicalPosition::new(x,y);
         ui.window().dispatch_event(WindowEvent::PointerMoved{position});
         ui.window().dispatch_event(WindowEvent::PointerPressed{position,button:PointerEventButton::Left});
         ui.window().dispatch_event(WindowEvent::PointerReleased{position,button:PointerEventButton::Left});};
+     let advanced=hits.borrow()[&6174];click(advanced);draw();
+     let field=hits.borrow()[&6173];
+     ui.window().dispatch_event(WindowEvent::PointerScrolled{position:wheel,delta_x:0.,delta_y:475.-field.1});draw();
     let type_key=|text:slint::SharedString|{
       ui.window().dispatch_event(WindowEvent::KeyPressed{text:text.clone()});ui.window().dispatch_event(WindowEvent::KeyReleased{text});};
     let keyboard_offer=Rc::new(Cell::new(None));let capture=keyboard_offer.clone();
@@ -1895,18 +1900,26 @@ fn compiled_settings_saves_parallel_streams_without_resaving_market() {
         "editableSettings":["parallelDownloads","downloadLimitMiB"],"downloadBandwidth":{"available":true},
         "downloads":[{"id":"inert","title":"Inert transfer","status":"running"}]});
     ctrl.borrow_mut().apply_snapshot(&ui,&active);draw();assert!(!ui.get_settings_bandwidth_disabled());
-    let (x,y)=hits.borrow()[&6160];
+     assert!(!hits.borrow().contains_key(&6160));
+     let (x,y)=hits.borrow()[&6162];
     let wheel=LogicalPosition::new(x,650.);
     ui.window().dispatch_event(WindowEvent::PointerMoved{position:wheel});
-    ui.window().dispatch_event(WindowEvent::PointerScrolled{position:wheel,delta_x:0.,delta_y:510.-y});draw();
+     ui.window().dispatch_event(WindowEvent::PointerScrolled{position:wheel,delta_x:0.,delta_y:510.-y});draw();
+     let bandwidth_switch=hits.borrow()[&6162];click(bandwidth_switch);draw();
     let field=hits.borrow()[&6160];click(field);type_key(Key::Backspace.into());
     for ch in ["2",".","2","5"] {type_key(ch.into());}draw();
     assert_eq!(ui.get_settings_bandwidth_limit(),"2.25");assert!(ui.get_settings_bandwidth_can_save());
     let save=hits.borrow()[&6161];click(save);draw();
     let request:Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
-    assert_eq!(request["method"],"update-settings");assert_eq!(request["args"],json!([{"downloadLimitMiB":2.25}]));
-    assert!(ui.get_settings_bandwidth_pending());
-    assert!(frames.try_recv().is_err());
+     assert_eq!(request["method"],"update-settings");assert_eq!(request["args"],json!([{"downloadLimitMiB":2.25}]));
+     assert!(ui.get_settings_bandwidth_pending());
+     assert!(frames.try_recv().is_err());
+     let id=request["id"].as_str().unwrap();wire.complete_request(id);
+     ctrl.borrow_mut().response(&ui,&wire,id,true,&json!({"firstRunCompleted":true,"market":"CZ","parallelDownloads":9,"downloadLimitMiB":2.25}),None);
+     draw();assert!(ui.get_settings_bandwidth_active());
+     let bandwidth_switch=hits.borrow()[&6162];click(bandwidth_switch);draw();
+     let clear:Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+     assert_eq!(clear["method"],"update-settings");assert_eq!(clear["args"],json!([{"downloadLimitMiB":0.0}]));
     eprintln!("[bandwidth-settings] actual-decimal-and-save-click=true save-available-during-running-transfer=true");
 }
 
@@ -2441,7 +2454,7 @@ fn compiled_verbose_logging_toggle_only_saves_on_explicit_click() {
     {let mut c=ctrl.borrow_mut();c.page="settings".into();c.implemented.push("update-settings".into());c.apply_snapshot(&ui,&state);}
     let hits=Rc::new(RefCell::new(std::collections::BTreeMap::new()));let observed=hits.clone();
     ui.global::<crate::generated::Focus>().on_publish(move|_,id,_,x,y,w,h,enabled|{
-        if matches!(id,6190|6192)&&enabled {observed.borrow_mut().insert(id,(x+w/2.,y+h/2.));}
+         if matches!(id,6174|6190|6192)&&enabled {observed.borrow_mut().insert(id,(x+w/2.,y+h/2.));}
     });
     let (wire,frames)=crate::wire::Wire::capturing_for_tests();
     let c=ctrl.clone();let w=wire.clone();let weak=ui.as_weak();ui.on_intent(move|action,target,value|{
@@ -2453,8 +2466,11 @@ fn compiled_verbose_logging_toggle_only_saves_on_explicit_click() {
     let position=LogicalPosition::new(960.,740.);
     ui.window().dispatch_event(WindowEvent::PointerMoved{position});
     ui.window().dispatch_event(WindowEvent::PointerScrolled{position,delta_x:0.,delta_y:-3200.});draw();
-    let click=|id|{let (x,y)=hits.borrow()[&id];assert!((80.0..1030.0).contains(&y),"button y={y}");let position=LogicalPosition::new(x,y);
-        for event in [WindowEvent::PointerMoved{position},WindowEvent::PointerPressed{position,button:PointerEventButton::Left},WindowEvent::PointerReleased{position,button:PointerEventButton::Left}]{ui.window().dispatch_event(event);}};
+     let click=|id|{let (x,y)=hits.borrow()[&id];assert!((80.0..1030.0).contains(&y),"button y={y}");let position=LogicalPosition::new(x,y);
+         for event in [WindowEvent::PointerMoved{position},WindowEvent::PointerPressed{position,button:PointerEventButton::Left},WindowEvent::PointerReleased{position,button:PointerEventButton::Left}]{ui.window().dispatch_event(event);}};
+     assert!(!hits.borrow().contains_key(&6190));
+     click(6174);draw();
+     ui.window().dispatch_event(WindowEvent::PointerScrolled{position,delta_x:0.,delta_y:-3200.});draw();
     assert!(!ui.get_settings_diagnostics_can_save());
     click(6190);draw();assert!(ui.get_settings_verbose_logs());assert!(ui.get_settings_diagnostics_can_save());assert!(frames.try_recv().is_err());
     click(6192);draw();let req:Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();

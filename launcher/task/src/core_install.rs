@@ -259,7 +259,7 @@ impl Prepared {
             && (row["productId"] == self.offer || row["baseProductId"] == self.base))) {
             return Err(invalid("Resume the owned installation checkpoint instead"));
         }
-        let location=crate::core_game_libraries::selected(&self.profile,&self.lease,self.owner,&self.library,true)?;
+        let location=crate::core_game_libraries::selected_for_install(&self.profile,&self.lease,self.owner,&self.library)?;
         if !self.addons.is_empty()&&!location.path.to_str().is_some_and(|s|s.len()<190&&!s.contains(';')){return Err(invalid("This library path exceeds managed add-on runtime limits"));}
         let stats=nix::sys::statvfs::fstatvfs(&location.dir).map_err(io::Error::from)?;
         let free=(stats.fragment_size() as u64).checked_mul(stats.blocks_available() as u64).ok_or_else(||invalid("Library capacity unavailable"))?;

@@ -36,9 +36,8 @@ export component SettingsPage inherits Rectangle {
     in property <string> save-language;
     in property <string> tray-label;
     in property <string> tray-help;
-    in property <string> launcher-overline;
+    in property <string> launcher-title;
     in property <string> launcher-version;
-    in property <string> launcher-detail;
     in property <bool> update-all-visible;
     in property <string> update-all-label;
     callback update-all-clicked;
@@ -59,7 +58,6 @@ export component SettingsPage inherits Rectangle {
     in property <string> auto-update-help;
     callback auto-update-toggled(bool);
     in property <string> account-title;
-    in property <string> account-subtitle;
     in property <string> account-status;
     in property <string> account-status-tone;
     in property <string> account-note;
@@ -80,7 +78,6 @@ export component SettingsPage inherits Rectangle {
     in property <bool> saved-management-busy;
     in property <bool> saved-management-open;
     in property <string> saved-management-label;
-    in property <string> saved-management-note;
     in property <string> saved-management-title;
     in property <string> saved-current-label;
     in property <string> saved-active-account;
@@ -96,8 +93,6 @@ export component SettingsPage inherits Rectangle {
     in property <bool> account-refresh-enabled;
     in property <bool> offline-visible;
     in property <string> offline-title;
-    in property <string> offline-overline;
-    in property <string> offline-description;
     in property <string> player-overline;
     in property <string> player-title;
     in property <string> player-detail;
@@ -159,12 +154,16 @@ export component SettingsPage inherits Rectangle {
     in property <string> library-add;
     in property <string> library-default;
     in property <string> library-remove;
+    in property <string> library-restore;
+    in property <bool> library-restore-visible;
     in property <string> libraries-help;
     callback library-action(string, string);
     in property <string> storage-title;
     in property <string> install-root-label;
     in property <string> market-label;
+    in property <string> market-help;
     in property <string> parallel-label;
+    in property <string> parallel-help;
     in property <string> runtime-root-label;
     in property <string> wine-label;
     in property <string> save;
@@ -177,7 +176,6 @@ export component SettingsPage inherits Rectangle {
     in property <string> bandwidth-label;
     in property <string> save-bandwidth-label;
     in property <string> guide-title;
-    in property <string> guide-summary;
     in property <string> guide-state;
     in property <bool> guide-enabled;
     callback guide-clicked;
@@ -187,13 +185,11 @@ export component SettingsPage inherits Rectangle {
     in property <bool> guide-on;
     in property <bool> guide-switch-enabled;
     in property <bool> guide-recording;
-    in property <string> guide-enable-label;
     in property <string> guide-controls-label;
     in property <string> guide-keyboard-label;
     in property <string> guide-keyboard-help;
     in property <string> guide-side-label;
     in property <string> guide-side-value;
-    in property <string> guide-side-help;
     in property <bool> guide-side-enabled;
     callback guide-switch-clicked;
     callback guide-side-clicked;
@@ -205,7 +201,6 @@ export component SettingsPage inherits Rectangle {
     in property <string> guide-shortcut-desktop-label;
     callback guide-shortcut-record-clicked;
     callback guide-shortcut-desktop-clicked;
-    in property <string> diagnostics-title;
     in property <string> backend-diagnostics-label;
     in property <bool> backend-diagnostics-visible;
     in property <bool> backend-diagnostics-enabled;
@@ -249,6 +244,11 @@ export component SettingsPage inherits Rectangle {
     in property <bool> bandwidth-invalid: false;
     in property <bool> bandwidth-can-save: false;
     in property <bool> bandwidth-pending: false;
+    in property <bool> bandwidth-active: false;
+    in property <bool> bandwidth-can-toggle: false;
+    in property <bool> bandwidth-needs-repair: false;
+    private property <bool> bandwidth-expanded: false;
+    private property <bool> advanced-open: false;
     in property <string> bandwidth-help;
     in property <bool> verbose-logs: false;
     in property <bool> busy: false;
@@ -282,6 +282,7 @@ export component SettingsPage inherits Rectangle {
     callback save-storage;
     callback save-shader-clicked;
     callback save-bandwidth-clicked;
+    callback clear-bandwidth-clicked;
     callback verbose-toggled(bool);
     callback save-diagnostics-clicked;
     callback backend-diagnostics-clicked;
@@ -313,9 +314,9 @@ export component SettingsPage inherits Rectangle {
             language-card := SettingsCard {
                 property <bool> stacked: self.width < 440px;
                 height: self.stacked ? 162px : 118px;
-                FieldLabel {
+                Text {
                     x: 24px; y: 22px; width: parent.width - 48px; height: 18px;
-                    text: root.language-label;
+                    text: root.language-label; color: Tokens.text; font-size: 16px; font-weight: 650;
                 }
                 if root.pad: SelectControl {
                     x: 24px; y: 50px;
@@ -345,12 +346,12 @@ export component SettingsPage inherits Rectangle {
 
             // Launcher.
             Rectangle {
-                height: tray-switch.y + tray-switch.height + 16px;
+                height: overlay-options.y + overlay-options.height + 16px;
                 background: #222529;
                 border-width: 1px;
                 border-color: rgba(255, 255, 255, 0.12);
                 border-radius: 8px;
-                CardHeading { x: 24px; y: 20px; width: parent.width - 48px; has-icon: true; icon: @image-url("../../../assets/icons/rocket.svg"); overline: root.launcher-overline; title: root.launcher-version; detail: root.launcher-detail; }
+                CardHeading { x: 24px; y: 20px; width: parent.width - 48px; has-icon: true; icon: @image-url("../../../assets/icons/rocket.svg"); title: root.launcher-title; detail: root.launcher-version; }
                 HorizontalLayout {
                     x: 24px;
                     y: 88px;
@@ -384,9 +385,85 @@ export component SettingsPage inherits Rectangle {
                     as-switch: true; focus-id: 6110;
                     toggled(value) => { root.tray-toggled(value); }
                 }
+                Rectangle { x: 24px; y: tray-switch.y + tray-switch.height + 8px; width: parent.width - 48px; height: 1px; background: Tokens.line; }
+                overlay-switch := CheckField {
+                    x: 24px; y: tray-switch.y + tray-switch.height + 17px; width: parent.width - 48px;
+                    label: root.guide-title;
+                    checked: root.guide-on; enabled: root.guide-switch-enabled; as-switch: true;
+                    focus-id: 6184; toggled(_) => { root.guide-switch-clicked(); }
+                }
+                overlay-options := Rectangle {
+                    x: 24px; y: overlay-switch.y + overlay-switch.height;
+                    width: parent.width - 48px;
+                    height: root.guide-on ? overlay-controls.preferred-height + 10px : 0px;
+                    overlay-controls := VerticalLayout {
+                        y: 10px; width: parent.width; height: self.preferred-height; spacing: 7px;
+                        if root.guide-on: VerticalLayout {
+                            spacing: 7px;
+                                Text { text: root.guide-controls-label; color: Tokens.text; font-size: 14px; font-weight: 650; }
+                                Rectangle {
+                                    height: max(shortcut-column.height, side-column.height);
+                                    private property <length> column-width: (self.width - 20px) / 2;
+                                    shortcut-column := VerticalLayout {
+                                        x: 0px; y: 0px; width: parent.column-width; height: self.preferred-height; spacing: 7px;
+                                        Text { text: root.guide-keyboard-label; color: Tokens.text; font-size: 13px; font-weight: 600; }
+                                        Rectangle {
+                                            height: 40px; border-width: 1px; border-radius: 5px;
+                                            border-color: root.guide-recording ? Tokens.green : Tokens.control-border;
+                                            background: record-hit.has-hover ? #292d33 : Tokens.canvas;
+                                            opacity: root.guide-shortcut-record-enabled ? 1 : 0.55;
+                                            Image { x: 12px; width: 16px; height: 16px; y: 12px; source: @image-url("../../../assets/icons/keyboard.svg"); }
+                                            Text {
+                                                x: 37px; width: parent.width - record-caption.preferred-width - 62px; height: parent.height;
+                                                text: root.guide-shortcut-binding; color: Tokens.text; font-family: "monospace"; font-size: 12px;
+                                                vertical-alignment: center; overflow: elide;
+                                            }
+                                            record-caption := Text {
+                                                x: parent.width - self.preferred-width - 12px; height: parent.height;
+                                                text: root.guide-shortcut-record-label; color: Tokens.muted; font-size: 11px; vertical-alignment: center;
+                                            }
+                                            Ring { id: 6188; enabled: root.guide-shortcut-record-enabled; radius: 5px; }
+                                            record-hit := TouchArea {
+                                                enabled: root.guide-shortcut-record-enabled;
+                                                clicked => { Focus.request(6188, Kind.Button); root.guide-shortcut-record-clicked(); }
+                                            }
+                                        }
+                                        Text { text: root.guide-keyboard-help; color: Tokens.muted; font-size: 11px; wrap: word-wrap; }
+                                    }
+                                    side-column := VerticalLayout {
+                                        x: parent.column-width + 20px; y: 0px; width: parent.column-width; height: self.preferred-height; spacing: 7px;
+                                        Text { text: root.guide-side-label; color: Tokens.text; font-size: 13px; font-weight: 600; }
+                                        Rectangle {
+                                            height: 40px; min-width: 0px;
+                                            if root.pad: SelectControl {
+                                                width: parent.width; control-height: 40px; border-radius: 5px;
+                                                label: root.guide-side-label; value: root.guide-side-value; enabled: root.guide-side-enabled;
+                                                focus-id: 6185; keyboard-navigation: true;
+                                                opened => { root.guide-side-clicked(); }
+                                            }
+                                            if !root.pad: DesktopSelect {
+                                                width: parent.width; height: parent.height; surface-background: #222529;
+                                                model: root.guide-side-options; current-value: root.guide-side-value; enabled: root.guide-side-enabled;
+                                                selected(value) => { root.guide-side-selected(value); }
+                                            }
+                                            if !root.pad: Ring { id: 6185; enabled: root.guide-side-enabled; }
+                                        }
+                                    }
+                                }
+                                Rectangle { height: 1px; background: Tokens.line; }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text { text: root.guide-shortcut-status; color: Tokens.muted; font-size: 11px; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
+                                    if root.guide-enabled: SecondaryButton { label: root.guide-state; control-height: 32px; label-size: 11px; focus-id: 6186; clicked => { root.guide-clicked(); } }
+                                    if root.guide-shortcut-desktop-visible: SecondaryButton { label: root.guide-shortcut-desktop-label; control-height: 32px; label-size: 11px; focus-id: 6189; clicked => { root.guide-shortcut-desktop-clicked(); } }
+                                    SecondaryButton { label: root.guide-shortcut-label; enabled: root.guide-shortcut-enabled; control-height: 32px; label-size: 11px; focus-id: 6187; clicked => { root.guide-shortcut-clicked(); } }
+                                }
+                        }
+                    }
+                }
             }
 
-            // 4. Microsoft account.
+            // Microsoft account.
             account-card := SettingsCard {
                 height: account-actions.y + account-actions.height + 24px;
                 background: #222529;
@@ -400,9 +477,8 @@ export component SettingsPage inherits Rectangle {
                     y: 22px;
                     height: self.preferred-height;
                     spacing: 4px;
-                    Text { text: root.account-overline; color: #c9cdd2; font-size: 10px; font-weight: 700; }
-                    Text { text: root.account-title; color: Tokens.text; font-size: 16px; font-weight: 650; wrap: word-wrap; }
-                    Text { text: root.account-subtitle; color: Tokens.muted; font-size: 12px; wrap: word-wrap; }
+                    Text { text: root.account-overline; color: Tokens.text; font-size: 16px; font-weight: 650; }
+                    Text { text: root.account-title; color: Tokens.text; font-size: 13px; wrap: word-wrap; }
                 }
                 // Right-aligned 24px from the card edge, matching the OFF
                 // and other header badges instead of a hardcoded 140px slot.
@@ -448,9 +524,6 @@ export component SettingsPage inherits Rectangle {
                             label: root.saved-management-label; enabled: root.saved-management-enabled; busy: root.saved-management-busy;
                             focus-id: 6137; clicked => { root.saved-management-clicked(); }
                         }
-                    }
-                    if root.saved-management-visible && root.saved-management-note != "": Text {
-                        text: root.saved-management-note; color: Tokens.muted; font-size: 12px; wrap: word-wrap;
                     }
                 }
             }
@@ -511,7 +584,7 @@ export component SettingsPage inherits Rectangle {
                         offline-heading := CardHeading {
                             x: 0px; y: 0px; width: parent.width - 85px;
                             icon: @image-url("../../../assets/icons/cloud-off.svg"); has-icon: true;
-                            overline: root.offline-overline; title: root.offline-title; detail: root.offline-description;
+                            title: root.offline-title;
                         }
                         if root.offline-status != "": StatusLabel { x: parent.width - self.width; y: 10px; label: root.offline-status; tone: root.offline-tone; }
                     }
@@ -662,9 +735,85 @@ export component SettingsPage inherits Rectangle {
                 }
             }
 
-            // Storage group: shader cache, downloads, paths. Each Save sits
-            // immediately right of its own field, and moves under the field
-            // only on cards too narrow to keep both on one line.
+            if root.libraries-visible: SettingsCard {
+                height: library-list.y + library-list.preferred-height + 24px;
+                CardHeading { x: 24px; y: 20px; width: parent.width - 48px; has-icon: false; title: root.libraries-title; }
+                library-list := VerticalLayout {
+                    x: 24px; y: 68px; width: parent.width - 48px; height: self.preferred-height; spacing: 14px;
+                    for location in root.library-locations: Rectangle {
+                        property <bool> stacked: self.width < 620px;
+                        height: self.stacked ? 142px : max(90px, library-copy.preferred-height + 28px);
+                        background: #1b1e21; border-radius: 6px;
+                        library-copy := VerticalLayout {
+                            x: 14px; y: 14px;
+                            width: parent.stacked ? parent.width - 28px : parent.width - library-actions.width - 42px;
+                            height: self.preferred-height; spacing: 5px;
+                            Text { text: location.name; color: Tokens.text; font-size: 13px; font-weight: 600; overflow: elide; }
+                            Text { text: location.path; color: Tokens.muted; font-size: 11px; overflow: elide; }
+                            Text { text: location.capacity; color: location.available ? Tokens.muted : Tokens.danger; font-size: 11px; }
+                        }
+                        library-actions := HorizontalLayout {
+                            x: parent.width - self.width - 14px; y: parent.stacked ? 86px : (parent.height - self.height) / 2;
+                            width: self.preferred-width; height: self.preferred-height; spacing: 8px;
+                            if !location.is-default: SecondaryButton { label: root.library-default; enabled: !root.busy && location.available; focus-id: location.default-focus-id; clicked => { root.library-action("set-default-game-library", location.id); } }
+                            if location.removable: SecondaryButton { label: root.library-remove; enabled: !root.busy; focus-id: location.remove-focus-id; clicked => { root.library-action("remove-game-library", location.id); } }
+                        }
+                    }
+                    Text { text: root.libraries-help; color: Tokens.muted; font-size: 11px; wrap: word-wrap; }
+                    HorizontalLayout {
+                        height: 44px; alignment: end; spacing: 8px;
+                        if root.library-restore-visible: SecondaryButton { label: root.library-restore; enabled: !root.busy; focus-id: 6691; clicked => { root.library-action("set-default-game-library", "default"); } }
+                        PrimaryButton { label: root.library-add; enabled: !root.busy; focus-id: 6690; clicked => { root.library-action("add-game-library", ""); } }
+                    }
+                }
+            }
+
+            // Download limit belongs next to the library locations.
+            SettingsCard {
+                height: bandwidth-switch.y + bandwidth-switch.height + (bandwidth-fields.visible ? bandwidth-fields.height + 12px : 0px) + 16px;
+                bandwidth-switch := CheckField {
+                    x: 24px; y: 16px; width: parent.width - 48px;
+                    label: root.bandwidth-title; description: root.bandwidth-detail;
+                    checked: root.bandwidth-active || root.bandwidth-expanded; enabled: root.bandwidth-can-toggle; as-switch: true;
+                    focus-id: 6162;
+                    toggled(value) => {
+                        root.bandwidth-expanded = value;
+                        if !value && root.bandwidth-active { root.clear-bandwidth-clicked(); }
+                    }
+                }
+                bandwidth-fields := VerticalLayout {
+                    x: 24px;
+                    width: parent.width - 48px;
+                    y: bandwidth-switch.y + bandwidth-switch.height + 12px;
+                    visible: root.bandwidth-active || root.bandwidth-expanded || root.bandwidth-needs-repair;
+                    height: self.preferred-height;
+                    spacing: 8px;
+                    if bandwidth-fields.visible: FieldLabel { text: root.bandwidth-label; }
+                    if bandwidth-fields.visible: Rectangle {
+                        private property <bool> stacked: self.width < 380px;
+                        height: self.stacked ? 44px + bandwidth-save.height + 8px : max(44px, bandwidth-save.height);
+                        TextField {
+                            x: 0px;
+                            width: parent.stacked ? parent.width : parent.width - bandwidth-save.width - 10px;
+                            y: parent.stacked ? 0px : (parent.height - self.height) / 2;
+                            // Slint's numeric input discards decimal separators.
+                            // Keep the typed text and validate the MiB/s value in Rust.
+                            text: root.bandwidth-limit;
+                            enabled: !root.bandwidth-disabled;
+                            invalid: root.bandwidth-invalid;
+                            focus-id: 6160;
+                            height: 44px;
+                            edited(text) => { root.field-edited("downloadLimitMiB", text); }
+                        }
+                        bandwidth-save := PrimaryButton {
+                            x: parent.stacked ? 0px : parent.width - self.width;
+                            y: parent.stacked ? 44px + 8px : (parent.height - self.height) / 2;
+                            label: root.save-bandwidth-label; enabled: !root.busy && root.bandwidth-can-save; busy: root.bandwidth-pending; focus-id: 6161; clicked => { root.save-bandwidth-clicked(); }
+                        }
+                    }
+                    if bandwidth-fields.visible: Text { text: root.bandwidth-help; color: root.bandwidth-invalid ? Tokens.danger : Tokens.muted; font-size: 12px; wrap: word-wrap; }
+                }
+            }
             Rectangle {
                 height: shader-fields.y + shader-fields.height + 16px;
                 background: #222529;
@@ -703,235 +852,81 @@ export component SettingsPage inherits Rectangle {
                     ErrorText { visible: root.shader-invalid; text: "0.25 – 1024 GiB in steps of 0.25"; }
                 }
             }
-            Rectangle {
-                height: bandwidth-fields.y + bandwidth-fields.height + 16px;
-                background: #222529;
-                border-width: 1px;
-                border-color: rgba(255, 255, 255, 0.12);
-                border-radius: 8px;
-                CardHeading { x: 24px; y: 20px; width: parent.width - 48px; icon: @image-url("../../../assets/icons/download.svg"); has-icon: true; overline: ""; title: root.bandwidth-title; detail: root.bandwidth-detail; }
-                bandwidth-fields := VerticalLayout {
-                    x: 24px;
-                    width: parent.width - 48px;
-                    y: 88px;
-                    height: self.preferred-height;
-                    spacing: 8px;
-                    FieldLabel { text: root.bandwidth-label; }
-                    Rectangle {
-                        private property <bool> stacked: self.width < 380px;
-                        height: self.stacked ? 44px + bandwidth-save.height + 8px : max(44px, bandwidth-save.height);
-                        TextField {
-                            x: 0px;
-                            width: parent.stacked ? parent.width : parent.width - bandwidth-save.width - 10px;
-                            y: parent.stacked ? 0px : (parent.height - self.height) / 2;
-                            // Slint's numeric input discards decimal separators.
-                            // Keep the typed text and validate the MiB/s value in Rust.
-                            text: root.bandwidth-limit;
-                            enabled: !root.bandwidth-disabled;
-                            invalid: root.bandwidth-invalid;
-                            focus-id: 6160;
-                            height: 44px;
-                            edited(text) => { root.field-edited("downloadLimitMiB", text); }
-                        }
-                        bandwidth-save := PrimaryButton {
-                            x: parent.stacked ? 0px : parent.width - self.width;
-                            y: parent.stacked ? 44px + 8px : (parent.height - self.height) / 2;
-                            label: root.save-bandwidth-label; enabled: !root.busy && root.bandwidth-can-save; busy: root.bandwidth-pending; focus-id: 6161; clicked => { root.save-bandwidth-clicked(); }
-                        }
-                    }
-                    Text { text: root.bandwidth-help; color: root.bandwidth-invalid ? Tokens.danger : Tokens.muted; font-size: 12px; wrap: word-wrap; }
-                }
-            }
-            if root.libraries-visible: SettingsCard {
-                height: library-list.y + library-list.preferred-height + 24px;
-                CardHeading { x: 24px; y: 20px; width: parent.width - 48px; has-icon: false; title: root.libraries-title; }
-                library-list := VerticalLayout {
-                    x: 24px; y: 68px; width: parent.width - 48px; height: self.preferred-height; spacing: 14px;
-                    for location in root.library-locations: Rectangle {
-                        property <bool> stacked: self.width < 620px;
-                        height: self.stacked ? 142px : max(90px, library-copy.preferred-height + 28px);
-                        background: #1b1e21; border-radius: 6px;
-                        library-copy := VerticalLayout {
-                            x: 14px; y: 14px;
-                            width: parent.stacked ? parent.width - 28px : parent.width - library-actions.width - 42px;
-                            height: self.preferred-height; spacing: 5px;
-                            Text { text: location.name; color: Tokens.text; font-size: 13px; font-weight: 600; overflow: elide; }
-                            Text { text: location.path; color: Tokens.muted; font-size: 11px; overflow: elide; }
-                            Text { text: location.capacity; color: location.available ? Tokens.muted : Tokens.danger; font-size: 11px; }
-                        }
-                        library-actions := HorizontalLayout {
-                            x: parent.width - self.width - 14px; y: parent.stacked ? 86px : (parent.height - self.height) / 2;
-                            width: self.preferred-width; height: self.preferred-height; spacing: 8px;
-                            if !location.is-default: SecondaryButton { label: root.library-default; enabled: !root.busy && location.available; focus-id: location.default-focus-id; clicked => { root.library-action("set-default-game-library", location.id); } }
-                            if location.removable: SecondaryButton { label: root.library-remove; enabled: !root.busy; focus-id: location.remove-focus-id; clicked => { root.library-action("remove-game-library", location.id); } }
-                        }
-                    }
-                    Text { text: root.libraries-help; color: Tokens.muted; font-size: 11px; wrap: word-wrap; }
-                    HorizontalLayout { height: 44px; alignment: end; PrimaryButton { label: root.library-add; enabled: !root.busy; focus-id: 6690; clicked => { root.library-action("add-game-library", ""); } } }
-                }
-            }
 
-            Rectangle {
-                height: max(root.market-only && root.libraries-visible ? 236px : 330px, storage-fields.y + storage-fields.height + 68px);
-                background: #222529;
-                border-width: 1px;
-                border-color: rgba(255, 255, 255, 0.12);
-                border-radius: 8px;
-                CardHeading { x: 24px; y: 20px; width: parent.width - 48px; has-icon: false; overline: ""; title: root.storage-title; detail: ""; }
-                storage-fields := VerticalLayout {
-                    x: 24px;
-                    width: parent.width - 48px;
-                    y: 70px;
-                    height: self.preferred-height;
-                    spacing: 8px;
-                    if !root.libraries-visible: FieldLabel { text: root.install-root-label; }
-                    if root.market-only && !root.libraries-visible: Text { text: root.install-root; color: Tokens.text; font-size: 12px; wrap: char-wrap; }
-                    if !root.market-only && !root.libraries-visible: PathField { text: root.install-root; browse-id: 6171; field-id: 6170; edited(text) => { root.field-edited("installRoot", text); } browse => { root.browse-field("installRoot"); } }
-                    FieldLabel { text: root.market-label; }
-                    TextField { text: root.market; invalid: root.market-only && !root.market-valid; focus-id: 6172; height: 44px; edited(text) => { root.field-edited("market", text); } }
-                    if !root.market-only || root.parallel-supported: FieldLabel { text: root.parallel-label; }
-                    if !root.market-only || root.parallel-supported: TextField { text: root.parallel; numeric: true; invalid: !root.parallel-valid; focus-id: 6173; height: 44px; edited(text) => { root.field-edited("parallelDownloads", text); } }
-                }
-                HorizontalLayout {
-                    x: 24px;
-                    y: parent.height - 58px;
-                    width: parent.width - 48px;
-                    height: self.preferred-height;
-                    alignment: end;
-                    PrimaryButton { label: root.save; enabled: !root.busy && root.parallel-valid && (!root.market-only || root.market-save-enabled); focus-id: 6180; clicked => { root.save-storage(); } }
-                }
-            }
-
-            // Compact inline recorder and shelf position, with an action footer.
             SettingsCard {
-                height: guide-body.preferred-height + 28px;
-                guide-body := VerticalLayout {
-                    x: 15px; y: 12px; width: parent.width - 30px; height: self.preferred-height;
-                    spacing: 7px;
-                    CheckField {
-                        label: root.guide-enable-label; description: root.guide-summary;
-                        checked: root.guide-on; enabled: root.guide-switch-enabled; as-switch: true;
-                        focus-id: 6184; toggled(_) => { root.guide-switch-clicked(); }
-                    }
-                    Text { text: root.guide-controls-label; color: Tokens.text; font-size: 16px; }
-                    Rectangle {
-                        height: max(shortcut-column.height, side-column.height);
-                        private property <length> column-width: (self.width - 20px) / 2;
-                        shortcut-column := VerticalLayout {
-                            x: 0px; y: 0px; width: parent.column-width; height: self.preferred-height; spacing: 7px;
-                            Text { text: root.guide-keyboard-label; color: Tokens.text; font-size: 13px; font-weight: 600; }
-                            Rectangle {
-                                height: 40px; border-width: 1px; border-radius: 5px;
-                                border-color: root.guide-recording ? Tokens.green : Tokens.control-border;
-                                background: record-hit.has-hover ? #292d33 : Tokens.canvas;
-                                opacity: root.guide-shortcut-record-enabled ? 1 : 0.55;
-                                Image { x: 12px; width: 16px; height: 16px; y: 12px; source: @image-url("../../../assets/icons/keyboard.svg"); }
-                                Text {
-                                    x: 37px; width: parent.width - record-caption.preferred-width - 62px; height: parent.height;
-                                    text: root.guide-shortcut-binding; color: Tokens.text; font-family: "monospace"; font-size: 12px;
-                                    vertical-alignment: center; overflow: elide;
-                                }
-                                record-caption := Text {
-                                    x: parent.width - self.preferred-width - 12px; height: parent.height;
-                                    text: root.guide-shortcut-record-label; color: Tokens.muted; font-size: 11px; vertical-alignment: center;
-                                }
-                                Ring { id: 6188; enabled: root.guide-shortcut-record-enabled; radius: 5px; }
-                                record-hit := TouchArea {
-                                    enabled: root.guide-shortcut-record-enabled;
-                                    clicked => { Focus.request(6188, Kind.Button); root.guide-shortcut-record-clicked(); }
-                                }
-                            }
-                            Text { text: root.guide-keyboard-help; color: Tokens.muted; font-size: 11px; wrap: word-wrap; }
+                height: root.advanced-open ? advanced-fields.y + advanced-fields.height + 16px : 72px;
+                CardHeading { x: 24px; y: 15px; width: parent.width - 120px; title: root.storage-title; }
+                IconButton {
+                    x: parent.width - self.width - 24px; y: 14px; focus-id: 6174;
+                    accessible-role: button; accessible-label: root.storage-title;
+                    Image { x: 13px; y: 13px; width: 18px; height: 18px; source: root.advanced-open ? @image-url("../../../assets/icons/chevron-down.svg") : @image-url("../../../assets/icons/chevron-right.svg"); }
+                    clicked => { root.advanced-open = !root.advanced-open; }
+                }
+                advanced-fields := VerticalLayout {
+                    x: 24px;
+                    width: parent.width - 48px;
+                    y: 68px;
+                    height: self.preferred-height;
+                    spacing: 12px;
+                    if root.advanced-open: VerticalLayout {
+                        spacing: 8px;
+                        if !root.libraries-visible: FieldLabel { text: root.install-root-label; }
+                        if root.market-only && !root.libraries-visible: Text { text: root.install-root; color: Tokens.text; font-size: 12px; wrap: char-wrap; }
+                        if !root.market-only && !root.libraries-visible: PathField { text: root.install-root; browse-id: 6171; field-id: 6170; edited(text) => { root.field-edited("installRoot", text); } browse => { root.browse-field("installRoot"); } }
+                        FieldLabel { text: root.market-label; }
+                        Text { text: root.market-help; color: Tokens.muted; font-size: 12px; wrap: word-wrap; }
+                        TextField { text: root.market; invalid: root.market-only && !root.market-valid; focus-id: 6172; height: 44px; edited(text) => { root.field-edited("market", text); } }
+                        if !root.market-only || root.parallel-supported: FieldLabel { text: root.parallel-label; }
+                        if !root.market-only || root.parallel-supported: Text { text: root.parallel-help; color: Tokens.muted; font-size: 12px; wrap: word-wrap; }
+                        if !root.market-only || root.parallel-supported: TextField { text: root.parallel; numeric: true; invalid: !root.parallel-valid; focus-id: 6173; height: 44px; edited(text) => { root.field-edited("parallelDownloads", text); } }
+                        HorizontalLayout {
+                            alignment: end;
+                            PrimaryButton { label: root.save; enabled: !root.busy && root.parallel-valid && (!root.market-only || root.market-save-enabled); focus-id: 6180; clicked => { root.save-storage(); } }
                         }
-                        side-column := VerticalLayout {
-                            x: parent.column-width + 20px; y: 0px; width: parent.column-width; height: self.preferred-height; spacing: 7px;
-                            Text { text: root.guide-side-label; color: Tokens.text; font-size: 13px; font-weight: 600; }
+                    }
+                    if root.advanced-open: Rectangle { height: 1px; background: Tokens.line; }
+                    if root.advanced-open: VerticalLayout {
+                        spacing: 8px;
+                        Text { text: root.diagnostic-report-heading; color: Tokens.text; font-size: 13px; font-weight: 650; }
+                        Text { text: root.diagnostic-report-help; color: Tokens.muted; font-size: 12px; wrap: word-wrap; }
+                        HorizontalLayout { spacing: 10px; alignment: start;
                             Rectangle {
-                                height: 40px; min-width: 0px;
-                                if root.pad: SelectControl {
-                                    width: parent.width; control-height: 40px; border-radius: 5px;
-                                    label: root.guide-side-label; value: root.guide-side-value; enabled: root.guide-side-enabled;
-                                    focus-id: 6185; keyboard-navigation: true;
-                                    opened => { root.guide-side-clicked(); }
+                                preferred-width: 320px; min-width: 140px; max-width: 320px; height: 42px;
+                                if root.pad: SelectControl { width: parent.width; control-height: 42px; value: root.diagnostic-game;
+                                    focus-id: 6193; enabled: root.diagnostic-report-enabled; keyboard-navigation: true;
+                                    opened => { root.diagnostic-game-clicked(); }
                                 }
                                 if !root.pad: DesktopSelect {
                                     width: parent.width; height: parent.height; surface-background: #222529;
-                                    model: root.guide-side-options; current-value: root.guide-side-value; enabled: root.guide-side-enabled;
-                                    selected(value) => { root.guide-side-selected(value); }
+                                    model: root.diagnostic-game-options; current-value: root.diagnostic-game; current-index: root.diagnostic-game-index;
+                                    enabled: root.diagnostic-report-enabled;
+                                    selected(value) => { root.diagnostic-game-selected(self.current-index, value); }
                                 }
-                                if !root.pad: Ring { id: 6185; enabled: root.guide-side-enabled; }
+                                if !root.pad: Ring { id: 6193; enabled: root.diagnostic-report-enabled; }
                             }
-                            Text { text: root.guide-side-help; color: Tokens.muted; font-size: 11px; wrap: word-wrap; }
+                            if root.diagnostic-report-visible: SecondaryButton {
+                                label: root.diagnostic-report-label; enabled: root.diagnostic-report-enabled; focus-id: 6191;
+                                has-icon: true; icon: @image-url("../../../assets/icons/download.svg");
+                                clicked => { root.diagnostic-report-clicked(); }
+                            }
                         }
                     }
-                    Rectangle { height: 1px; background: Tokens.line; }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Text { text: root.guide-shortcut-status; color: Tokens.muted; font-size: 11px; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
-                        if root.guide-enabled: SecondaryButton { label: root.guide-state; control-height: 32px; label-size: 11px; focus-id: 6186; clicked => { root.guide-clicked(); } }
-                        if root.guide-shortcut-desktop-visible: SecondaryButton { label: root.guide-shortcut-desktop-label; control-height: 32px; label-size: 11px; focus-id: 6189; clicked => { root.guide-shortcut-desktop-clicked(); } }
-                        SecondaryButton { label: root.guide-shortcut-label; enabled: root.guide-shortcut-enabled; control-height: 32px; label-size: 11px; focus-id: 6187; clicked => { root.guide-shortcut-clicked(); } }
+                    if root.advanced-open: CheckField {
+                        label: root.verbose-label;
+                        description: root.verbose-help;
+                        checked: root.verbose-logs;
+                        enabled: root.diagnostics-editable;
+                        focus-id: 6190;
+                        toggled(value) => { root.verbose-toggled(value); }
                     }
-                }
-            }
-
-            SettingsCard {
-                height: diagnostics-controls.y + diagnostics-controls.height + 76px;
-                CardHeading {
-                    x: 24px; y: 18px; width: parent.width - 48px;
-                    title: root.diagnostics-title; has-icon: true;
-                    icon: @image-url("../../../assets/icons/settings-2.svg");
-                }
-                report := VerticalLayout {
-                    x: 24px; y: 63px; width: parent.width - 48px;
-                    height: self.preferred-height; spacing: 10px;
-                    Text { text: root.diagnostic-report-heading; color: Tokens.text; font-size: 13px; font-weight: 650; }
-                    Text { text: root.diagnostic-report-help; color: Tokens.muted; font-size: 12px; wrap: word-wrap; }
-                    HorizontalLayout { spacing: 10px; alignment: start;
-                        Rectangle {
-                            preferred-width: 320px; min-width: 140px; max-width: 320px; height: 42px;
-                            if root.pad: SelectControl { width: parent.width; control-height: 42px; value: root.diagnostic-game;
-                                focus-id: 6193; enabled: root.diagnostic-report-enabled; keyboard-navigation: true;
-                                opened => { root.diagnostic-game-clicked(); }
-                            }
-                            if !root.pad: DesktopSelect {
-                                width: parent.width; height: parent.height; surface-background: #222529;
-                                model: root.diagnostic-game-options; current-value: root.diagnostic-game; current-index: root.diagnostic-game-index;
-                                enabled: root.diagnostic-report-enabled;
-                                selected(value) => { root.diagnostic-game-selected(self.current-index, value); }
-                            }
-                            if !root.pad: Ring { id: 6193; enabled: root.diagnostic-report-enabled; }
+                    if root.advanced-open: HorizontalLayout {
+                        alignment: end;
+                        PrimaryButton {
+                            label: root.save-diagnostics;
+                            enabled: root.diagnostics-can-save;
+                            focus-id: 6192;
+                            clicked => { root.save-diagnostics-clicked(); }
                         }
-                        if root.diagnostic-report-visible: SecondaryButton {
-                            label: root.diagnostic-report-label; enabled: root.diagnostic-report-enabled; focus-id: 6191;
-                            has-icon: true; icon: @image-url("../../../assets/icons/download.svg");
-                            clicked => { root.diagnostic-report-clicked(); }
-                        }
-                    }
-                    Rectangle { height: 1px; background: Tokens.line; }
-                }
-                diagnostics-controls := CheckField {
-                    x: 24px; y: report.y + report.height + 16px;
-                    width: parent.width - 48px;
-                    label: root.verbose-label;
-                    description: root.verbose-help;
-                    checked: root.verbose-logs;
-                    enabled: root.diagnostics-editable;
-                    focus-id: 6190;
-                    toggled(value) => { root.verbose-toggled(value); }
-                }
-                HorizontalLayout {
-                    x: 24px;
-                    width: parent.width - 48px;
-                    y: diagnostics-controls.y + diagnostics-controls.height + 12px;
-                    height: self.preferred-height;
-                    alignment: start;
-                    spacing: 10px;
-                    PrimaryButton {
-                        label: root.save-diagnostics;
-                        enabled: root.diagnostics-can-save;
-                        focus-id: 6192;
-                        clicked => { root.save-diagnostics-clicked(); }
                     }
                 }
             }

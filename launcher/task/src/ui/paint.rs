@@ -972,9 +972,7 @@ fn paint_offline_permissions(ctrl:&Controller,ui:&App,t:&crate::i18n::Lang) {
     let (status,error)=ctrl.offline_permissions_info();
     let enabled=status.and_then(|row|row["enabled"].as_bool());
     ui.set_settings_offline_visible(ctrl.offline_permissions_visible());
-    ui.set_settings_offline_title(t.t("offline.heading").into());
-    ui.set_settings_offline_overline(t.t("offline.overline").into());
-    ui.set_settings_offline_description(t.t("offline.description").into());
+    ui.set_settings_offline_title(t.text_cs("Offline permissions", "Oprávnění pro hraní offline").into());
     ui.set_settings_offline_status(enabled.map(|enabled|t.t(if enabled{"offline.on"}else{"offline.off"})).unwrap_or_default().into());
     ui.set_settings_offline_tone(if enabled==Some(true) {"ready"}else{"off"}.into());
     ui.set_settings_offline_refresh(t.t("offline.refresh").into());
@@ -1670,13 +1668,16 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
     ui.set_settings_library_add(t.text("Add library").into());
     ui.set_settings_library_default(t.text("Make default").into());
     ui.set_settings_library_remove(t.text("Remove location").into());
+    ui.set_settings_library_restore(t.text_cs("Use built-in library", "Použít vestavěnou knihovnu").into());
     ui.set_settings_libraries_help(t.text("Choose a library for each installation. Removing a location never moves or deletes its games.").into());
     let locations = snapshot.child("gameLibraries");
+    ui.set_settings_library_restore_visible(locations.is_some_and(|view|view.flag("builtinHidden")==Some(true)));
     let rows = locations.as_ref().map(|data|data.items("locations")).unwrap_or(&[]).iter().enumerate().map(|(i,row)| {
         let is_default=row.bool_or("default",false);
         let available=row.bool_or("available",false);
         let name=row.text("name").unwrap_or("Game library");
-        let name=if is_default {format!("{} ({})",t.text(name),t.text("Default"))}else{t.text(name)};
+        let name=if row.text("id")==Some("default") {t.text_cs("Built-in library","Vestavěná knihovna")}else{t.text(name)};
+        let name=if is_default {format!("{name} ({})",t.text("Default"))}else{name};
         let capacity=if !available {t.text("Drive or folder unavailable")}else{
             let free=package_bytes(row,"availableBytes").map(snapshot::size_text).unwrap_or_else(||t.text("Unavailable"));
             let total=package_bytes(row,"totalBytes").map(snapshot::size_text).unwrap_or_else(||t.text("Unavailable"));
@@ -1721,16 +1722,6 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
     ui.set_settings_auto_update_on(snapshot.child("settings").and_then(|s|s.flag(auto_update))==Some(true));
     ui.set_settings_auto_update_enabled(ctrl.supports_setting(auto_update)&&ctrl.implemented("update-installed-game"));
     ui.set_settings_launcher_version(env!("CARGO_PKG_VERSION").into());
-    ui.set_settings_launcher_detail(
-        snapshot
-            .child("launcherUpdate")
-            .and_then(|update| update.text("latestVersion"))
-            .map(|version| t.t_values("ui.version_is_available_cc7c84d", &[("version", version)]))
-            .unwrap_or_else(|| if ctrl.implemented("component-updates-plan") {
-                t.text("Check for launcher, backend and runtime updates.")
-            } else { t.text("Update checks are unavailable.") })
-            .into(),
-    );
     let overline = t.t("auth.store_account");
     ui.set_settings_account_overline(overline.into());
     let account_name = if auth.player.is_some() { auth.username.as_deref() }
@@ -1738,7 +1729,6 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
     ui.set_settings_account_title(account_name.map(str::to_owned).unwrap_or_else(|| {
         if auth.stored == Some(false) { t.t("ui.not_signed_in_491fc91") } else { t.t("ui.account_status_unavailable_3b97a47") }
     }).into());
-    ui.set_settings_account_subtitle(account_storage_note(ctrl, &auth).into());
     ui.set_settings_player_overline(t.t("ui.xbox_player_account_021c236").into());
     ui.set_settings_player_title(auth.player.as_deref().map(|player| match auth.gamertag.as_deref().filter(|tag| *tag != player) {
         Some(tag) => format!("{tag} · {player}"), None => player.to_owned(),
@@ -1771,7 +1761,6 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
     ui.set_settings_saved_management_busy(ctrl.saved_management_busy());
     ui.set_settings_saved_management_open(saved_open);
     ui.set_settings_saved_management_label(t.t(if saved_open {"auth.hide_management"}else{"auth.manage_multiple"}).into());
-    ui.set_settings_saved_management_note(t.text("Opening account management enables local retention of Store sign-ins. Hiding it does not forget saved accounts.").into());
     ui.set_settings_saved_management_title(t.t("ui.saved_store_accounts_a1c4e72").into());
     ui.set_settings_saved_current_label(t.t("ui.account_in_use_5b09d3f").into());
     ui.set_settings_saved_active_account(auth.username.as_deref().unwrap_or_default().into());
@@ -1828,7 +1817,7 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
     ui.set_settings_backend_diagnostics_enabled(ctrl.backend_diagnostics_available());
     ui.set_settings_backend_import(t.t("backend.install_from_archive").into());
     ui.set_settings_backend_update(if component_updates {t.text_cs("Update", "Aktualizovat")} else if backend.available() { t.t("ui.update_backend_bddcd8b") } else { t.t("ui.install_backend_73e7239") }.into());
-    ui.set_settings_runtime_title(t.text("Game runtimes").into());
+    ui.set_settings_runtime_title("Nexus Runtime".into());
     ui.set_settings_runtime_detail(Default::default());
     ui.set_settings_runtime_location_label(t.text("Choose runtime folder").into());
     ui.set_settings_runtime_root_enabled(ctrl.can_choose_runtime_root());
@@ -1896,8 +1885,10 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
     ui.set_settings_runtime_families(model(families));
     ui.set_settings_storage_title(t.t("ui.storage_and_launch_paths_d3c8c4d").into());
     ui.set_settings_install_root_label(t.t("ui.default_game_location_5e830cb").into());
-    ui.set_settings_market_label(t.t("ui.market_5238d9b").into());
-    ui.set_settings_parallel_label(t.t("ui.parallel_streams_e81513c").into());
+    ui.set_settings_market_label(t.text_cs("Store region", "Region obchodu").into());
+    ui.set_settings_market_help(t.text_cs("Controls which Microsoft Store catalog Nexus uses. Keep neutral unless you need a specific region, such as US or GB (UK).", "Určuje katalog Microsoft Store. Nech neutral, pokud nepotřebuješ konkrétní region, třeba US nebo GB (Spojené království).").into());
+    ui.set_settings_parallel_label(t.text_cs("Parallel download streams", "Souběžné přenosy při stahování").into());
+    ui.set_settings_parallel_help(t.text_cs("Number of connections used to download one game. The default is 4; change it only if downloads are slow or unstable.", "Počet spojení pro stahování jedné hry. Výchozí hodnota je 4; měň ji jen při pomalém nebo nestabilním stahování.").into());
     ui.set_settings_runtime_root_label(t.t("ui.versioned_runtime_directory_3764480").into());
     ui.set_settings_wine_label(t.t("ui.wine_proton_binary_2b08a4a").into());
     ui.set_settings_save(t.t("ui.save_1509f56").into());
@@ -1905,12 +1896,11 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
     ui.set_settings_shader_detail(t.t("ui.limit_mesa_and_nvidia_driver_caches_per_game_13f5b89").into());
     ui.set_settings_shader_label(t.t("ui.driver_cache_limit_gib_acf77d9").into());
     ui.set_settings_save_shader(t.t("ui.save_cache_limit_a1d0333").into());
-    ui.set_settings_bandwidth_title(t.t("ui.downloads_d5fdc1a").into());
+    ui.set_settings_bandwidth_title(t.text_cs("Limit download speed", "Omezit rychlost stahování").into());
     ui.set_settings_bandwidth_detail(t.t("ui.limit_the_combined_game_download_speed_across_al_baea745").into());
     ui.set_settings_bandwidth_label(t.t("ui.download_speed_limit_mib_s_1b1cf51").into());
     ui.set_settings_save_bandwidth(t.t("ui.save_download_limit_8abf702").into());
-    ui.set_settings_guide_title(t.t("settings.guide_title").into());
-    ui.set_settings_guide_summary(t.text("View Xbox friends while playing. Desktop permission may be needed; fullscreen support depends on your desktop.").into());
+    ui.set_settings_guide_title("Nexus Overlay".into());
     ui.set_settings_guide_enabled(ctrl.guide_enabled());
     ui.set_settings_guide_state(t.text(if ctrl.guide_open(){"Close overlay"}else{"Open overlay"}).into());
     {
@@ -1942,12 +1932,10 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
         ui.set_settings_guide_on(shortcut.enabled());
         ui.set_settings_guide_switch_enabled(available && shortcut.status != Status::Stopping && !shortcut.recording);
         ui.set_settings_guide_recording(shortcut.recording);
-        ui.set_settings_guide_enable_label(t.t("settings.guide_enable").into());
         ui.set_settings_guide_controls_label(t.t("settings.guide_controls").into());
         ui.set_settings_guide_keyboard_label(t.t("settings.guide_shortcut").into());
         ui.set_settings_guide_keyboard_help(t.t("settings.guide_shortcut_help").into());
         ui.set_settings_guide_side_label(t.t("settings.guide_side").into());
-        ui.set_settings_guide_side_help(t.t("settings.guide_side_help").into());
         ui.set_settings_guide_side_value(t.t(if shortcut.side == crate::native_overlay::Side::Right { "settings.guide_right" } else { "settings.guide_left" }).into());
         ui.set_settings_guide_side_enabled(available && !shortcut.recording);
         ui.set_settings_guide_shortcut_binding(if shortcut.recording { t.text("Press a shortcut, or Esc to cancel") } else { shortcut.binding().to_owned() }.into());
@@ -1956,7 +1944,6 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
         ui.set_settings_guide_shortcut_desktop_visible(available && !shortcut.recording && matches!(shortcut.status, Status::Active(_) | Status::Unassigned));
         ui.set_settings_guide_shortcut_desktop_label(t.text("Change in desktop").into());
     }
-    ui.set_settings_diagnostics_title(t.t("ui.advanced_diagnostics_2130ca1").into());
     ui.set_settings_verbose_label(t.t("ui.verbose_game_logs_58e750b").into());
     ui.set_settings_verbose_help(t.text("Applies to the next game launch. The launcher keeps only summarized diagnostics.").into());
     ui.set_settings_save_diagnostics(t.t("ui.save_diagnostics_52fe7bd").into());
@@ -1992,6 +1979,10 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
     ui.set_settings_shader_limit(draft.shader_cache.clone().into());
     ui.set_settings_shader_invalid(ctrl.shader_cache_draft().is_none());
     ui.set_settings_bandwidth_limit(draft.download_limit.clone().into());
+    let active_limit=settings.download_limit_mib>0.0;
+    ui.set_settings_bandwidth_active(active_limit);
+    ui.set_settings_bandwidth_can_toggle(ctrl.can_save_bandwidth(0.0) && (active_limit || ctrl.bandwidth_available()));
+    ui.set_settings_bandwidth_needs_repair(ctrl.snapshot().flag("downloadBandwidthRecordInvalid")==Some(true));
     ui.set_settings_bandwidth_disabled(ctrl.bandwidth_locked() || ctrl.bandwidth_pending() || !ctrl.supports_setting("downloadLimitMiB"));
     ui.set_settings_bandwidth_invalid(bandwidth.is_none());
     ui.set_settings_bandwidth_can_save(bandwidth.is_some_and(|value| ctrl.can_save_bandwidth(value)));
@@ -2445,7 +2436,6 @@ fn paint_library(ctrl: &mut Controller, ui: &App, snapshot: &Json, games: &[Game
     );
 
     ui.set_library_title(t.t("ui.my_library_d931dba").into());
-    ui.set_library_subtitle(t.t("ui.your_owned_games_game_pass_games_and_local_insta_ebb2bf4").into());
     ui.set_library_check_updates(t.t("ui.check_game_updates_11270a1").into());
     ui.set_library_stop_updates(if ctrl.game_update_stopping() { t.text("Stopping check…") } else { t.t("library.stop_update_check") }.into());
     ui.set_library_import_game(t.t("ui.import_game_692bcb8").into());

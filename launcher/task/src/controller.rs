@@ -3769,8 +3769,9 @@ impl Controller {
                     self.paint(ui);
                 }
             }
-            "settings-save-bandwidth" if ready => {
-                if let Some(value) = self.bandwidth_draft().filter(|value| self.can_save_bandwidth(*value)) {
+            "settings-save-bandwidth" | "settings-clear-bandwidth" if ready && self.page=="settings" => {
+                let bandwidth=if action=="settings-clear-bandwidth" {Some(0.0)} else {self.bandwidth_draft()};
+                if let Some(value) = bandwidth.filter(|value| self.can_save_bandwidth(*value)) {
                     if let Err(reason) = self.send(ui, wire, "update-settings", vec![json!({ "downloadLimitMiB": value })], "save-bandwidth") {
                         self.toast(ui, "error", &self.lang.text(&reason));
                     }

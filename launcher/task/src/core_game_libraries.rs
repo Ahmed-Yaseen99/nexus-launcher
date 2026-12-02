@@ -134,6 +134,8 @@ fn load(dir: &File, owner: u32) -> io::Result<Value> {
     }
     if state["schema"] != 1
         || state.get("setupCompleted").is_some_and(|value|!value.is_boolean())
+        || state.get("builtinHidden").is_some_and(|value|!value.is_boolean())
+        || (state["builtinHidden"]==true && state["default"]=="default")
         || !state["default"]
             .as_str()
             .is_some_and(|s| s == "default" || ids.contains(s))
@@ -231,6 +233,14 @@ pub(crate) fn selected(
         external(profile, row, owner)
     }
 }
+/// New installs must use a listed location. Historical receipts may still
+/// access the built-in folder through `recorded` after it is hidden.
+pub(crate) fn selected_for_install(profile:&Path,lease:&File,owner:u32,key:&str)->io::Result<Location> {
+    if key=="default" && load(lease,owner)?["builtinHidden"]==true {
+        return Err(invalid("The built-in library is not in the list of installation locations"));
+    }
+    selected(profile,lease,owner,key,true)
+}
 /// A receipt pins the original root even when its Settings entry was removed.
 pub(crate) fn recorded(
     profile: &Path,
@@ -267,7 +277,7 @@ pub(crate) fn projection_with_setup(profile:&Path,lease:Option<&File>,owner:u32)
         None => empty(),
     };
     let mut rows = vec![
-        json!({"id":"default","path":profile.join("Games"),"name":"Default library","default":state["default"]=="default","removable":false,"available":false}),
+        json!({"id":"default","path":profile.join("Games"),"name":"Built-in library","default":state["default"]=="default","removable":false,"available":false}),
     ];
     if let Some(d) = lease {
         match selected(profile, d, owner, "default", false) {
@@ -310,7 +320,12 @@ pub(crate) fn projection_with_setup(profile:&Path,lease:Option<&File>,owner:u32)
             rows.push(item);
         }
     }
-    Ok((json!({"defaultId":state["default"],"locations":rows}),state["setupCompleted"]==true))
+    if state["builtinHidden"]==true {rows.remove(0);}
+    else {
+        let replacement_ready=rows.iter().skip(1).any(|row|row["default"]==true && row["available"]==true);
+        rows[0]["removable"]=replacement_ready.into();
+    }
+    Ok((json!({"defaultId":state["default"],"locations":rows,"builtinHidden":state["builtinHidden"]==true}),state["setupCompleted"]==true))
 }
 fn add_external(state:&mut Value,p:&Path,dir:&File)->io::Result<()> {
     let rows=state["libraries"].as_array_mut().unwrap();
@@ -360,6 +375,7 @@ pub(crate) fn finish_setup(profile:&Path,lease:&File,owner:u32,folder:SetupFolde
             Ok(_)=>(),Err(error) if error.kind()==io::ErrorKind::NotFound=>(),
             Err(_)=>return Err(invalid("The default Games folder is unsafe")),
         }
+        state["builtinHidden"]=false.into();
         "default".to_owned()
     };
     state["default"]=default.into();state["setupCompleted"]=true.into();
@@ -401,21 +417,28 @@ fn change_locked(
             }
             if value != "default" {
                 selected(profile, &lease, owner, value, false)?;
+            } else {
+                state["builtinHidden"]=false.into();
             }
             state["default"] = value.into();
         }
         "remove-game-library" => {
             if value == "default" {
-                return Err(invalid("The built-in library cannot be removed"));
-            }
-            let rows = state["libraries"].as_array_mut().unwrap();
-            let n = rows.len();
-            rows.retain(|r| r["id"] != value);
-            if rows.len() == n {
-                return Err(invalid("Unknown game library"));
-            }
-            if state["default"] == value {
-                state["default"] = "default".into();
+                let replacement=state["default"].as_str().filter(|id|*id!="default")
+                    .ok_or_else(||invalid("Make another library the default first"))?;
+                selected(profile,lease,owner,replacement,false)?;
+                state["builtinHidden"]=true.into();
+            } else {
+                let rows = state["libraries"].as_array_mut().unwrap();
+                let n = rows.len();
+                rows.retain(|r| r["id"] != value);
+                if rows.len() == n {
+                    return Err(invalid("Unknown game library"));
+                }
+                if state["default"] == value {
+                    state["builtinHidden"]=false.into();
+                    state["default"] = "default".into();
+                }
             }
         }
         _ => return Err(invalid("Unknown game-library operation")),
@@ -427,6 +450,33 @@ fn change_locked(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn built_in_library_can_be_hidden_without_breaking_saved_receipts() {
+        let profile=tempfile::tempdir().unwrap();
+        let replacement=tempfile::tempdir().unwrap();
+        let lease=File::open(profile.path()).unwrap();
+        let owner=lease.metadata().unwrap().uid();
+        let builtin=selected_for_install(profile.path(),&lease,owner,"default").unwrap();
+        let binding=builtin.binding().unwrap();
+        let sentinel=builtin.path.join("installed-fixture");
+        fs::write(&sentinel,b"untouched").unwrap();
+        let change=|method,value|change_locked(profile.path(),&lease,owner,method,value);
+        assert!(change("remove-game-library","default").is_err());
+        change("add-game-library",replacement.path().to_str().unwrap()).unwrap();
+        let external=id(replacement.path());
+        change("set-default-game-library",&external).unwrap();
+        let view=change("remove-game-library","default").unwrap();
+        assert_eq!(view["defaultId"],external);
+        assert_eq!(view["locations"].as_array().unwrap().len(),1);
+        assert_eq!(view["builtinHidden"],true);
+        assert!(selected_for_install(profile.path(),&lease,owner,"default").is_err());
+        assert_eq!(recorded(profile.path(),&lease,owner,&binding).unwrap().path,builtin.path);
+        assert_eq!(recorded(profile.path(),&lease,owner,&Value::Null).unwrap().path,builtin.path);
+        let restored=change("remove-game-library",&external).unwrap();
+        assert_eq!(restored["defaultId"],"default");
+        assert_eq!(restored["builtinHidden"],false);
+        assert_eq!(fs::read(&sentinel).unwrap(),b"untouched");
+    }
     #[test]
     fn native_directory_picker_paths_normalize_without_allowing_traversal(){
         assert_eq!(path(&json!("/mnt/data/LibraryNexus/" )).unwrap(),Path::new("/mnt/data/LibraryNexus"));

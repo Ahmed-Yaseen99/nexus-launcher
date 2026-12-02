@@ -366,7 +366,6 @@ export component LibraryCard inherits Rectangle {
 export component LibraryPage inherits Rectangle {
     in property <bool> suspend-selects: false;
     in property <string> title;
-    in property <string> subtitle;
     in property <string> check-updates;
     in property <string> stop-updates;
     in property <bool> checking: false;
@@ -489,7 +488,6 @@ export component LibraryPage inherits Rectangle {
                     height: self.preferred-height;
                     spacing: 5px;
                     Text { text: root.title; color: Tokens.text; font-size: root.narrow ? 24px : (root.width < 1280px ? 28px : 34px); font-weight: 650; }
-                    Text { text: root.subtitle; color: Tokens.muted; font-size: 13px; wrap: word-wrap; }
                 }
                 actions := HorizontalLayout {
                     x: heading.width - self.width;

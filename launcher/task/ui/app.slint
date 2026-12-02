@@ -165,7 +165,6 @@ export component App inherits Window {
 
     // Library page.
     in property <string> library-title;
-    in property <string> library-subtitle;
     in property <string> library-check-updates;
     in property <string> library-stop-updates;
     in property <bool> library-checking: false;
@@ -255,7 +254,6 @@ export component App inherits Window {
     in property <string> settings-tray-label;
     in property <string> settings-tray-help;
     in property <string> settings-launcher-version;
-    in property <string> settings-launcher-detail;
     in property <bool> settings-update-all-visible;
     in property <string> settings-update-all-label;
     in property <bool> settings-launcher-check-enabled: false;
@@ -272,7 +270,6 @@ export component App inherits Window {
     in property <string> settings-auto-update-label;
     in property <string> settings-auto-update-help;
     in property <string> settings-account-title;
-    in property <string> settings-account-subtitle;
     in property <string> settings-account-login-label;
     in property <string> settings-account-logout-label;
     in property <bool> settings-account-logout-visible;
@@ -290,7 +287,6 @@ export component App inherits Window {
     in property <bool> settings-saved-management-busy;
     in property <bool> settings-saved-management-open;
     in property <string> settings-saved-management-label;
-    in property <string> settings-saved-management-note;
     in property <string> settings-saved-management-title;
     in property <string> settings-saved-current-label;
     in property <string> settings-saved-active-account;
@@ -306,8 +302,6 @@ export component App inherits Window {
     in property <bool> settings-account-refresh-enabled;
     in property <bool> settings-offline-visible;
     in property <string> settings-offline-title;
-    in property <string> settings-offline-overline;
-    in property <string> settings-offline-description;
     in property <string> settings-player-overline;
     in property <string> settings-player-title;
     in property <string> settings-player-detail;
@@ -370,11 +364,15 @@ export component App inherits Window {
     in property <string> settings-library-add;
     in property <string> settings-library-default;
     in property <string> settings-library-remove;
+    in property <string> settings-library-restore;
+    in property <bool> settings-library-restore-visible;
     in property <string> settings-libraries-help;
     in property <string> settings-storage-title;
     in property <string> settings-install-root-label;
     in property <string> settings-market-label;
+    in property <string> settings-market-help;
     in property <string> settings-parallel-label;
+    in property <string> settings-parallel-help;
     in property <string> settings-runtime-root-label;
     in property <string> settings-wine-label;
     in property <string> settings-save;
@@ -387,19 +385,16 @@ export component App inherits Window {
     in property <string> settings-bandwidth-label;
     in property <string> settings-save-bandwidth;
     in property <string> settings-guide-title;
-    in property <string> settings-guide-summary;
     in property <string> settings-guide-state;
     in property <bool> settings-guide-enabled;
     in property <bool> settings-guide-on;
     in property <bool> settings-guide-switch-enabled;
     in property <bool> settings-guide-recording;
-    in property <string> settings-guide-enable-label;
     in property <string> settings-guide-controls-label;
     in property <string> settings-guide-keyboard-label;
     in property <string> settings-guide-keyboard-help;
     in property <string> settings-guide-side-label;
     in property <string> settings-guide-side-value;
-    in property <string> settings-guide-side-help;
     in property <bool> settings-guide-side-enabled;
     in property <string> settings-guide-shortcut-label;
     in property <string> settings-guide-shortcut-status;
@@ -409,7 +404,6 @@ export component App inherits Window {
     in property <string> settings-guide-shortcut-record;
     in property <bool> settings-guide-shortcut-desktop-visible;
     in property <string> settings-guide-shortcut-desktop-label;
-    in property <string> settings-diagnostics-title;
     in property <string> settings-backend-diagnostics-label;
     in property <bool> settings-backend-diagnostics-visible;
     in property <bool> settings-backend-diagnostics-enabled;
@@ -451,6 +445,9 @@ export component App inherits Window {
     in property <bool> settings-bandwidth-invalid: false;
     in property <bool> settings-bandwidth-can-save: false;
     in property <bool> settings-bandwidth-pending: false;
+    in property <bool> settings-bandwidth-active: false;
+    in property <bool> settings-bandwidth-can-toggle: false;
+    in property <bool> settings-bandwidth-needs-repair: false;
     in property <string> settings-bandwidth-help;
     in property <bool> settings-verbose-logs: false;
     in property <bool> settings-busy: false;
@@ -990,7 +987,6 @@ export component App inherits Window {
                     height: parent.height;
                     narrow: root.narrow-page;
                     title: root.library-title;
-                    subtitle: root.library-subtitle;
                     check-updates: root.library-check-updates;
                     stop-updates: root.library-stop-updates;
                     checking: root.library-checking;
@@ -1225,9 +1221,8 @@ export component App inherits Window {
                     save-language: root.settings-save-language;
                     tray-label: root.settings-tray-label;
                     tray-help: root.settings-tray-help;
-                    launcher-overline: "NEXUS LAUNCHER";
+                     launcher-title: "Nexus Launcher";
                     launcher-version: root.settings-launcher-version;
-                    launcher-detail: root.settings-launcher-detail;
                     launcher-check-enabled: root.settings-launcher-check-enabled;
                     update-all-visible: root.settings-update-all-visible;
                     update-all-label: root.settings-update-all-label;
@@ -1243,7 +1238,6 @@ export component App inherits Window {
                      auto-update-label: root.settings-auto-update-label; auto-update-help: root.settings-auto-update-help;
                      auto-update-toggled(value) => { root.intent("settings-auto-update", "", value ? "true" : "false"); }
                     account-title: root.settings-account-title;
-                    account-subtitle: root.settings-account-subtitle;
                     account-status: root.settings-account-status;
                     account-status-tone: root.settings-account-status-tone;
                     account-note: root.settings-account-note;
@@ -1264,7 +1258,6 @@ export component App inherits Window {
                     saved-management-busy: root.settings-saved-management-busy;
                     saved-management-open: root.settings-saved-management-open;
                     saved-management-label: root.settings-saved-management-label;
-                    saved-management-note: root.settings-saved-management-note;
                     saved-management-title: root.settings-saved-management-title;
                     saved-current-label: root.settings-saved-current-label;
                     saved-active-account: root.settings-saved-active-account;
@@ -1282,8 +1275,6 @@ export component App inherits Window {
                     account-refresh-busy: root.settings-account-refresh-busy;
                     offline-visible: root.settings-offline-visible;
                     offline-title: root.settings-offline-title;
-                     offline-overline: root.settings-offline-overline;
-                     offline-description: root.settings-offline-description;
                      player-overline: root.settings-player-overline;
                      player-title: root.settings-player-title;
                      player-detail: root.settings-player-detail;
@@ -1337,12 +1328,16 @@ export component App inherits Window {
                     library-add: root.settings-library-add;
                     library-default: root.settings-library-default;
                     library-remove: root.settings-library-remove;
+                    library-restore: root.settings-library-restore;
+                    library-restore-visible: root.settings-library-restore-visible;
                     libraries-help: root.settings-libraries-help;
                     library-action(action, id) => { root.intent(action, id, ""); }
                     storage-title: root.settings-storage-title;
                     install-root-label: root.settings-install-root-label;
                     market-label: root.settings-market-label;
+                    market-help: root.settings-market-help;
                     parallel-label: root.settings-parallel-label;
+                    parallel-help: root.settings-parallel-help;
                     runtime-root-label: root.settings-runtime-root-label;
                     wine-label: root.settings-wine-label;
                     save: root.settings-save;
@@ -1355,7 +1350,6 @@ export component App inherits Window {
                     bandwidth-label: root.settings-bandwidth-label;
                     save-bandwidth-label: root.settings-save-bandwidth;
                     guide-title: root.settings-guide-title;
-                    guide-summary: root.settings-guide-summary;
                     guide-state: root.settings-guide-state;
                      guide-enabled: root.settings-guide-enabled;
                      guide-clicked => { root.intent("native-guide-toggle", "", ""); }
@@ -1373,17 +1367,14 @@ export component App inherits Window {
                     guide-on: root.settings-guide-on;
                      guide-switch-enabled: root.settings-guide-switch-enabled;
                      guide-recording: root.settings-guide-recording;
-                     guide-enable-label: root.settings-guide-enable-label;
                      guide-controls-label: root.settings-guide-controls-label;
                      guide-keyboard-label: root.settings-guide-keyboard-label;
                      guide-keyboard-help: root.settings-guide-keyboard-help;
                      guide-side-label: root.settings-guide-side-label;
                      guide-side-value: root.settings-guide-side-value;
-                     guide-side-help: root.settings-guide-side-help;
                      guide-side-enabled: root.settings-guide-side-enabled;
                      guide-switch-clicked => { root.intent("native-guide-shortcut", "", ""); }
                      guide-side-clicked => { root.intent("native-guide-side-menu", "", ""); }
-                     diagnostics-title: root.settings-diagnostics-title;
                     backend-diagnostics-label: root.settings-backend-diagnostics-label;
                     backend-diagnostics-visible: root.settings-backend-diagnostics-visible;
                     backend-diagnostics-enabled: root.settings-backend-diagnostics-enabled;
@@ -1421,6 +1412,9 @@ export component App inherits Window {
                     bandwidth-invalid: root.settings-bandwidth-invalid;
                     bandwidth-can-save: root.settings-bandwidth-can-save;
                     bandwidth-pending: root.settings-bandwidth-pending;
+                    bandwidth-active: root.settings-bandwidth-active;
+                    bandwidth-can-toggle: root.settings-bandwidth-can-toggle;
+                    bandwidth-needs-repair: root.settings-bandwidth-needs-repair;
                     bandwidth-help: root.settings-bandwidth-help;
                     verbose-logs: root.settings-verbose-logs;
                     busy: root.settings-busy;
@@ -1457,6 +1451,7 @@ export component App inherits Window {
                     save-storage => { root.intent("settings-save-storage", "", ""); }
                     save-shader-clicked => { root.intent("settings-save-shader", "", ""); }
                     save-bandwidth-clicked => { root.intent("settings-save-bandwidth", "", ""); }
+                    clear-bandwidth-clicked => { root.intent("settings-clear-bandwidth", "", ""); }
                     verbose-toggled(value) => { root.intent("settings-verbose", value ? "true" : "false", ""); }
                     save-diagnostics-clicked => { root.intent("settings-save-diagnostics", "", ""); }
                     backend-diagnostics-clicked => { root.intent("settings-backend-diagnostics", "", ""); }
