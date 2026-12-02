@@ -24,7 +24,7 @@ pub(super) fn targets(ui:&App)->HashSet<i32>{
     }}
     ids.insert(14201);if ui.get_people_list_enabled(){ids.insert(9450);}if ui.get_people_list_retry(){ids.insert(9451);}for person in ui.get_social_people().iter(){ids.extend([person.focus_id,person.menu_id]);}},
   "chats" if !detail=>{ids.insert(9411);ids.extend(ui.get_social_inbox().iter().filter(|r|r.enabled).map(|r|r.focus_id));},
-  "chats"=>{ids.extend(ui.get_social_chat_invites().iter().filter(|row|row.enabled).map(|row|row.focus_id));if ui.get_chat_pop_out_enabled(){ids.insert(9452);}if !ui.get_social_loading_active()&&!ui.get_social_chat_sending(){ids.insert(9200);}if !ui.get_social_chat_sending(){ids.insert(14200);if(1..=256).contains(&ui.get_social_chat_typed()){ids.insert(9931);}}},
+  "chats"=>{ids.extend(ui.get_social_chat_invites().iter().filter(|row|row.enabled).map(|row|row.focus_id));if ui.get_chat_pop_out_enabled(){ids.insert(9452);}if !ui.get_social_loading_active()&&!ui.get_social_chat_sending(){ids.insert(9200);}ids.insert(14200);if !ui.get_social_chat_sending()&&(1..=256).contains(&ui.get_social_chat_typed()){ids.insert(9931);}},
   "profile" if !own=>{
      if !ui.get_social_profile_party_session().is_empty(){ids.insert(9456);}
     if ui.get_relationship_message_allowed(){ids.insert(9420);if ui.get_profile_pop_out_enabled(){ids.insert(9453);}}

@@ -91,7 +91,7 @@ impl Controller{
     self.focus_scope.starts_with("page:") && self.focus_layout.more && self.focus_layout.region(self.focused)==Region::Grid
   }
  fn collect_foreground_focus(&self,ui:&App)->std::collections::HashSet<i32>{let mut ids=std::collections::HashSet::new();
-  if self.notifications_open{ids.insert(1070);ids.extend(ui.get_notices().iter().map(|n|n.focus_id));return ids;}
+  if self.notifications_open{ids.insert(1070);ids.extend(ui.get_notices().iter().flat_map(|n|[n.focus_id,n.dismiss_id]).filter(|id|*id!=0));return ids;}
   if self.social_open{return social_focus::targets(ui);}
   if ui.get_search_open(){ids.insert(1010);if !ui.get_query().is_empty(){ids.insert(14098);}if ui.get_show_search_all(){ids.insert(14099);}ids.extend(ui.get_search_results().iter().map(|r|r.focus_id));}ids
  }

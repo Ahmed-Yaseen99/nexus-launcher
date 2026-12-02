@@ -63,6 +63,7 @@ struct Chat {
     read_for_review: bool,
     refresh_requested: bool,
     writing: Option<String>,
+    submitted: Option<String>,
     received: Option<Json>,
     seen: bool,
     due: Instant,
@@ -110,6 +111,7 @@ impl Chat {
             read_for_review: false,
             refresh_requested: false,
             writing: None,
+            submitted: None,
             received: None,
             seen: false,
             due: Instant::now(),
@@ -139,6 +141,8 @@ impl Chat {
         self.view.set_typed(typed);
         self.view.set_loading(self.read.is_some());
         self.view.set_sending(self.writing.is_some());
+        let pending=self.writing.as_deref().zip(self.submitted.as_deref());
+        self.view.set_messages(crate::ui::paint::chat_messages(self.received.as_ref(),pending,lang));
         self.view.set_can_send(
             !self.uncertain && self.writing.is_none() && valid_body(self.view.get_draft().as_str()),
         );
@@ -414,6 +418,10 @@ impl Controller {
                     .ok();
                 let chat = self.pop_chats.chats.get_mut(&peer).unwrap();
                 chat.writing = id;
+                if chat.writing.is_some() {
+                    if chat.view.get_draft().as_str() == text { chat.view.set_draft("".into()); }
+                    chat.submitted = Some(text);
+                }
                 chat.send_busy = false;
                 chat.uncertain = chat.writing.is_none();
                 chat.update(&self.lang);
@@ -507,8 +515,6 @@ impl Controller {
             if ok && result.is_array() {
                 let log = Json::from_value(result);
                 if chat.received.as_ref() != Some(&log) {
-                    chat.view
-                        .set_messages(crate::ui::paint::chat_messages(Some(&log), &self.lang));
                     chat.received = Some(log);
                     chat.seen = false;
                 }
@@ -523,9 +529,19 @@ impl Controller {
         } else {
             chat.writing = None;
             chat.uncertain = !ok || result["id"].as_str().is_none_or(str::is_empty);
+            let submitted=chat.submitted.take();
             if !chat.uncertain {
-                chat.view.set_draft("".into());
+                if let (Some(message),Some(text))=(result["id"].as_str(),submitted) {
+                    let log=chat.received.get_or_insert_with(||Json::List(Vec::new()));
+                    if let Json::List(rows)=log {
+                        if !rows.iter().any(|row|row.text("id")==Some(message)) {
+                            rows.push(Json::from_value(&json!({"id":message,"text":text,"mine":true,"timestamp":chrono::Utc::now().to_rfc3339()})));
+                        }
+                    }
+                }
                 chat.due = Instant::now();
+            } else if chat.view.get_draft().is_empty() && chat.events.borrow().draft.is_none() {
+                if let Some(text)=submitted { chat.view.set_draft(text.into()); }
             }
             !chat.uncertain
         };
@@ -724,6 +740,9 @@ mod tests {
         advance();
         let send = next();
         assert_eq!(send["args"], json!(["fixture-xbox", "42", "Z"]));
+        assert_eq!(a.get_draft(), "", "Clear immediately, before the service replies");
+        let pending=a.get_messages().row_data(1).unwrap();
+        assert_eq!(pending.text,"Z");assert_eq!(pending.time,"Sending…");
         answer(&send, false, &Value::Null);
         assert_eq!(a.get_draft(), "Z");
         assert!(!a.get_can_send());

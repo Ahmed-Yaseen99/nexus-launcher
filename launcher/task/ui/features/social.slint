@@ -125,7 +125,8 @@ export component InboxRow inherits Rectangle {
     VerticalLayout {
         x: 64px;
         width: parent.width - 96px;
-        y: 16px;
+        height: self.preferred-height;
+        y: (parent.height - self.height) / 2;
         spacing: 4px;
         Text { text: conversation.gamertag; color: #ffffff; font-size: 14px; font-weight: 700; overflow: elide; }
         Text { text: conversation.preview; color: Tokens.social-muted; font-size: 14px; overflow: elide; }
@@ -192,6 +193,25 @@ export component ChatView inherits Rectangle {
     callback send;
 
     private property <length> composer-height: min(140px, max(40px, input.preferred-height + 20px));
+    private property <string> last-message: root.messages.length > 0 ? root.messages[root.messages.length - 1].id : "";
+    private property <length> message-end: min(0px, messages-view.height - messages-view.content-height);
+    private property <int> scroll-frames: 2;
+    private property <length> previous-end: 0px;
+    changed last-message => { root.scroll-frames = 2; }
+    changed message-end => {
+        if messages-view.content-y <= root.previous-end + 8px { root.scroll-frames = 2; }
+        root.previous-end = root.message-end;
+    }
+    // Repeated rows and their wrapped text settle after the model changes.
+    Timer {
+        interval: 16ms;
+        running: root.scroll-frames > 0;
+        triggered => {
+            messages-view.content-y = root.message-end;
+            root.scroll-frames -= 1;
+        }
+    }
+    changed compose-value => { if input.text != root.compose-value { input.text = root.compose-value; } }
     background: Tokens.social-surface;
     Rectangle {
         x: 0px; y: 0px; width: parent.width; height: 64px; background: transparent;
@@ -273,11 +293,11 @@ export component ChatView inherits Rectangle {
         Rectangle {
             x: 16px; y: 12px; width: max(80px, parent.width - 144px); height: root.composer-height;
             border-radius: 20px; background: Tokens.social-button; clip: true;
-            Ring {id:14200;radius:20px;enabled:!root.sending;}
+            Ring {id:14200;radius:20px;enabled:root.send-permitted;}
             input := KeyboardTextInput {
                 keyboard-id: 14200; keyboard-mode: 1;
                 x: 16px; y: 10px; width: parent.width - 32px; height: parent.height - 20px;
-                text: root.compose-value; read-only: root.sending; single-line: false; wrap: word-wrap;
+                text: root.compose-value; single-line: false; wrap: word-wrap;
                 color: #ffffff; font-size: 16px; vertical-alignment: top;
                 edited => { root.compose(self.text); }
                 key-pressed(event) => {

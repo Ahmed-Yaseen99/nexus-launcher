@@ -238,7 +238,8 @@ pub fn paint(ctrl: &mut Controller, ui: &App) {
     if !ctrl.implemented("check-game-updates"){unavailable.push(t.text("Game update notifications are not available in the native service yet."));}
     if ctrl.notifications.account.is_some()&&ctrl.notifications.inbox.is_none()&&!ctrl.notifications.failed&&ctrl.implemented("xbox-social-inbox"){unavailable.push(t.text("Loading notifications..."));}
     ui.set_notices_unsupported(unavailable.join(" ").into());
-    ui.set_notices(model(notices.into_iter().enumerate().map(|(index,n)|crate::generated::Notice{key:n.key.into(),target:n.target.into(),kind:n.kind.into(),title:if n.title.is_empty(){t.t("notifications.player")}else if n.kind=="cloud"{t.text(&n.title)}else{n.title}.into(),detail:if n.kind=="message"{t.t("notifications.message")}else if n.kind=="cloud"{t.text(&n.detail)}else{t.t_values("notifications.update",&[("version",n.detail.as_str())])}.into(),unread:n.unread,focus_id:15100+index as i32}).collect::<Vec<_>>()));
+    ui.set_notices(model(notices.into_iter().enumerate().map(|(index,n)|crate::generated::Notice{key:n.key.into(),target:n.target.into(),kind:n.kind.into(),title:if n.title.is_empty(){t.t("notifications.player")}else if n.kind=="cloud"{t.text(&n.title)}else{n.title}.into(),detail:if n.kind=="message"{t.t("notifications.message")}else if n.kind=="cloud"{t.text(&n.detail)}else{t.t_values("notifications.update",&[("version",n.detail.as_str())])}.into(),unread:n.unread,focus_id:15100+index as i32,dismiss_id:if n.kind=="cloud"&&n.unread{0}else{21000+index as i32}}).collect::<Vec<_>>()));
+    ui.set_notices_dismiss_label(t.text_cs("Remove notification", "Odebrat oznámení").into());
 
     // -------------------------------------------------------------- topbar
     ui.set_query(ctrl.search.clone().into());
@@ -719,7 +720,7 @@ fn paint_social(ctrl: &mut Controller, ui: &App) {
     ui.set_social_chat_typed(social.draft.chars().count() as i32);
     ui.set_social_chat_sending(ctrl.social_sending());
     ui.set_social_chat_problem(social.chat_problem.clone().unwrap_or_default().into());
-    ui.set_social_messages(chat_messages(social.conversation.as_ref(), &t));
+    ui.set_social_messages(chat_messages(social.conversation.as_ref(), ctrl.social_pending_text(), &t));
 
     // The read-only overview is retained when the media service is unavailable.
     let party = &ctrl.party_reads;
@@ -897,7 +898,7 @@ fn chat_timestamp_uses_local_time_and_keeps_dates_for_older_messages() {
     assert!(chat_timestamp("bad input", day, false).is_empty());
 }
 
-pub(crate) fn chat_messages(conversation: Option<&Json>, lang: &crate::i18n::Lang) -> slint::ModelRc<crate::generated::SocialMessage> {
+pub(crate) fn chat_messages(conversation: Option<&Json>, pending: Option<(&str,&str)>, lang: &crate::i18n::Lang) -> slint::ModelRc<crate::generated::SocialMessage> {
     let today = chrono::Local::now().date_naive();
     let czech = lang.code().split('-').next() == Some("cs");
     let mut messages = Vec::new();
@@ -911,6 +912,12 @@ pub(crate) fn chat_messages(conversation: Option<&Json>, lang: &crate::i18n::Lan
                 filtered: message.bool_or("hidden", false),
             });
         }
+    }
+    if let Some((id,text))=pending {
+        messages.push(crate::generated::SocialMessage {
+            id:format!("local-sending:{id}").into(), text:text.into(), mine:true, filtered:false,
+            time:lang.text_cs("Sending…","Odesílá se…").into(),
+        });
     }
     model(messages)
 }

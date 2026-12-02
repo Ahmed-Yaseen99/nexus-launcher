@@ -102,6 +102,7 @@ export component App inherits Window {
     in property <int> unread-count: 0;
     in property <[Notice]> notices;
     in property <string> notices-title;
+    in property <string> notices-dismiss-label;
     in property <string> notices-empty;
     in property <string> notices-failed;
     in property <string> notices-unsupported;
@@ -1689,23 +1690,7 @@ export component App inherits Window {
                 }
             }
 
-            toast-host := Rectangle {
-                x: parent.width - 430px - 22px;
-                y: parent.height - 68px - 64px;
-                width: 430px;
-                height: 64px;
-                visible: root.toast-visible;
-                background: transparent;
-                Toast {
-                    width: parent.width;
-                    icon: root.toast-kind == "success" ? Icons.toast-success : (root.toast-kind == "error" ? Icons.toast-error : Icons.toast-info);
-                    kind: root.toast-kind;
-                    message: root.toast-message;
-                    close-label: root.close-label;
-                    close-id: 1050;
-                    closed => { root.intent("toast-close", "", ""); }
-                }
-            }
+
         }
 
         // Pointer-only shortcut. A controller opens/closes Social with View.
@@ -1716,6 +1701,16 @@ export component App inherits Window {
             label: root.social-label;
             focus-id: 1060;
             clicked => { root.intent("social-toggle", "", ""); }
+        }
+
+        if root.toast-visible: Toast {
+            x: parent.width - self.width - 12px;
+            y: max(8px, parent.height - self.height - 12px);
+            width: min(430px, max(0px, parent.width - 24px));
+            icon: root.toast-kind == "success" ? Icons.toast-success : (root.toast-kind == "error" ? Icons.toast-error : Icons.toast-info);
+            kind: root.toast-kind; message: root.toast-message;
+            close-label: root.close-label; close-id: 1050;
+            closed => { root.intent("toast-close", "", ""); }
         }
 
         if root.queue-preview-visible: QueuePreview {
@@ -1746,7 +1741,9 @@ export component App inherits Window {
                 close-label: root.close-label;
                 close-id: 1070;
                 panel-max-height: root.height - 110px;
+                dismiss-label: root.notices-dismiss-label;
                 picked(key) => { root.intent("notice-pick", key, ""); }
+                dismissed(key) => { root.intent("notice-dismiss", key, ""); }
                 closed => { root.intent("notifications-close", "", ""); }
             }
         }

@@ -661,6 +661,7 @@ fn serve(
 pub(crate) struct Social {
     session: Option<Session>,
     history: Option<Session>,
+    writes: Option<Session>,
     game_inbox: Option<Session>,
     tx: mpsc::Sender<Reply>,
     rx: Receiver<Reply>,
@@ -673,6 +674,7 @@ impl Default for Social {
         Self {
             session: None,
             history: None,
+            writes: None,
             game_inbox: None,
             tx,
             rx,
@@ -687,6 +689,7 @@ impl Social {
         if self.pending!=0 {return false;}
         self.session.take();
         self.history.take();
+        self.writes.take();
         self.close_game_invite_inbox();
         true
     }
@@ -734,8 +737,9 @@ impl Social {
         if !background_invites && self.pending >= 32 {
             return Err(invalid("Xbox social is busy. Retry shortly."));
         }
-        // An optional inbox read must not hold up Friends, chat or mutations.
-        let session=if background_invites {&mut self.game_inbox} else if op.own_history() || op.kind == "game-invite-preview" {&mut self.history} else {&mut self.session};
+        // Mutations retain the single in-flight guard above, but never wait
+        // behind read-only friend, inbox or profile refreshes.
+        let session=if background_invites {&mut self.game_inbox} else if op.sent {&mut self.writes} else if op.own_history() || op.kind == "game-invite-preview" {&mut self.history} else {&mut self.session};
         if session
             .as_ref()
             .is_some_and(|s| s.owner != owner || s.stop.load(Ordering::Relaxed))

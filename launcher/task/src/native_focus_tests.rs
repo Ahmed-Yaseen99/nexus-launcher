@@ -2582,6 +2582,57 @@ fn launcher_polish_queue_updates_immediately_and_steam_switch_keeps_its_scope() 
 }
 
 #[test]
+fn launcher_error_toast_is_above_social_at_the_bottom_right() {
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock=Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform{window:window.clone(),clock:clock.clone()})).unwrap();
+    let ui=crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(900,660));ui.show().unwrap();
+    ui.set_booting(false);ui.set_toast_visible(true);ui.set_toast_kind("error".into());ui.set_toast_message("Test error".into());
+    let seen=Rc::new(Cell::new(None));let observed=seen.clone();
+    ui.global::<crate::generated::Focus>().on_publish(move|_,id,_,x,y,w,h,enabled|{if enabled&&id==1050{observed.set(Some((x+w/2.,y+h/2.)));}});
+    let mut pixels=vec![Rgb8Pixel::default();900*660];
+    for _ in 0..5 {clock.set(clock.get()+Duration::from_millis(32));slint::platform::update_timers_and_animations();window.request_redraw();window.draw_if_needed(|r|{r.render(&mut pixels,900);});}
+    let (x,y)=seen.get().unwrap();
+    assert!(x>840. && y>610.,"Toast close geometry at ({x},{y})");
+    let background=pixels[640*900+844];
+    assert_eq!((background.r,background.g,background.b),(52,34,37),"Toast background covers the Social shortcut");
+}
+
+#[test]
+fn launcher_polish_chat_opens_with_latest_message_visible() {
+    use slint::platform::WindowEvent;
+    use slint::{LogicalPosition,VecModel};
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock=Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform{window:window.clone(),clock:clock.clone()})).unwrap();
+    let chat=crate::generated::DesktopChat::new().unwrap();
+    window.set_size(PhysicalSize::new(500,660));chat.show().unwrap();
+    let mut draw=||{
+        let mut pixels=vec![Rgb8Pixel::default();500*660];
+        window.request_redraw();
+        for _ in 0..5 {
+            clock.set(clock.get()+Duration::from_millis(32));
+            slint::platform::update_timers_and_animations();
+            window.request_redraw();window.draw_if_needed(|r|{r.render(&mut pixels,500);});
+        }
+        pixels[500*85..500*560].iter().filter(|p|(p.r,p.g,p.b)==(0,109,59)).count()
+    };
+    draw();
+    let messages=(0..35).map(|i|crate::generated::SocialMessage{
+        id:format!("message-{i}").into(),
+        text:if i==34{"The last message is the only one with a green bubble.".into()}else{format!("Earlier message {i}").into()},
+        time:"09:00".into(),mine:i==34,filtered:false,
+    }).collect::<Vec<_>>();
+    chat.set_messages(Rc::new(VecModel::from(messages)).into());
+    assert!(draw()>500,"Last bubble is visible after the first transcript load, without moving the wheel");
+    let position=LogicalPosition::new(250.,350.);
+    chat.window().dispatch_event(WindowEvent::PointerMoved{position});
+    chat.window().dispatch_event(WindowEvent::PointerScrolled{position,delta_x:0.,delta_y:420.});
+    assert_eq!(draw(),0,"Can still scroll up and read older messages");
+}
+
+#[test]
 fn saved_data_offer_is_automatic_after_setup_once_per_process() {
     use serde_json::{json,Value};
     let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);

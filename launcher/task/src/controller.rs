@@ -222,6 +222,7 @@ pub struct Controller {
     pub notifications:crate::notifications::State,
     pub toast: Option<(String, String)>,
     pub toast_seq: u64,
+    toast_until: Option<std::time::Instant>,
     pub implemented: Vec<String>,
     pub companion_note: String,
     // Request bookkeeping: host id -> semantic label used by the caller.
@@ -726,6 +727,7 @@ impl Controller {
             notifications:Default::default(),
             toast: None,
             toast_seq: 0,
+            toast_until: None,
             implemented: Vec::new(),
             companion_note: String::new(),
             pending: HashMap::new(),
@@ -2502,7 +2504,11 @@ impl Controller {
                     if matches!(method.as_str(),"xbox-social-send"|"xbox-social-conversation")||(self.social.selected.is_none()&&matches!(method.as_str(),"xbox-social-friends"|"xbox-social-inbox")){self.social.poll_after=None;}
                     if matches!(method.as_str(),"xbox-social-send"|"xbox-social-conversation"){self.social.chat_problem=Some(truth.clone());}
                     else if method!="xbox-social-profile"{self.social.problem=Some(truth.clone());}
-                    if method=="xbox-social-send"&&self.social.send_request.as_ref().is_some_and(|(request,_,_)|request==id){self.social.send_request=None;}
+                    if method=="xbox-social-send"&&self.social.send_request.as_ref().is_some_and(|(request,_,_)|request==id){
+                        if let Some((_,peer,text))=self.social.send_request.take() {
+                            if self.social.selected.as_deref()==Some(peer.as_str())&&self.social.draft.is_empty(){self.social.draft=text;}
+                        }
+                    }
                     self.paint(ui);
                 }
             // Positive access evidence only. A product that is not in
@@ -2651,7 +2657,15 @@ impl Controller {
             "xbox-social-send"=>{
                 if let Some((request,peer,text))=self.social.send_request.take(){
                     if request==id&&self.social.selected.as_deref()==Some(peer.as_str()){
-                        if self.social.draft==text{self.social.draft.clear();}
+                        use crate::domain::json::Fields;
+                        if let Some(message)=result["id"].as_str().filter(|s|!s.is_empty()&&s.len()<=256){
+                            let log=self.social.conversation.get_or_insert_with(||Json::List(Vec::new()));
+                            if let Json::List(rows)=log {
+                                if !rows.iter().any(|row|row.text("id")==Some(message)) {
+                                    rows.push(Json::from_value(&json!({"id":message,"text":text,"mine":true,"timestamp":chrono::Utc::now().to_rfc3339()})));
+                                }
+                            }
+                        }
                         self.social.chat_problem=None;self.social_load_conversation(ui,wire,&peer);
                     }
                 }
@@ -3087,6 +3101,10 @@ impl Controller {
                 self.notifications_open = !self.notifications_open;
                 self.paint(ui);
             }
+            "notice-dismiss" if self.notifications_open => {
+                self.notifications.sync(&self.snapshot);
+                if self.notifications.dismiss(&self.snapshot,target) { self.paint(ui); }
+            }
             "notice-pick"=>{
                 self.notifications.sync(&self.snapshot);
                 let Some(notice)=self.notifications.items(&self.snapshot).into_iter().find(|n|n.key==target)else{return;};
@@ -3101,6 +3119,7 @@ impl Controller {
             }
             "toast-close" => {
                 self.toast = None;
+                self.toast_until = None;
                 self.paint(ui);
             }
             "search-edit" => {
@@ -4105,7 +4124,16 @@ impl Controller {
 
     fn toast(&mut self, ui: &App, kind: &str, message: &str) {
         self.toast = Some((kind.to_owned(), message.to_owned()));
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        self.toast_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(if kind == "error" { 9 } else { 5 }));
         self.paint(ui);
+    }
+
+    pub(crate) fn advance_toast(&mut self, ui: &App, now: std::time::Instant) {
+        if self.toast_until.is_some_and(|until| now >= until) {
+            self.toast_until = None;
+            if self.toast.take().is_some() { self.paint(ui); }
+        }
     }
 
     // -------------------------------------------------------------- library
@@ -5275,6 +5303,10 @@ impl Controller {
 
     // --------------------------------------------------------------- social
 
+    pub(crate) fn social_pending_text(&self)->Option<(&str,&str)> {
+        let (id,peer,text)=self.social.send_request.as_ref()?;
+        (self.social.selected.as_ref()==Some(peer)&&self.pending.contains_key(id)).then_some((id,text))
+    }
     pub(crate) fn social_sending(&self)->bool{self.social.send_request.as_ref().is_some_and(|(id,_,_)|self.pending.contains_key(id))}
     pub(crate) fn social_loading(&self)->bool{self.pending.iter().any(|(id,method)|method.starts_with("xbox-social-")&&method!="xbox-social-send"&&self.pending_labels.get(id).is_none_or(|label|label!=chat_window_controller::READ))}
     fn social_load_conversation(&mut self,ui:&App,wire:&Wire,peer:&str){
@@ -5511,16 +5543,21 @@ impl Controller {
 
     fn social_send(&mut self, ui: &App, wire: &Wire) {
         let Some(xuid) = self.social.selected.clone() else { return };
-        if self.social_sending()||self.relationship_blocks_message(&xuid){return;}
+        if self.social_sending()||self.relationship_blocks_message(&xuid)||self.pending.values().any(|method|method=="xbox-social-send"){return;}
         let text=self.social.draft.clone();
         if text.trim().is_empty()||text.chars().count()>256||text.chars().any(|c|c.is_control()&&!matches!(c,'\n'|'\r'|'\t')){
             self.social.problem=Some(self.lang.text("Enter a message of 1–256 characters."));self.paint(ui);return;
         }
         let account = AuthVm::from_json(&self.snapshot).player.or_else(|| AuthVm::from_json(&self.snapshot).username).unwrap_or_default();
-        self.social.send_request=self.send(ui,wire,"xbox-social-send",vec![json!(account),json!(xuid),json!(text)],"social-send").ok().map(|id|(id,xuid,text));
+        match self.send(ui,wire,"xbox-social-send",vec![json!(account),json!(xuid),json!(text)],"social-send") {
+            Ok(id)=>{
+                self.social.send_request=Some((id,xuid,text));
+                self.social.draft.clear();
+                self.social.chat_problem=None;
+            }
+            Err(problem)=>self.social.chat_problem=Some(self.lang.text(&problem)),
+        }
         self.paint(ui);
-        // Source clears the draft only after the send is accepted; the reply
-        // handler decides, so the draft stays until then.
     }
 
     // -------------------------------------------------------------- overlays

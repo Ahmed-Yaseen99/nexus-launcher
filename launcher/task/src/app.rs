@@ -616,6 +616,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             let connected = !host_for_tick.close_requested.get() && *host_for_tick.connection.borrow() == Connection::Ready;
+            controller.advance_toast(&ui, std::time::Instant::now());
             controller.advance_guide_shortcut(&ui, connected);
             controller.advance_guide(&ui, &host_for_tick.wire, connected);
             let (launcher_visible, launcher_foreground) = notification_window_state(&ui);

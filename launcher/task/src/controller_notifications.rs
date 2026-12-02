@@ -18,6 +18,7 @@ impl Controller {
     pub fn set_notification_store(&mut self, profile: &std::path::Path) {
         if profile.is_absolute() {
             self.notifications.storage = Some(profile.join("notification-reads"));
+            self.notifications.loaded = false;
             self.local_ui_profile = Some(profile.to_owned());
             self.images.set_cache_profile(profile);
         }
