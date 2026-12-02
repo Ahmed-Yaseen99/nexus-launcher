@@ -312,7 +312,8 @@ pub(crate) fn installed(directory: &Path) -> io::Result<Vec<String>> {
     Ok(values)
 }
 pub(crate) fn title_id(directory: &Path) -> io::Result<Option<String>> {
-    let Some(raw) = manifest(directory, "MicrosoftGame.config")? else {
+    let directory = crate::core::directory(directory)?;
+    let Some(raw) = manifest(&crate::core::beneath(&directory), "MicrosoftGame.config")? else {
         return Ok(None);
     };
     let xml = roxmltree::Document::parse(&raw).map_err(|_| invalid("Invalid game manifest."))?;
@@ -329,11 +330,20 @@ pub(crate) fn title_id(directory: &Path) -> io::Result<Option<String>> {
     if titles.next().is_some() {
         return Err(invalid("Ambiguous game title identity."));
     }
-    let title = title.text().unwrap_or("").trim();
-    Ok(
-        (!title.is_empty() && title.len() <= 8 && title.bytes().all(|c| c.is_ascii_hexdigit()))
-            .then(|| title.to_owned()),
-    )
+    if title.children().any(|node| node.is_element()) {
+        return Err(invalid("Invalid game title identity."));
+    }
+    let raw: String = title.children().filter(|node| node.is_text()).filter_map(|node| node.text()).collect();
+    let value = raw.trim_matches([' ', '\t', '\r', '\n']);
+    // The SDK treats MicrosoftGame.config TitleId as hexadecimal even when
+    // it contains only digits, and accepts an optional 0x prefix.
+    let hex = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")).unwrap_or(value);
+    if hex.len() > 8 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || !u32::from_str_radix(hex, 16).is_ok_and(|id| id != 0)
+    {
+        return Err(invalid("Invalid game title identity."));
+    }
+    Ok(Some(hex.to_owned()))
 }
 const MARKER: &str = "; Nexus game language";
 // Recognition, not output. Retain ownership of settings written by old builds.
@@ -911,6 +921,25 @@ printf '"LocaleName"="%s"\n' "$WINEUSERLOCALE" >> "$WINEPREFIX/user.reg"
         assert_eq!(title_id(slot.path()).unwrap().as_deref(), Some("ABC123"));
         fs::write(slot.path().join("microsoftgame.CONFIG"), b"<Game/>").unwrap();
         assert!(installed(slot.path()).is_err());
+    }
+    #[test]
+    fn installed_title_accepts_gdk_hex_and_rejects_ambiguous_identity() {
+        let slot = tempfile::Builder::new()
+            .prefix("xbox-title-manifest-")
+            .tempdir_in(crate::core::profiles_root())
+            .unwrap();
+        let file = slot.path().join("MicrosoftGame.Config");
+        let title = |xml| {
+            fs::write(&file, xml).unwrap();
+            title_id(slot.path())
+        };
+        assert_eq!(title("<Game><TitleId> 0x70A54983 </TitleId></Game>").unwrap().as_deref(), Some("70A54983"));
+        assert_eq!(title("<Game><TitleId>0X1ef</TitleId></Game>").unwrap().as_deref(), Some("1ef"));
+        assert!(title("<Game><TitleId>0</TitleId></Game>").is_err());
+        assert!(title("<Game><TitleId>0x100000000</TitleId></Game>").is_err());
+        assert!(title("<Game><TitleId>70A54983<Other/></TitleId></Game>").is_err());
+        assert!(title("<Game><TitleId>70A54983</TitleId><TitleId>1</TitleId></Game>").is_err());
+        assert_eq!(title("<Game><Other><TitleId>1</TitleId></Other></Game>").unwrap(), None);
     }
     #[test]
     fn cldr_locale_shape_and_owned_culture_match_original_semantics() {

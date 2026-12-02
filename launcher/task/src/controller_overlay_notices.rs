@@ -14,6 +14,10 @@ const LOOKUP_WAIT: Duration = Duration::from_secs(2);
 const AVATAR_WAIT: Duration = Duration::from_millis(850);
 const LOOKUP_RETRY: Duration = Duration::from_secs(30);
 pub(in crate::controller) const NOTICE_SENDER: &str = "notification-sender";
+#[path = "controller_overlay_achievements.rs"]
+mod achievements;
+pub(crate) use achievements::AchievementNotices;
+pub(crate) const NOTICE_ACHIEVEMENTS:&str="game-notice-achievements";
 struct SenderRequest {
     id: String,
     peer: String,
@@ -24,6 +28,24 @@ struct SenderRequest {
 enum Key {
     Incoming(String),
     Message { peer: String, id: String },
+    Achievement(AchievementKey),
+}
+impl Key {
+    fn achievement(&self) -> Option<&AchievementKey> {
+        match self {
+            Self::Achievement(key) => Some(key),
+            _ => None,
+        }
+    }
+}
+/// Exact owned session an achievement card belongs to. The card is withdrawn
+/// when the operation, game or player is no longer current.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct AchievementKey {
+    pub(super) operation: String,
+    pub(super) game: String,
+    pub(super) player: String,
+    pub(super) id: String,
 }
 #[derive(Default)]
 pub(crate) struct GameNotices {
@@ -69,21 +91,44 @@ impl GameNotices {
             return;
         }
         if self.queued.len() >= MAX_QUEUE {
-            if notice.kind != NoticeKind::Invitation {
-                return;
-            }
-            if let Some(i) = self
-                .queued
-                .iter()
-                .rposition(|(_, item)| item.kind == NoticeKind::Message)
-            {
-                self.queued.remove(i);
+            // An invitation is the most important card. An achievement follows
+            // it and may displace an ordinary message; a message never
+            // displaces either.
+            if notice.kind == NoticeKind::Invitation {
+                if let Some(i) = self
+                    .queued
+                    .iter()
+                    .rposition(|(_, item)| item.kind == NoticeKind::Message)
+                    .or_else(||self.queued.iter().rposition(|(_,item)|matches!(item.kind,NoticeKind::Achievement {..})))
+                {
+                    self.queued.remove(i);
+                } else {
+                    return;
+                }
+            } else if matches!(notice.kind, NoticeKind::Achievement { .. }) {
+                if let Some(i) = self
+                    .queued
+                    .iter()
+                    .rposition(|(_, item)| item.kind == NoticeKind::Message)
+                {
+                    self.queued.remove(i);
+                } else {
+                    return;
+                }
             } else {
                 return;
             }
         }
         if notice.kind == NoticeKind::Invitation {
-            // Runtime-delivered invitations do not wait behind a name lookup.
+            // Runtime-delivered invitations also outrank queued achievements.
+            let index = self
+                .queued
+                .iter()
+                .position(|(_, row)| row.kind != NoticeKind::Invitation)
+                .unwrap_or(self.queued.len());
+            self.queued.insert(index, (key, notice));
+        } else if matches!(notice.kind, NoticeKind::Achievement { .. }) {
+            // Achievements come after any invitation but before plain messages.
             let index = self
                 .queued
                 .iter()
@@ -104,7 +149,7 @@ fn owner(snapshot: &Json) -> Option<Scope> {
 }
 // Remote data is never a link or markup. Keep the preview to natural plain
 // text, excluding control and explicit bidi layout commands.
-fn preview(text: &str, limit: usize) -> String {
+pub(super) fn preview(text: &str, limit: usize) -> String {
     let bounded:String=text.chars().take(2048).map(|c|if c.is_control(){' '}else{c})
         .filter(|c| !matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')).collect();
     let mut result = String::new();
@@ -171,6 +216,9 @@ impl Controller {
         if self.game_notices.owner.is_some() && self.game_notices.owner != owner(&self.snapshot) {
             self.game_notices.reset(None);
         }
+        // Achievement baselines are bound to an exact operation/game/player, so
+        // they reset independently of the display-only notice scope above.
+        self.check_achievement_notice_scope();
     }
     pub(crate) fn game_notice_inbox_due(&self) -> bool {
         self.guide_display.status.supported()
@@ -262,7 +310,23 @@ impl Controller {
         match key {
             Key::Message { peer, .. } => Some(peer),
             Key::Incoming(id) => self.game_invite_sender_peer(id),
+            Key::Achievement(_) => None,
         }
+    }
+    /// An achievement card is valid only for the exact owned session that
+    /// produced it: same launch operation, same installed game and the same
+    /// signed-in Xbox player.
+    fn achievement_notice_current(&self, card: &AchievementKey) -> bool {
+        let Some(scope) = Scope::current(&self.snapshot) else { return false };
+        let operation = self.snapshot.child("gameOperation");
+        if !operation.is_some_and(|op|op.flag("offline")==Some(false) && op.flag("achievementNotices")==Some(true))
+            || self.snapshot.child("connectivity").and_then(|op|op.text("state"))!=Some("online") {
+            return false;
+        }
+        let player = scope.player.clone().or_else(|| scope.login.clone());
+        scope.operation == card.operation
+            && scope.game == card.game
+            && player.as_deref() == Some(card.player.as_str())
     }
     fn notice_avatar_url(&self, peer: &str) -> Option<&str> {
         self.notifications.friends.as_ref().and_then(|rows| rows.items("").iter()
@@ -445,6 +509,14 @@ impl Controller {
             return;
         }
         self.discard_stale_message_notices();
+        // An achievement card belongs to one exact owned session. It is
+        // withdrawn if the game, operation or player moved on while it waited.
+        if self.game_notices.showing.as_ref().and_then(Key::achievement).is_some_and(|card|!self.achievement_notice_current(card)) {
+            if let Some(worker)=&self.game_notices.worker {worker.stop();}
+        }
+        let mut queued=std::mem::take(&mut self.game_notices.queued);
+        queued.retain(|(key,_)|key.achievement().is_none_or(|card|self.achievement_notice_current(card)));
+        self.game_notices.queued=queued;
         // Reuse the same authoritative, live invite rows that feed the Guide.
         let invites = self.game_notice_invites();
         self.game_notices.queued.retain(|(key, _)| {
@@ -468,15 +540,24 @@ impl Controller {
                 },
             );
         }
-        if self.game_notices.show
-            && self.game_notices.worker.is_none()
-            && self
-                .game_notices
+        if !self.game_notices.show || self.game_notices.worker.is_some(){return;}
+        // An achievement card already carries its own title, so it never waits
+        // behind a sender name lookup; only its icon may be awaited briefly.
+        let achievement = self
+            .game_notices
+            .queued
+            .front()
+            .is_some_and(|(key, _)| matches!(key, Key::Achievement(_)));
+        let ready = if achievement {
+            self.prepare_achievement_avatar()
+        } else {
+            self.game_notices
                 .queued
                 .front()
                 .is_some_and(|(_, row)| !row.title.is_empty())
-            && self.prepare_notice_avatar()
-        {
+                && self.prepare_notice_avatar()
+        };
+        if self.game_notices.show && self.game_notices.worker.is_none() && ready {
             self.game_notices.avatar_wait = None;
             if let Some((key, notice)) = self.game_notices.queued.pop_front() {
                 let process = self

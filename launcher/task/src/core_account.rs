@@ -243,11 +243,11 @@ fn readonly_cli(owner: u32) -> io::Result<File> {
     pinned_role(owner, "account-reader", "package/readonly-account", "xodus-cli")
 }
 
-fn observe_account(profile: &Path, owner: u32) -> io::Result<Vec<u8>> {
+fn observe_account(profile: &Path, owner: u32, cancelled:impl Fn()->bool) -> io::Result<Vec<u8>> {
     // A passive refresh must neither convert legacy records nor run an encrypted
     // write-readiness probe. No fallback for a missing or changed reader.
     let reader = readonly_cli(owner)?;
-    read_status(portable_command(profile, &reader).args(["account", "--json"]))
+    read_bounded_until_cancelled(portable_command(profile,&reader).args(["account","--json"]),OUTPUT_LIMIT,Duration::from_secs(6),cancelled)
 }
 
 // Only publish recognized non-secret states; never propagate the raw CLI output.
@@ -276,6 +276,7 @@ pub(crate) fn provider_status(profile: &Path) -> Value {
     json!({"provider":"portable", "availability":if code == "credential-provider-ready" { "ready" } else { "unavailable" }, "code":code})
 }
 
+#[cfg(test)]
 pub(crate) fn read_status(command: &mut Command) -> io::Result<Vec<u8>> {
     read_bounded(command, OUTPUT_LIMIT, Duration::from_secs(6))
 }
@@ -325,11 +326,14 @@ fn signed_out() -> Value {
     json!({"stored":false,"running":false,"note":"No Microsoft Store account is stored in this launcher profile."})
 }
 
-pub fn status(profile: &Path) -> io::Result<Value> {
+pub fn status(profile: &Path) -> io::Result<Value> {status_until_cancelled(profile,||false)}
+
+pub(crate) fn status_until_cancelled(profile:&Path,cancelled:impl Fn()->bool)->io::Result<Value> {
+    if cancelled(){return Err(io::Error::new(io::ErrorKind::Interrupted,"The account check was stopped"));}
     let owner = fs::metadata("/proc/self")?.uid();
     let Some(store) = existing_store(profile, owner)? else { return Ok(signed_out()) };
     let info = store.metadata()?;
-    let raw = observe_account(profile, owner)?;
+    let raw = observe_account(profile, owner, cancelled)?;
     let latest = existing_store(profile, owner)?.ok_or_else(|| invalid("Encrypted store changed"))?.metadata()?;
     if (info.dev(), info.ino()) != (latest.dev(), latest.ino()) { return Err(invalid("Encrypted store changed")); }
     let reply: Value = serde_json::from_slice(&raw).map_err(|_| invalid("Invalid account status reply"))?;

@@ -389,16 +389,47 @@ pub(super) fn run_notice(
     screen_check(&connection, index)?;
     let c = &connection;
     let screen = &c.setup().roots[index];
+    // Same confirmed game monitor as the Guide and the Wayland notice path.
     let output = monitor(c, screen, process);
     if control.stopped() {
         return Ok(());
     }
-    let (window, view) = super::notice::notice_scene(notice)?;
-    let w = super::notice::NOTICE_WIDTH.min(output.w);
-    let h = super::notice::NOTICE_HEIGHT.min(output.h);
-    let margin = super::notice::NOTICE_MARGIN;
-    let x = output.x + i32::try_from(output.w - w - (output.w - w).min(margin))?;
-    let y = output.y + i32::try_from(output.h - h - (output.h - h).min(margin))?;
+    let (window, view, shape, background) = match notice.kind {
+        super::NoticeKind::Achievement { score, czech } => {
+            let (window, view) = super::notice::achievement_scene(notice, score, czech)?;
+            (window, super::notice::SlideView::Pulse(view), Shape::Pulse, 0x107c10u32)
+        }
+        super::NoticeKind::Message | super::NoticeKind::Invitation => {
+            let (window, view) = super::notice::notice_scene(notice)?;
+            (window, super::notice::SlideView::Card(view), Shape::Card, 0x107c10u32)
+        }
+    };
+    let (w, h) = match shape {
+        Shape::Card => (
+            super::notice::NOTICE_WIDTH.min(output.w),
+            super::notice::NOTICE_HEIGHT.min(output.h),
+        ),
+        Shape::Pulse => (
+            super::notice::PULSE_WIDTH.min(output.w),
+            super::notice::PULSE_HEIGHT.min(output.h),
+        ),
+    };
+    let (x, y) = match shape {
+        // Existing Message/Invitation corner, unchanged.
+        Shape::Card => {
+            let margin = super::notice::NOTICE_MARGIN;
+            (
+                output.x + i32::try_from(output.w - w - (output.w - w).min(margin))?,
+                output.y + i32::try_from(output.h - h - (output.h - h).min(margin))?,
+            )
+        }
+        // Bottom center of the owned monitor; the gap lives inside the
+        // viewport, so the window abuts the monitor edge.
+        Shape::Pulse => (
+            output.x + i32::try_from(output.w.saturating_sub(w) / 2)?,
+            output.y + i32::try_from(output.h.saturating_sub(h))?,
+        ),
+    };
     let previous_focus = c.get_input_focus()?.reply()?.focus;
     let id = c.generate_id()?;
     let gc = c.generate_id()?;
@@ -415,7 +446,7 @@ pub(super) fn run_notice(
         screen.root_visual,
         &xproto::CreateWindowAux::new()
             .override_redirect(1)
-            .background_pixel(0x191e1c)
+            .background_pixel(background)
             .event_mask(xproto::EventMask::EXPOSURE),
     )?
     .check()?;
@@ -429,14 +460,18 @@ pub(super) fn run_notice(
     };
     c.create_gc(gc, id, &xproto::CreateGCAux::new().graphics_exposures(0))?
         .check()?;
+    let (name, name_len) = match shape {
+        Shape::Card => (&b"Nexus Game Notification"[..], 23),
+        Shape::Pulse => (&b"Nexus Achievement Notification"[..], 30),
+    };
     c.change_property(
         xproto::PropMode::REPLACE,
         id,
         xproto::AtomEnum::WM_NAME,
         xproto::AtomEnum::STRING,
         8,
-        23,
-        b"Nexus Game Notification",
+        name_len,
+        name,
     )?
     .check()?;
     // The Bounding shape is the visible card; Input is explicitly empty.
@@ -451,30 +486,144 @@ pub(super) fn run_notice(
     )?
     .check()?;
     window.set_size(PhysicalSize::new(w, h));
+    match shape {
+        Shape::Card => {
+            let pixels = render(&window, w, h)?;
+            if control.stopped() {
+                return Ok(());
+            }
+            c.map_window(id)?.check()?;
+            host.draw(&pixels, w as u16, h as u16)?;
+            c.get_window_attributes(id)?.reply()?;
+            control.shown();
+            let expiry = super::notice::notice_deadline();
+            while !control.stopped() && Instant::now() < expiry {
+                while let Some(event) = c.poll_for_event()? {
+                    if matches!(event,Event::Expose(e) if e.window==id && e.count==0) {
+                        host.draw(&pixels, w as u16, h as u16)?;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+        Shape::Pulse => {
+            // Prepare the hidden first frame before mapping, so the compositor
+            // already has the card entirely below the visible edge.
+            let mut pixels = render(&window, w, h)?;
+            bound_to_pulse(c, id, w as u16, h as u16, 0.)?;
+            if control.stopped() {
+                return Ok(());
+            }
+            c.map_window(id)?.check()?;
+            host.draw(&pixels, w as u16, h as u16)?;
+            c.get_window_attributes(id)?.reply()?;
+            let start = Instant::now();
+            // Kept in scope for the whole visible notice and released on an early
+            // stop, so the player never outlives the card.
+            let mut _audio: Option<super::achievement_audio::Playback> = None;
+            let total = super::notice::notice_window(true);
+            let mut next_frame = start;
+            while !control.stopped() && Instant::now() < start + total {
+                let now = Instant::now();
+                if now >= next_frame {
+                    next_frame = now + Duration::from_millis(33);
+                    let lift =
+                        super::notice::slide_lift(now.saturating_duration_since(start));
+                    view.set_lift(lift);
+                    bound_to_pulse(c, id, w as u16, h as u16, lift)?;
+                    window.window().request_redraw();
+                    slint::platform::update_timers_and_animations();
+                    if let Some(fresh) = render_if_needed(&window, w, h)? {
+                        pixels = fresh;
+                        host.draw(&pixels, w as u16, h as u16)?;
+                        if !control.presented() && super::notice::pulse_card_top(lift).ceil()<f64::from(h) && w>8 {
+                            // The initial empty shape isn't a visible frame.
+                            // Wait until the first nonempty draw is processed.
+                            c.get_window_attributes(id)?.reply()?;
+                            if control.stopped() {break;}
+                            control.shown();
+                            if control.claim_audio() {_audio=super::achievement_audio::play();}
+                        }
+                    }
+                }
+                while let Some(event) = c.poll_for_event()? {
+                    if matches!(event,Event::Expose(e) if e.window==id && e.count==0) {
+                        host.draw(&pixels, w as u16, h as u16)?;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            // The handle is dropped after the loop, so it lives exactly as long
+            // as the visible notice and is freed on an early stop too.
+            drop(_audio);
+        }
+    }
+    view.hide()?;
+    Ok(())
+}
+
+enum Shape {
+    Card,
+    Pulse,
+}
+// The root visual is normally 24-bit XRGB, where transparent pixels are
+// written as opaque black. The Bounding shape therefore clips the window to
+// the card that is actually visible; INPUT stays empty (passive).
+fn bound_to_pulse(c: &X, id: u32, w: u16, h: u16, lift: f32) -> Result<()> {
+    // Clip exactly to the card the scene draws: x 4, width w-8, vertical
+    // [card top, min(card top + 142, viewport height)]. Everything else on the
+    // 24-bit root visual would otherwise be opaque black.
+    let top = super::notice::pulse_card_top(lift).ceil();
+    let bottom = (top + super::notice::PULSE_CARD).min(f64::from(h));
+    let mut rects = Vec::new();
+    if bottom > top && w > 8 {
+        rects.push(xproto::Rectangle {
+            x: 4,
+            y: top as i16,
+            width: w - 8,
+            height: (bottom - top) as u16,
+        });
+    }
+    c.shape_rectangles(
+        shape::SO::SET,
+        shape::SK::BOUNDING,
+        xproto::ClipOrdering::UNSORTED,
+        id,
+        0,
+        0,
+        &rects,
+    )?
+    .check()?;
+    Ok(())
+}
+
+// Renders the current Slint scene into the shared pixel buffer and uploads it.
+fn render(
+    window: &std::rc::Rc<slint::platform::software_renderer::MinimalSoftwareWindow>,
+    w: u32,
+    h: u32,
+) -> Result<Vec<slint::platform::software_renderer::PremultipliedRgbaColor>> {
     let mut pixels = vec![PremultipliedRgbaColor::default(); (w * h) as usize];
     if !window.draw_if_needed(|r| {
         r.render(&mut pixels, w as usize);
     }) {
         return Err("No X11 notification pixels".into());
     }
-    if control.stopped() {
-        return Ok(());
-    }
-    c.map_window(id)?.check()?;
-    host.draw(&pixels, w as u16, h as u16)?;
-    c.get_window_attributes(id)?.reply()?;
-    control.shown();
-    let expiry = super::notice::notice_deadline();
-    while !control.stopped() && Instant::now() < expiry {
-        while let Some(event) = c.poll_for_event()? {
-            if matches!(event,Event::Expose(e) if e.window==id && e.count==0) {
-                host.draw(&pixels, w as u16, h as u16)?;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(30));
-    }
-    view.hide()?;
-    Ok(())
+    Ok(pixels)
+}
+
+fn render_if_needed(
+    window: &std::rc::Rc<slint::platform::software_renderer::MinimalSoftwareWindow>,
+    w: u32,
+    h: u32,
+) -> Result<Option<Vec<slint::platform::software_renderer::PremultipliedRgbaColor>>> {
+    let mut fresh = None;
+    window.draw_if_needed(|r| {
+        let mut pixels = vec![PremultipliedRgbaColor::default(); (w * h) as usize];
+        r.render(&mut pixels, w as usize);
+        fresh = Some(pixels);
+    });
+    Ok(fresh)
 }
 
 pub(super) fn run(

@@ -25,6 +25,7 @@ impl Controller {
     }
     pub fn advance_notifications(&mut self, ui: &App, wire: &Wire, visible: bool, focused: bool) {
         self.notifications.sync(&self.snapshot);
+        self.advance_achievement_notices(ui,wire);
         if visible { self.advance_chat_invite_mailbox(ui, wire); }
         let game_inbox = self.game_notice_inbox_due();
         if game_inbox {

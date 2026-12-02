@@ -230,15 +230,36 @@ fn snapshot_view(profile: &Path, include_hidden: bool) -> io::Result<Value> {
 }
 
 type RpcError = (&'static str, &'static str, bool);
-type ReadJob=(String,String,Option<String>,std::thread::JoinHandle<io::Result<Value>>);
+struct AchievementRead {
+    operation:String,
+    game:String,
+    cancel:std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl AchievementRead {
+    fn cancel(&self){self.cancel.store(true,std::sync::atomic::Ordering::Release);}
+}
+/// An output-pipe failure can unwind before input EOF is dispatched. Cancel
+/// that read before any slower owned game/download destructor runs.
+#[derive(Default)]
+struct AchievementExit(std::sync::Weak<std::sync::atomic::AtomicBool>);
+impl Drop for AchievementExit {
+    fn drop(&mut self){if let Some(cancel)=self.0.upgrade(){cancel.store(true,std::sync::atomic::Ordering::Release);}}
+}
+type ReadJob=(String,String,Option<String>,std::thread::JoinHandle<io::Result<Value>>,Option<AchievementRead>);
 struct ReadJobs(Vec<ReadJob>);
+impl ReadJobs {
+    fn cancel_achievements(&self) {
+        for (_,_,_,_,scope) in &self.0 {if let Some(scope)=scope {scope.cancel();}}
+    }
+}
 impl std::ops::Deref for ReadJobs{type Target=Vec<ReadJob>;fn deref(&self)->&Self::Target{&self.0}}
 impl std::ops::DerefMut for ReadJobs{fn deref_mut(&mut self)->&mut Self::Target{&mut self.0}}
 impl Drop for ReadJobs{
     fn drop(&mut self){
         // SDK readers own subprocesses. Settle their existing deadlines before
         // this Core exits; public HTTP-only workers cannot orphan a helper.
-        for (_,_,owner,job) in self.0.drain(..){if owner.is_some(){let _=job.join();}}
+        self.cancel_achievements();
+        for (_,_,owner,job,_) in self.0.drain(..){if owner.is_some(){let _=job.join();}}
     }
 }
 
@@ -402,6 +423,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             if tx.send(message).is_err() || ended { break; }
         }
     });
+    let mut achievement_on_exit=AchievementExit::default();
     let records=journal.clone();
     let mut output = io::stdout().lock();
     let mut send = |value: Value| -> Result<(), Box<dyn std::error::Error>> {
@@ -511,6 +533,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             seq+=1;send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;
             send(json!({"v":wire::VERSION,"kind":"response","id":job.request,"ok":true,"result":{"cancelled":cancelled}}))?;
         }
+
         if let Some((request,result))=content.poll(){
             let result=result.and_then(|verified|{
                 if login.is_some() || crate::core_install_queue::waiting::Waiting::account(&data["auth"])!=Some(verified.owner.as_str()) {
@@ -830,9 +853,25 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         for index in (0..catalog_jobs.len()).rev(){
+            if let Some(scope)=&catalog_jobs[index].4 {
+                if !online || shutdown_after_install.is_some() || closing_after_launch.is_some()
+                    || !play.as_mut().is_some_and(|session|session.achievement_title(&scope.operation,&scope.game,&data["auth"]).is_some()){
+                    scope.cancel();
+                }
+            }
             if !catalog_jobs[index].3.is_finished(){continue;}
-            let (id,market,owner,job)=catalog_jobs.swap_remove(index);
+            let (id,market,owner,job,scope)=catalog_jobs.swap_remove(index);
             let outcome=job.join().unwrap_or_else(|_|Err(invalid("Store request failed")));
+            if let Some(scope)=scope {
+                match outcome {
+                    Ok(mut result) if !scope.cancel.load(std::sync::atomic::Ordering::Acquire)=>{
+                        result["operationId"]=scope.operation.into();
+                        send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":true,"result":result}))?;
+                    }
+                    _=>send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"ACHIEVEMENTS_UNAVAILABLE","message":"Could not verify achievements for the active game.","retryable":true}}))?,
+                }
+                continue;
+            }
             let current=crate::core_entitlements::effective_market(data["settings"]["market"].as_str().unwrap_or("neutral"));
             if owner.is_some()&&crate::core_xbox::account(&data["auth"])!=owner{
                 send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"XBOX_ACCOUNT_CHANGED","message":"The Xbox account changed. Open the game again.","retryable":true}}))?;
@@ -1017,6 +1056,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
         let request = match incoming {
             Ok(Ok(request)) => request,
             Ok(Err(WireError::Closed)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                catalog_jobs.cancel_achievements();
                 if party.busy(){party.abandon(&data["auth"]);}
                 if let Some((_,_,job))=launching.take(){job.cancel();if let Ok(session)=job.finish(){play=Some(session);}}
                 if let Some(mut session)=play.take(){let _=session.stop();while matches!(session.poll(),Ok(None)){std::thread::sleep(std::time::Duration::from_millis(100));}}
@@ -1255,7 +1295,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             }
             continue;
         }
-        if main_request&&method==Some("shutdown")&&args.is_some_and(Vec::is_empty){if let Some(job)=&offline_check{job.cancel();}steam.cancel_owned();components.cancel_owned();components.drop_discovery();runtime_import.cancel_owned();content.cancel_owned();update_preview.cancel();}
+        if shutdown_request{catalog_jobs.cancel_achievements();if let Some(job)=&offline_check{job.cancel();}steam.cancel_owned();components.cancel_owned();components.drop_discovery();runtime_import.cancel_owned();content.cancel_owned();update_preview.cancel();}
         if crate::core_game_updates::blocks_request(game_updates.is_some(),update_preview.busy(),method.unwrap_or("")){
             send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"UPDATE_CHECK_BUSY","message":"Finish or stop the current update check before changing its captured inputs.","retryable":true}}))?;continue;
         }
@@ -1734,30 +1774,54 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             let Some(args)=args.filter(|a|main_request&&a.len()==2)else{
                 send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"BAD_ARGUMENTS","message":"Invalid Xbox detail request.","retryable":false}}))?;continue;
             };
+            if operation=="game-achievements" && args[1].is_object() {
+                let outcome=(||->io::Result<()> {
+                    let (game,operation)=crate::core_xbox::active_args(args).ok_or_else(||invalid("Invalid active achievement request"))?;
+                    if !online || catalog_jobs.iter().any(|job|job.4.is_some())
+                        || catalog_jobs.iter().filter(|job|job.2.is_some()).count()>=2 {
+                        return Err(invalid("The active achievement read is unavailable"));
+                    }
+                    let auth=&data["auth"];
+                    let title=play.as_mut().and_then(|session|session.achievement_title(operation,game,auth))
+                        .ok_or_else(||invalid("This Xbox game session is not running"))?;
+                    let owner=crate::core_xbox::account(auth).ok_or_else(||invalid("The Xbox player account changed"))?;
+                    let store=auth["username"].as_str().ok_or_else(||invalid("The Store account changed"))?.to_owned();
+                    let profile=profile.to_owned();let account=owner.clone();
+                    let scope=AchievementRead{operation:operation.into(),game:game.into(),cancel:Default::default()};
+                    let cancel=scope.cancel.clone();
+                    let worker=std::thread::Builder::new().name("nexus-active-achievements".into())
+                        .spawn(move||crate::core_xbox::active_achievements(&profile,&account,&store,title,&cancel))?;
+                    achievement_on_exit.0=std::sync::Arc::downgrade(&scope.cancel);
+                    catalog_jobs.push((id.to_owned(),String::new(),Some(owner),worker,Some(scope)));
+                    Ok(())
+                })();
+                if outcome.is_err(){send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"ACHIEVEMENTS_UNAVAILABLE","message":"Could not verify achievements for the active game.","retryable":true}}))?;}
+                continue;
+            }
             let Some(owner)=crate::core_xbox::account(&data["auth"])else{
                 send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":true,"result":{"status":"unsupported"}}))?;continue;
             };
-            if catalog_jobs.iter().filter(|(_,_,owner,_)|owner.is_some()).count()>=2{
+            if catalog_jobs.iter().filter(|job|job.2.is_some()).count()>=2{
                 send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"XBOX_BUSY","message":"Wait for the current Xbox reads to finish.","retryable":true}}))?;continue;
             }
             let Some(market)=crate::core_entitlements::effective_market(data["settings"]["market"].as_str().unwrap_or("neutral"))else{
                 send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":true,"result":{"status":"unsupported"}}))?;continue;
             };
             let captured=market.clone();let account=owner.clone();let operation=operation.to_owned();let args=args.clone();let games=data["games"].clone();let profile=profile.to_owned();
-            catalog_jobs.push((id.to_owned(),market,Some(owner),std::thread::spawn(move||crate::core_xbox::request(&profile,&account,&operation,&args,&captured,&games))));continue;
+            catalog_jobs.push((id.to_owned(),market,Some(owner),std::thread::spawn(move||crate::core_xbox::request(&profile,&account,&operation,&args,&captured,&games)),None));continue;
         }
         if let Some(operation)=method.filter(|m|crate::core_catalog::METHODS.contains(m)){
             let Some(args)=args.filter(|a|main_request&&a.len()<=2)else{
                 send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"BAD_ARGUMENTS","message":"Invalid Store request.","retryable":false}}))?;continue;
             };
-            if catalog_jobs.iter().filter(|(_,_,owner,_)|owner.is_none()).count()>=4{
+            if catalog_jobs.iter().filter(|job|job.2.is_none()).count()>=4{
                 send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"CATALOG_BUSY","message":"The Store is finishing other requests. Retry shortly.","retryable":true}}))?;continue;
             }
             let Some(market)=crate::core_entitlements::effective_market(data["settings"]["market"].as_str().unwrap_or("neutral"))else{
                 send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"STORE_REGION_UNAVAILABLE","message":"Choose your Store region in Settings.","retryable":false}}))?;continue;
             };
             let captured=market.clone();let operation=operation.to_owned();let args=args.clone();let games=data["games"].clone();
-            catalog_jobs.push((id.to_owned(),market,None,std::thread::spawn(move||crate::core_catalog::request(&operation,&args,&captured,&games))));continue;
+            catalog_jobs.push((id.to_owned(),market,None,std::thread::spawn(move||crate::core_catalog::request(&operation,&args,&captured,&games)),None));continue;
         }
         if let Some(operation @ ("add-game-library" | "set-default-game-library" | "remove-game-library")) = method {
             let result = (|| -> Result<Value, RpcError> {
@@ -2093,7 +2157,8 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                     if values.len()>1||values.first().is_some_and(|token|!token.is_string()||token!=&data["gameOperation"]["requestId"]){return Err(invalid("The captured game operation changed. This Stop was not applied."));}
                     if let Some(job)=&vc{job.cancel();data["gameOperation"]["status"]="stopping".into();return Ok(Some(json!({"cancelling":true})));}
                     if let Some((_,_,job))=&launching{job.cancel();data["gameOperation"]["status"]="stopping".into();return Ok(Some(json!({"cancelling":true})));}
-                    let active=play.as_mut().ok_or_else(||invalid("No game is running"))?;active.stop()?;
+                    let active=play.as_mut().ok_or_else(||invalid("No game is running"))?;
+                     catalog_jobs.cancel_achievements();active.stop()?;
                     let mut terminal=active.projection();terminal["status"]="complete".into();terminal["phase"]="The game was stopped. Forced shutdown may leave unsynchronized saves.".into();if data["gameOperation"]["cloudSaveWarning"]!=terminal["cloudSaveWarning"]{data["cloudSaveWarningAcknowledged"]=false.into();}data["gameOperation"]=terminal;play.take();Ok(Some(json!({"stopped":true})))
                 }
             })();

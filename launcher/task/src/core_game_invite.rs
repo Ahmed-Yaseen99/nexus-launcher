@@ -584,9 +584,9 @@ pub(crate) struct Bridge {
     worker: Option<JoinHandle<()>>,
 }
 impl Bridge {
-    pub(crate) fn start(title: u32) -> io::Result<Self> {
+    pub(crate) fn start(title: u32, log: Option<File>) -> io::Result<Self> {
         // Presence failure must not disable invitations or hold up game start.
-        Self::start_with_presence(title, presence::Publisher::start().ok())
+        Self::start_with_presence(title, presence::Publisher::start(log).ok())
     }
     fn start_with_presence(title: u32, publisher: Option<presence::Publisher>) -> io::Result<Self> {
         let secret = random::<32>()?
@@ -845,7 +845,7 @@ mod tests {
 
     #[test]
     fn game_invite_loopback_requires_key_title_identity_and_delivery_ack() {
-        let bridge = Bridge::start(123).unwrap();
+        let bridge = Bridge::start(123, None).unwrap();
         let (_, port) = bridge.fixture_address();
         let mut stalled = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
         stalled.write_all(b"partial frame").unwrap();
@@ -930,7 +930,7 @@ mod tests {
         const SECOND: &str = "12345678-1234-1234-1234-123456789abd";
         const URI:&str="ms-xbl-multiplayer://inviteHandleAccept?handle=12345678-1234-1234-1234-123456789abc&invitedXuid=42&senderXuid=88&context=inert";
         const LEGACY:&str="ms-xbl-multiplayer://inviteAccept?invitedUser=42&sender=88&connectionString=inert%20title%20data";
-        let bridge = Bridge::start(123).unwrap();
+        let bridge = Bridge::start(123, None).unwrap();
         let end = (wall_millis().unwrap() + 60_000).to_string();
         assert_eq!(
             bridge
@@ -1090,7 +1090,7 @@ mod tests {
         const FIRST: &str = "12345678-1234-1234-1234-123456789abc";
         const SECOND: &str = "12345678-1234-1234-1234-123456789abd";
         const THIRD: &str = "12345678-1234-1234-1234-123456789abe";
-        let bridge = Bridge::start(123).unwrap();
+        let bridge = Bridge::start(123, None).unwrap();
         assert_eq!(
             bridge.fixture_exchange(&["present-activity", FIRST]).0,
             DENIED

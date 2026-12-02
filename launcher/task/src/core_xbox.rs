@@ -3,11 +3,11 @@ use crate::{core::invalid, core_account};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, OpenOptions},
-    io::{self, Read},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    fs,
+    io,
+    os::unix::fs::MetadataExt,
     path::Path,
-    sync::{Mutex, OnceLock},
+    sync::{atomic::{AtomicBool, Ordering}, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 pub(crate) const METHODS: &[&str] = &["game-activity", "game-achievements"];
@@ -27,49 +27,16 @@ pub(crate) fn account(auth: &Value) -> Option<String> {
         .filter(|s| !s.is_empty() && s.len() <= 512)
         .map(str::to_owned)
 }
-fn manifest_title(target: &Value, games: &Value) -> Option<String> {
-    let id = target.as_str()?;
-    let game = games.as_array()?.iter().find(|g| g["id"] == id)?;
-    let directory = Path::new(game["path"].as_str()?);
-    let bound = crate::core::directory(directory).ok()?;
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-        .open(crate::core::beneath(&bound).join("MicrosoftGame.config"))
-        .ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > 1_000_000 {
-        return None;
-    }
-    let mut raw = String::new();
-    file.take(1_000_001).read_to_string(&mut raw).ok()?;
-    if raw.len() > 1_000_000 {
-        return None;
-    }
-    let document = roxmltree::Document::parse(&raw).ok()?;
-    let root = document.root_element();
-    if root.tag_name().name() != "Game" {
-        return None;
-    }
-    let values: Vec<_> = root
-        .children()
-        .filter(|node| node.is_element() && node.tag_name().name() == "TitleId")
-        .collect();
-    if values.len() != 1 {
-        return None;
-    }
-    let text = values[0].text()?.trim();
-    if text.is_empty() || text.len() > 8 || !text.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    u32::from_str_radix(text, 16)
-        .ok()
-        .filter(|id| *id > 0)
-        .map(|id| id.to_string())
-}
 fn title(target: &Value, games: &Value, market: &str) -> io::Result<Option<String>> {
-    if let Some(id) = manifest_title(target, games) {
-        return Ok(Some(id));
+    if let Some(path) = target.as_str().and_then(|id| {
+        games.as_array()?.iter().find(|game| game["id"] == id)?["path"].as_str()
+    }) {
+        // Use the same identity as the Play path. Never silently substitute
+        // a catalog ID for a conflicting or malformed installed declaration.
+        if let Some(hex) = crate::game_locale::title_id(Path::new(path))? {
+            let id = u32::from_str_radix(&hex, 16).map_err(|_| invalid("Invalid Xbox title"))?;
+            return Ok(Some(id.to_string()));
+        }
     }
     let id = crate::core_catalog::detail_id(target, games)?;
     Ok(crate::core_library::metadata(&[&id], market)?
@@ -223,6 +190,40 @@ pub(crate) fn request(
             return Ok(value.clone());
         }
     }
+    let result=read_title(profile,expected,None,method,&title,Duration::from_secs(36),||false)?;
+    let mut locked = cache.lock().map_err(|_| invalid("Xbox cache unavailable"))?;
+    if locked.len() >= 32 {
+        if let Some(old) = locked.iter().min_by_key(|(_, v)| v.0).map(|(key, _)| key.clone()) {
+            locked.remove(&old);
+        }
+    }
+    locked.insert(key, (Instant::now(), result.clone()));
+    Ok(result)
+}
+
+/// The ordinary boolean detail request is unchanged. The only other shape is
+/// the generation of a real running game, never a caller-provided Xbox title.
+pub(crate) fn active_args(args:&[Value])->Option<(&str,&str)> {
+    let [game, scope]=args else{return None};
+    let game=game.as_str().filter(|id|crate::game_shortcuts::valid_id(id))?;
+    if scope.as_object()?.len()!=1{return None;}
+    let operation=scope["operationId"].as_str().filter(|id|crate::game_shortcuts::valid_id(id))?;
+    Some((game,operation))
+}
+
+fn matches_account(auth:&Value,player:&str,store:Option<&str>)->bool {
+    account(auth).as_deref()==Some(player) && store.is_none_or(|store|auth["stored"]==true&&auth["username"]==store)
+}
+
+pub(crate) fn active_achievements(profile:&Path,expected:&str,store:&str,title:u32,cancel:&AtomicBool)->io::Result<Value> {
+    let cancelled=||cancel.load(Ordering::Acquire);
+    if title==0 || !matches_account(&core_account::status_until_cancelled(profile,cancelled)?,expected,Some(store)) {
+        return Err(invalid("The active Xbox game session changed"));
+    }
+    read_title(profile,expected,Some(store),"game-achievements",&title.to_string(),Duration::from_secs(15),cancelled)
+}
+
+fn read_title(profile:&Path,expected:&str,store:Option<&str>,method:&str,title:&str,timeout:Duration,cancelled:impl Fn()->bool)->io::Result<Value> {
     let owner = fs::metadata("/proc/self")?.uid();
     let cli = core_account::cli(owner)?;
     let command = if method == "game-activity" {
@@ -232,36 +233,61 @@ pub(crate) fn request(
     } else {
         return Err(invalid("Invalid Xbox read"));
     };
-    let raw = core_account::read_bounded(
-        core_account::portable_command(profile, &cli).args([command, &title, "--json"]),
-        4_000_000,
-        Duration::from_secs(36),
+    let raw = core_account::read_bounded_until_cancelled(
+        core_account::portable_command(profile, &cli).args([command, title, "--json"]),
+        4_000_000, timeout, &cancelled,
     )?;
     let raw: Value = serde_json::from_slice(&raw).map_err(|_| invalid("Invalid Xbox response"))?;
     if raw["schema"] != 1
         || raw["account"] != expected
         || raw["titleId"] != title
-        || account(&core_account::status(profile)?).as_deref() != Some(expected)
+        || cancelled()
+        || !matches_account(&core_account::status_until_cancelled(profile,&cancelled)?, expected, store)
+        || cancelled()
     {
         return Err(invalid("Xbox detail identity changed"));
     }
-    let result = if method == "game-activity" {
-        activity(&raw)?
-    } else {
-        achievements(&raw)?
-    };
-    let mut locked = cache
-        .lock()
-        .map_err(|_| invalid("Xbox cache unavailable"))?;
-    if locked.len() >= 32 {
-        if let Some(old) = locked
-            .iter()
-            .min_by_key(|(_, v)| v.0)
-            .map(|(key, _)| key.clone())
-        {
-            locked.remove(&old);
+    if method=="game-activity" {activity(&raw)} else {achievements(&raw)}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn achievement_active_args_require_an_owned_operation_shape() {
+        assert_eq!(active_args(&[json!("game-id"),json!({"operationId":"runner-abc"})]),Some(("game-id","runner-abc")));
+        assert!(active_args(&[json!("game-id"),true.into()]).is_none());
+        for selector in [json!({}),json!({"operationId":"../other"}),json!({"operationId":"runner-abc","titleId":42}),json!({"operationId":42})] {
+            assert!(active_args(&[json!("game-id"),selector]).is_none());
         }
+        assert!(active_args(&[json!({"storeId":"123"}),json!({"operationId":"runner-abc"})]).is_none());
     }
-    locked.insert(key, (Instant::now(), result.clone()));
-    Ok(result)
+
+    #[test]
+    fn achievement_active_request_checks_both_account_roles_and_honors_cancel() {
+        let auth=json!({"stored":true,"username":"store","player":"player"});
+        assert!(matches_account(&auth,"player",Some("store")));
+        assert!(!matches_account(&auth,"other",Some("store")));
+        assert!(!matches_account(&auth,"player",Some("other")));
+        assert!(matches_account(&auth,"player",None),"ordinary detail still does not require a separate Store identity");
+        let cancel=AtomicBool::new(true);
+        let err=active_achievements(Path::new("/inert/not-a-profile"),"player","store",42,&cancel).unwrap_err();
+        assert_eq!(err.kind(),io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn installed_activity_uses_the_same_title_as_the_launch() {
+        let slot = tempfile::Builder::new()
+            .prefix("xbox-details-manifest-")
+            .tempdir_in(crate::core::profiles_root())
+            .unwrap();
+        let config = slot.path().join("MicrosoftGame.Config");
+        let game = json!([{"id":"ffxiii-fixture", "path":slot.path(), "storeId":"9MTV87HFMF43"}]);
+        let target = json!("ffxiii-fixture");
+        fs::write(&config, "<Game><TitleId>0x70A54983</TitleId></Game>").unwrap();
+        assert_eq!(title(&target, &game, "US").unwrap(), Some(0x70a5_4983u32.to_string()));
+        fs::write(&config, "<Game><TitleId>70A54983</TitleId><TitleId>1</TitleId></Game>").unwrap();
+        assert!(title(&target, &game, "US").is_err());
+    }
 }

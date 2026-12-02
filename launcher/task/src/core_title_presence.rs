@@ -1,7 +1,8 @@
 //! Presence for one owned online title. Only the runtime signs the fixed Xbox
 //! request. Credentials stay in memory, outside the launcher UI and its wire.
 use std::{
-    io,
+    fs::File,
+    io::{self, Write},
     sync::{Arc, Condvar, Mutex},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -126,7 +127,7 @@ pub(super) struct Publisher {
     worker: Option<JoinHandle<()>>,
 }
 impl Publisher {
-    pub(super) fn start() -> io::Result<Self> {
+    pub(super) fn start(mut log: Option<File>) -> io::Result<Self> {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .https_only(true)
             .proxy(None)
@@ -143,18 +144,21 @@ impl Publisher {
             } else {
                 "cleanup"
             };
-            if let Some(response) = &response {
+            let line = if let Some(response) = &response {
                 let confirmed = match action {
                     Action::Publish => matches!(response.status, 200 | 201),
                     Action::Remove => matches!(response.status, 200 | 204 | 404),
                 };
-                eprintln!(
-                    "[nexus-presence] {label}: HTTP {}{}",
+                format!(
+                    "[nexus-presence] {label}: HTTP {}{}\n",
                     response.status,
                     if confirmed { "" } else { " (not confirmed)" }
-                );
+                )
             } else {
-                eprintln!("[nexus-presence] {label} was not confirmed.");
+                format!("[nexus-presence] {label} was not confirmed.\n")
+            };
+            if log.as_mut().is_none_or(|file| file.write_all(line.as_bytes()).is_err()) {
+                eprint!("{line}");
             }
             response
         })

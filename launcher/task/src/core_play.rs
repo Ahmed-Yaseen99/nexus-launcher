@@ -304,6 +304,7 @@ pub(crate) struct Session {
     pub request_id: Option<String>,
     language_warnings: Vec<&'static str>,
     invitation: Option<(InviteOwner, InviteBridge)>,
+    achievements: Option<(u32, InviteOwner)>,
     invite_unavailable: &'static str,
     offline:bool,
 }
@@ -444,6 +445,7 @@ impl Session {
         let access;
         let mut language_warnings = Vec::new();
         let mut invite_title = None;
+        let mut achievement_title = None;
         let mut invite_unavailable = if offline {"offline"} else {"unsupported-runtime"};
         let mut runtime_lease=None;
         // Resolved once from the per-game preference and the captured runtime.
@@ -561,12 +563,11 @@ impl Session {
                     None
                 }
             };
+            let xbox_title=title.as_deref().and_then(|s|u32::from_str_radix(s,16).ok()).filter(|id|*id!=0);
+            if access.online_services() && !offline {achievement_title=xbox_title;}
             if access.online_services() && context.runtime.supports_game_invites() {
-                invite_unavailable = "missing-title";
-                invite_title = title
-                    .as_deref()
-                    .and_then(|s| u32::from_str_radix(s, 16).ok())
-                    .filter(|id| *id != 0);
+                invite_unavailable="missing-title";
+                invite_title=xbox_title;
             }
             language_warnings.extend(crate::game_locale::sync_unreal(
                 &plan.compat.join("pfx"),
@@ -640,8 +641,7 @@ impl Session {
             .envs(runtime.display.iter().map(|(key, value)| (*key, value)))
             .env("PATH", "/dev/null")
             .current_dir(&path)
-            .stdout(Stdio::from(log.try_clone()?))
-            .stderr(Stdio::from(log));
+            .stdout(Stdio::from(log.try_clone()?));
         bind(&mut command, &runtime, &compat);
         if runtime.shared.is_none() {
             if verbose_logs { command.env(play_runner::ISOLATED_VERBOSE_ENV, "1"); }
@@ -694,12 +694,21 @@ impl Session {
                 return None;
             };
             invite_unavailable = "bridge-unavailable";
-            let bridge = InviteBridge::start(title).ok()?;
+            let bridge = InviteBridge::start(title, log.try_clone().ok()).ok()?;
             bridge.environment(&mut command);
             Some((owner, bridge))
         });
+        {
+            use std::io::Write;
+            let mut output = &log;
+            if let Some(title) = invite_title.filter(|_| invitation.is_some()) {
+                let _ = writeln!(output, "[nexus-presence] Waiting for signed proof for title {title}.");
+            } else {
+                let _ = writeln!(output, "[nexus-presence] Unavailable: {invite_unavailable}.");
+            }
+        }
         check()?;
-        command.process_group(0);
+        command.stderr(Stdio::from(log)).process_group(0);
         let child = command.spawn()?;
         let guide_process = crate::guide_process::GuideProcess::capture(child.id());
         Ok(Self {
@@ -725,6 +734,7 @@ impl Session {
             request_id: None,
             language_warnings,
             invitation,
+            achievements: achievement_title.zip(InviteOwner::from_auth(&auth)),
             invite_unavailable,
             offline,
         })
@@ -751,6 +761,16 @@ impl Session {
     }
     pub(crate) fn operation_id(&self) -> Option<&str> {
         self._runner_dir.path().file_name().and_then(|s| s.to_str())
+    }
+    /// Bind achievement lookups to the title and player captured by Play,
+    /// never to a catalog search, client-supplied title, or stopped session.
+    pub(crate) fn achievement_title(&mut self,operation:&str,game:&str,auth:&Value)->Option<u32> {
+        if self.operation_id()!=Some(operation) || self.id!=game || !self.can_show_achievements()
+            || !matches!(self.child.try_wait(),Ok(None)) {return None;}
+        self.achievements.as_ref().filter(|(_,owner)|owner.current(auth)).map(|(title,_)|*title)
+    }
+    fn can_show_achievements(&self)->bool {
+        !self.finalizing && !self.settled && !self.offline && self.guide_process.is_some() && self.achievements.is_some()
     }
     fn invite_state(&self) -> &'static str {
         self.invitation
@@ -849,7 +869,7 @@ impl Session {
     }
     pub(crate) fn projection(&self) -> Value {
         json!({"id":self.operation_id(),"requestId":self.request_id,"steamGameId":self.runtime.shared.as_ref().and_then(|(plan,_)|plan.steam.as_ref().map(|steam|steam.game_id())),"gameId":self.id,"kind":"launch","guideProcess":self.guide_process.filter(|_|!self.finalizing&&!self.settled).map(crate::guide_process::GuideProcess::value),"status":if self.finalizing{"finalizing"}else{"running"},"phase":if self.finalizing {if self.offline {"Finishing the offline game session..."} else {"Finishing the game session and cloud service..."}}
-            else if self.offline {"Running with offline license checks."} else {"Game session is active."},"offline":self.offline,"runtimeRoot":self.runtime.path,"compatibilityDataPath":self.compat,"cloudSaveWarning":self.warning(),"cloudSession":self.cloud_session,"languageWarning":self.language_warning(),"inviteState":self.invite_state(),"inviteInboxTitle":self.invitation.as_ref().and_then(|(_,bridge)|bridge.inbox_title()),"incomingInvites":self.invitation.as_ref().map_or_else(Vec::new,|(_,bridge)|bridge.incoming()),"invitePickerRequests":self.invitation.as_ref().map_or_else(Vec::new,|(_,bridge)|bridge.picker_requests())})
+            else if self.offline {"Running with offline license checks."} else {"Game session is active."},"offline":self.offline,"achievementNotices":self.can_show_achievements(),"runtimeRoot":self.runtime.path,"compatibilityDataPath":self.compat,"cloudSaveWarning":self.warning(),"cloudSession":self.cloud_session,"languageWarning":self.language_warning(),"inviteState":self.invite_state(),"inviteInboxTitle":self.invitation.as_ref().and_then(|(_,bridge)|bridge.inbox_title()),"incomingInvites":self.invitation.as_ref().map_or_else(Vec::new,|(_,bridge)|bridge.incoming()),"invitePickerRequests":self.invitation.as_ref().map_or_else(Vec::new,|(_,bridge)|bridge.picker_requests())})
     }
     pub(crate) fn terminal_projection(&self, exit: ExitStatus) -> Value {
         let mut terminal = self.projection();
@@ -1125,7 +1145,7 @@ pub(crate) mod session_tests {
             _runner_dir:runner,_lease:File::open(slot.path()).unwrap(),transfer_scope:None,_prefix:None,_runtime_lease:None,next_exit_check:Instant::now(),
             settled:false,cloud:None,cloud_session:false,display_inhibit:None,diagnostics:crate::core_cloud_diagnostics::Log::new(File::open(&log_path).unwrap()),
             finalizing:false,last_log_scan:Instant::now(),request_id:Some("fixture-request".into()),language_warnings:vec![],
-            invitation:None,invite_unavailable:"unsupported-runtime",offline:false,
+            invitation:None,achievements:None,invite_unavailable:"unsupported-runtime",offline:false,
         };
         let deadline=Instant::now()+Duration::from_secs(5);
         let exit=loop {
@@ -1135,6 +1155,41 @@ pub(crate) mod session_tests {
         };
         assert!(!session.compat.exists());
         session.terminal_projection(exit)
+    }
+
+    #[test]
+    fn achievement_scope_only_accepts_the_owned_running_game_and_player() {
+        let slot=tempfile::Builder::new().prefix("achievement-session-").tempdir_in(crate::core::profiles_root()).unwrap();
+        let runner=tempfile::tempdir_in(slot.path()).unwrap();
+        let log=File::create(runner.path().join("sdk.log")).unwrap();
+        let child=Command::new("/bin/sh").env_clear().process_group(0).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
+            .args(["-c","read line; exit 0"]).spawn().unwrap();
+        let auth=json!({"stored":true,"username":"store-fixture","player":"player-fixture"});
+        let guide_process=crate::guide_process::GuideProcess::capture(child.id());
+        assert!(guide_process.is_some());
+        let mut session=Session {
+            id:"fixture".into(), child, guide_process, runtime:Runtime{path:slot.path().join("no-runtime"),display:vec![],shared:None},
+            compat:slot.path().join("no-prefix"),runner_exe:File::open("/proc/self/exe").unwrap(),
+            _runner_dir:runner,_lease:File::open(slot.path()).unwrap(),transfer_scope:None,_prefix:None,_runtime_lease:None,next_exit_check:Instant::now(),
+            settled:false,cloud:None,cloud_session:false,display_inhibit:None,diagnostics:crate::core_cloud_diagnostics::Log::new(log),
+            finalizing:false,last_log_scan:Instant::now(),request_id:None,language_warnings:vec![],
+            invitation:None,achievements:Some((42,InviteOwner::from_auth(&auth).unwrap())),invite_unavailable:"unsupported-runtime",offline:false,
+        };
+        let id=session.operation_id().unwrap().to_owned();
+        assert_eq!(session.projection()["achievementNotices"],true);
+        assert_eq!(session.achievement_title(&id,"fixture",&auth),Some(42));
+        assert_eq!(session.achievement_title("stale","fixture",&auth),None);
+        assert_eq!(session.achievement_title(&id,"other",&auth),None);
+        let mut switched=auth.clone();switched["player"]="other-player".into();
+        assert_eq!(session.achievement_title(&id,"fixture",&switched),None);
+        switched=auth.clone();switched["username"]="other-store".into();
+        assert_eq!(session.achievement_title(&id,"fixture",&switched),None);
+        session.offline=true;
+        assert_eq!(session.achievement_title(&id,"fixture",&auth),None);
+        session.offline=false;
+        drop(session.child.stdin.take());session.child.wait().unwrap();
+        assert_eq!(session.achievement_title(&id,"fixture",&auth),None);
+        session.settled=true;
     }
 
     #[test]
@@ -1151,7 +1206,7 @@ pub(crate) mod session_tests {
             _runner_dir:runner,_lease:File::open(slot.path()).unwrap(),transfer_scope:None,_prefix:None,_runtime_lease:None,next_exit_check:Instant::now(),
             settled:false,cloud:None,cloud_session:false,display_inhibit:None,diagnostics:crate::core_cloud_diagnostics::Log::new(File::open(&log_path).unwrap()),
             finalizing:false,last_log_scan:Instant::now(),request_id:None,language_warnings:vec![],
-            invitation:None,invite_unavailable:"unsupported-runtime",offline:false,
+            invitation:None,achievements:None,invite_unavailable:"unsupported-runtime",offline:false,
         };
         assert!(session.display_inhibit.is_none());
         let portal=Portal::start(Reply::Direct);
@@ -1259,11 +1314,12 @@ pub(crate) mod session_tests {
             request_id: None,
             language_warnings: Vec::new(),
             invitation: None,
+            achievements: None,
             invite_unavailable: "unsupported-runtime",
             offline:false,
         };
         let auth = json!({"stored":true,"username":"store-fixture","player":"xbox-fixture"});
-        let bridge = InviteBridge::start(123).unwrap();
+        let bridge = InviteBridge::start(123, None).unwrap();
         let address = bridge.fixture_address();
         assert_eq!(
             bridge.fixture_exchange(&["hello-events", "42", "123"]).0,
@@ -1325,7 +1381,7 @@ pub(crate) mod session_tests {
             .is_err());
         assert_eq!(session.invite_state(), "account-changed");
         assert!(std::net::TcpStream::connect(address).is_err());
-        let bridge = InviteBridge::start(123).unwrap();
+        let bridge = InviteBridge::start(123, None).unwrap();
         let stopping_address = bridge.fixture_address();
         session.invitation = Some((InviteOwner::from_auth(&auth).unwrap(), bridge));
         session.stop().unwrap();

@@ -218,6 +218,7 @@ pub struct Controller {
     pub(crate) guide_shortcut: crate::platform::guide_shortcut::Shortcut,
     pub(crate) guide_display: crate::native_overlay::DisplayProbe,
     game_notices: overlay_controller::GameNotices,
+    achievement_notices: overlay_controller::AchievementNotices,
     pub notifications_open: bool,
     pub notifications:crate::notifications::State,
     pub toast: Option<(String, String)>,
@@ -723,6 +724,7 @@ impl Controller {
             guide_shortcut: Default::default(),
             guide_display: Default::default(),
             game_notices: Default::default(),
+            achievement_notices: Default::default(),
             notifications_open: false,
             notifications:Default::default(),
             toast: None,
@@ -1648,6 +1650,7 @@ impl Controller {
         if method=="reveal-diagnostic-log"{self.retained_response(ui,id,ok,result);return;}
         if matches!(label.as_str(),"notification-inbox"|"notification-friends"){self.notification_response(ui,wire,id,&label,ok,result);return;}
         if label==overlay_controller::NOTICE_SENDER {self.game_notice_sender_reply(id,ok,result);return;}
+        if label==overlay_controller::NOTICE_ACHIEVEMENTS {self.game_achievement_notice_reply(id,ok,result);return;}
         if label==game_invite_controller::CHAT_INBOX {self.chat_invite_mailbox_reply(ui,id,ok,result);return;}
         if matches!(method.as_str(),crate::core_offline_status::READ|crate::core_offline_status::SET) {
             let changing=method==crate::core_offline_status::SET;

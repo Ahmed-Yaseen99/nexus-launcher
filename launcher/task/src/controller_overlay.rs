@@ -40,6 +40,7 @@ pub(super) const PARTY_REPLY: &str = "native-overlay-party";
 mod notices;
 pub(crate) use notices::GameNotices;
 pub(super) use notices::NOTICE_SENDER;
+pub(crate) use notices::{AchievementNotices, NOTICE_ACHIEVEMENTS};
 
 #[derive(Debug, PartialEq, Eq)]
 struct Scope {

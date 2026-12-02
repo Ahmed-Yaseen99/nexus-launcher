@@ -1,0 +1,7 @@
+Sylized Achievement Fx by CogFireStudios
+Source: https://freesound.org/people/CogFireStudios/sounds/616089/
+License: CC0 1.0, https://creativecommons.org/publicdomain/zero/1.0/
+The public HQ preview was decoded as 48,000 Hz, signed 16-bit little-endian,
+two-channel PCM. No edits to timing, gain or content.
+Source preview SHA-256: 67ffe54dc4a125badc836992b59b67ece08376e89ab92d3f1cd2bb37abb8a74a
+Embedded PCM SHA-256: 79b47d94b29c3ff353856050a2b9e09edbb46bff7e4b10b8d7d0cbf3ac41b2fd

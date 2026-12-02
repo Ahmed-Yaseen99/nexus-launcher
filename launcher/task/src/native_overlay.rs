@@ -40,6 +40,8 @@ mod x11;
 pub(crate) use display::{Capability as DisplayCapability, Probe as DisplayProbe};
 #[path = "native_overlay_notice.rs"]
 mod notice;
+#[path = "native_overlay_achievement_audio.rs"]
+mod achievement_audio;
 pub(crate) use notice::{Notice, NoticeKind, NoticeWorker};
 
 const WIDTH: u32 = 328;
