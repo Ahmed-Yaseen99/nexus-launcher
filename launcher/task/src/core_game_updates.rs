@@ -45,7 +45,7 @@ fn field<'a>(doc: &'a roxmltree::Document<'_>, name: &str) -> io::Result<Option<
     }
     Ok(value)
 }
-pub(crate) fn result(xml: &str, installed: &str) -> io::Result<Value> {
+pub(crate) fn result(xml: &str, installed: &str, candidate_path: Option<&str>) -> io::Result<Value> {
     if xml.len() > 65535 {
         return Err(invalid("Update response too large"));
     }
@@ -62,9 +62,11 @@ pub(crate) fn result(xml: &str, installed: &str) -> io::Result<Value> {
             "The account service did not verify update availability",
         ));
     }
-    Ok(
-        json!({"checking":false,"checkedAt":chrono::Utc::now().to_rfc3339(),"latestVersion":latest,"available":right>left}),
-    )
+    // checkedAt only orders verified results. `path` and `installedVersion`
+    // record which installed candidate was verified, so a later reinstall or
+    // runtime rebuild cannot inherit freshness from a row about other files.
+    Ok(json!({"checking":false,"checkedAt":chrono::Utc::now().to_rfc3339(),"latestVersion":latest,
+        "available":right>left,"installedVersion":installed,"path":candidate_path}))
 }
 fn read_exact(
     stream: &mut UnixStream,
@@ -108,6 +110,7 @@ fn exchange(
     stream: &mut UnixStream,
     product: &str,
     installed: &str,
+    candidate_path: Option<&str>,
     stop: &AtomicBool,
 ) -> io::Result<Value> {
     if !crate::core_entitlements::product_id(product) || version(installed).is_none() {
@@ -136,6 +139,7 @@ fn exchange(
     result(
         std::str::from_utf8(&raw).map_err(|_| invalid("Invalid update response encoding"))?,
         installed,
+        candidate_path,
     )
 }
 fn error() -> Value {
@@ -176,7 +180,7 @@ fn run(profile: PathBuf, games: Vec<Value>, stop: Arc<AtomicBool>) -> Map<String
                     .as_str()
                     .ok_or_else(|| invalid("Missing installed version"))?;
                 let mut stream = UnixStream::connect(&service.socket_path)?;
-                exchange(&mut stream, product, installed, &stop)
+                exchange(&mut stream, product, installed, Some(path), &stop)
             })();
             if stop.load(Ordering::Acquire) {
                 break;
@@ -348,6 +352,85 @@ pub(crate) fn blocks_request(comparison: bool, preview: bool, method: &str) -> b
     (preview || (comparison && method != "launch-game"))
         && crate::core_vc_runtime::blocks_mutation(method)
 }
+
+const FRESH_SECS: i64 = 1800;
+/// `games` are the saved-game rows. The background check targets every ready
+/// Store game with a verified four-part installed version. Its row is verified
+/// when a successful check newer than 30 minutes exists, but only for that
+/// game's currently recorded path and installed version: a reinstall or a new
+/// component build must be checked again rather than inherit an old row.
+pub(crate) fn candidate_scope(games: &[Value], updates: &Value, now: chrono::DateTime<chrono::Utc>) -> Vec<Value> {
+    games
+        .iter()
+        .filter(|game| eligible(game))
+        .filter(|game| {
+            let Some(id) = game["id"].as_str() else { return false };
+            let Some(row) = updates.get(id) else { return true };
+            // A failed row keeps checkedAt but is not a verified check.
+            let failed = matches!(row.get("error"), Some(error) if !error.is_null());
+            if failed || row.get("checking").is_some_and(|v| v != false) || row["checkedAt"].as_str().is_none() {
+                return true;
+            }
+            let recorded = |key: &str, current: Option<&Value>| {
+                row.get(key).map_or(current.is_none(), |value| Some(value) == current)
+            };
+            let fresh = recorded("path", game.get("path"))
+                && recorded("installedVersion", game.get("installedVersion"))
+                && row["checkedAt"]
+                    .as_str()
+                    .and_then(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).ok())
+                    .is_some_and(|stamp| (0..FRESH_SECS).contains(&now.signed_duration_since(stamp).num_seconds()));
+            !fresh
+        })
+        .cloned()
+        .collect()
+}
+/// A pending passive recovery row (paused or recovered checkpoint that the
+/// launcher did not start and is not transferring) is not an active transfer:
+/// it must not suppress game update checks. An active download still does.
+pub(crate) fn passive_download(download: &Value) -> bool {
+    (download["status"] == "paused" && (download["recovered"]==true || download["waiting"]==true))
+        || (download["status"] == "queued" && download["waiting"] == true)
+}
+/// Read-only overlap rule for the check-game-updates request. Component
+/// discovery is a read-only planner probe; only a component apply, account
+/// session, install/transfer, Play or runtime import owns the inputs this
+/// check captures.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn requestable(
+    preview: bool,
+    update_check: bool,
+    play: bool,
+    launching: bool,
+    install: bool,
+    vc: bool,
+    login: bool,
+    cancel_download: bool,
+    runtime_probe: bool,
+    vc_probe: bool,
+    steam: bool,
+    components_applying: bool,
+    runtime_import: bool,
+    content: bool,
+) -> Result<(), &'static str> {
+    // Match the launcher's own admission text so the user sees one reason.
+    if preview || update_check {
+        return Err("Finish the active game, installation, sign-in or component operation first");
+    }
+    if play || launching || install || vc || login || cancel_download || runtime_probe || vc_probe || steam {
+        return Err("Finish the active game, installation or sign-in operation first");
+    }
+    if components_applying {
+        return Err("Wait for the current component update to finish");
+    }
+    if runtime_import {
+        return Err("Finish the active runtime operation before checking game updates");
+    }
+    if content {
+        return Err("Finish the active content transfer before checking game updates");
+    }
+    Ok(())
+}
 pub(crate) fn background_arg(args: &[Value]) -> bool {
     matches!(args,[arg] if *arg==json!({"background":true}))
 }
@@ -383,7 +466,7 @@ mod tests {
         let (drained, drain_result) = channel();
         let (finish, hold_worker) = channel();
         let worker = thread::spawn(move || {
-            let result = exchange(&mut client, "9NJDD0JGPP2Q", "1.0.0.0", &worker_stop);
+            let result = exchange(&mut client, "9NJDD0JGPP2Q", "1.0.0.0", None, &worker_stop);
             drained.send(result.unwrap_err().kind()).unwrap();
             hold_worker.recv_timeout(Duration::from_secs(3)).unwrap();
             Map::new()
@@ -477,9 +560,9 @@ mod tests {
     }
     #[test]
     fn accepts_only_authenticated_comparison_including_sanitized_sdk_e_notimpl() {
-        assert_eq!(result("<Response><HResult>0</HResult><Checked>true</Checked><LatestVersion>2.0.0.0</LatestVersion></Response>","1.65535.0.0").unwrap()["available"],true);
-        assert_eq!(result("<Response><HResult>2147500033</HResult><ErrorStage>version-comparison</ErrorStage><LatestVersion>1.0.0.0</LatestVersion></Response>","2.0.0.0").unwrap()["available"],false);
-        for xml in ["<Response><HResult>0</HResult><Checked>false</Checked><LatestVersion>3.0.0.0</LatestVersion></Response>","<Response><HResult>2147500033</HResult><ErrorStage>license</ErrorStage><LatestVersion>3.0.0.0</LatestVersion></Response>","<Response><HResult>0</HResult><Checked>true</Checked><LatestVersion>65536.0.0.0</LatestVersion></Response>"]{assert!(result(xml,"1.0.0.0").is_err());}
+        assert_eq!(result("<Response><HResult>0</HResult><Checked>true</Checked><LatestVersion>2.0.0.0</LatestVersion></Response>","1.65535.0.0",None).unwrap()["available"],true);
+        assert_eq!(result("<Response><HResult>2147500033</HResult><ErrorStage>version-comparison</ErrorStage><LatestVersion>1.0.0.0</LatestVersion></Response>","2.0.0.0",None).unwrap()["available"],false);
+        for xml in ["<Response><HResult>0</HResult><Checked>false</Checked><LatestVersion>3.0.0.0</LatestVersion></Response>","<Response><HResult>2147500033</HResult><ErrorStage>license</ErrorStage><LatestVersion>3.0.0.0</LatestVersion></Response>","<Response><HResult>0</HResult><Checked>true</Checked><LatestVersion>65536.0.0.0</LatestVersion></Response>"]{assert!(result(xml,"1.0.0.0",None).is_err());}
         assert!(version("1.2.3").is_none());
         assert!(version("1.2.3.-1").is_none());
     }
@@ -505,6 +588,7 @@ mod tests {
                 &mut client,
                 "9NJDD0JGPP2Q",
                 "1.0.0.0",
+                Some("/inert/game"),
                 &AtomicBool::new(false)
             )
             .unwrap()["available"],
@@ -568,6 +652,55 @@ mod tests {
         assert_eq!(data["gameUpdates"]["b"]["available"], false);
     }
     #[test]
+    fn verified_checks_stamp_the_candidate_they_verified(){let now=chrono::Utc::now();let game=|id:&str,installed:&str|json!({"id":id,"path":"/inert","installState":"ready","storeId":"9NJDD0JGPP2Q","installedVersion":installed});
+  let stamp_ago=|secs:i64|(now-chrono::Duration::seconds(secs)).to_rfc3339();
+  let games=vec![game("same","1.0.0.0"),game("rebuilt","1.0.0.0"),game("moved","1.0.0.0"),game("fresh","1.0.0.0")];
+  let updates=json!({"same":{"checkedAt":stamp_ago(60),"path":"/inert","installedVersion":"1.0.0.0","available":false},
+   "rebuilt":{"checkedAt":stamp_ago(60),"path":"/inert","installedVersion":"1.0.0.0","available":false},
+   "moved":{"checkedAt":stamp_ago(60),"path":"/inert","installedVersion":"1.0.0.0","available":false},
+   "fresh":{"checkedAt":stamp_ago(60),"path":"/inert","installedVersion":"1.0.0.0","available":false}});
+  let ids=|games:&Vec<Value>,updates:&Value|{let _=updates;candidate_scope(games,updates,now).iter().filter_map(|g|g["id"].as_str().map(str::to_owned)).collect::<Vec<_>>()};
+  assert!(ids(&games,&updates).is_empty(),"an unchanged, freshly verified candidate is not checked again");
+  let mut changed=updates.clone();changed["rebuilt"]["installedVersion"]=json!("1.0.1.0");
+  assert_eq!(ids(&games,&changed),vec!["rebuilt"]);
+  let moved=games.iter().map(|g|if g["id"]=="moved"{let mut moved=g.clone();moved["path"]=json!("/moved");moved}else{g.clone()}).collect::<Vec<_>>();
+  assert_eq!(ids(&moved,&updates),vec!["moved"]);
+  let mut unable=updates.clone();unable["fresh"]["error"]="Update availability could not be verified by the captured account service.".into();
+  assert_eq!(ids(&games,&unable),vec!["fresh"],"a failed manual check keeps checkedAt but is not a verified check");
+  let mut stale=updates.clone();stale["fresh"]["checkedAt"]=json!(stamp_ago(1801));
+  assert_eq!(ids(&games,&stale),vec!["fresh"]);
+  assert_eq!(candidate_scope(&[game("nons","1.0")],&json!({}),now).len(),0,"Core and launcher share the four-part installed version rule");
+ }
+ #[test]
+ fn passive_recovery_rows_scope_targets_instead_of_blocking_every_game(){
+  // Admission does not consume download rows: the launcher scheduler treats a
+  // passive checkpoint as idle and Core only scopes the targets.
+  let pending=json!([{"status":"paused","recovered":true,"gameId":"fuzion"}]);
+  assert!(pending.as_array().is_some_and(|rows|rows.iter().all(passive_download)));
+  assert!(passive_download(&json!({"status":"paused","waiting":true})));
+  assert!(!passive_download(&json!({"status":"paused","canPause":true})));
+  assert!(!passive_download(&json!({"status":"running"})));
+  let now=chrono::Utc::now();let fresh=(now-chrono::Duration::seconds(60)).to_rfc3339();
+  let games=vec![json!({"id":"fuzion","path":"/inert","installState":"ready","storeId":"9NJDD0JGPP2Q","installedVersion":"1.0.0.0"}),
+   json!({"id":"other","path":"/inert","installState":"ready","storeId":"9NJDD0JGPP2Q","installedVersion":"1.0.0.0"})];
+  let scope=candidate_scope(&games,&json!({"fuzion":{"checkedAt":fresh,"path":"/inert","installedVersion":"1.0.0.0"}}),now);
+  assert_eq!(scope.iter().filter_map(|g|g["id"].as_str()).collect::<Vec<_>>(),vec!["other"],"only the game without a verified check is targeted");
+ }
+ #[test]
+ fn check_admission_allows_read_only_discovery_and_keeps_active_work_exclusive(){
+  assert!(requestable(false,false,false,false,false,false,false,false,false,false,false,false,false,false).is_ok(),
+   "component discovery, a parallel inbox read and passive rows do not own the captured inputs");
+  assert!(requestable(false,true,false,false,false,false,false,false,false,false,false,false,false,false).is_err());
+  assert!(requestable(true,false,false,false,false,false,false,false,false,false,false,false,false,false).is_err());
+  for slot in 2..11 {
+   let mut flags=[false;14];flags[slot]=true;
+   assert!(requestable(flags[0],flags[1],flags[2],flags[3],flags[4],flags[5],flags[6],flags[7],flags[8],flags[9],flags[10],flags[11],flags[12],flags[13]).is_err(),"slot {slot} must stay exclusive");
+  }
+  assert!(requestable(false,false,false,false,false,false,false,false,false,false,false,true,false,false).is_err(),"component apply still blocks");
+  assert!(requestable(false,false,false,false,false,false,false,false,false,false,false,false,true,false).is_err(),"runtime import still blocks");
+  assert!(requestable(false,false,false,false,false,false,false,false,false,false,false,false,false,true).is_err(),"an active content transfer still blocks");
+ }
+     #[test]
     fn cancelled_check_restores_previous_versions_and_drops_unverified_new_rows() {
         let mut data = json!({"gameUpdates":{"a":{"checking":true},"b":{"checking":true}}});
         let previous = serde_json::from_value(

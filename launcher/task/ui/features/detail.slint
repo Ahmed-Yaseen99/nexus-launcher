@@ -324,6 +324,9 @@ export component GameDetailPage inherits Rectangle {
     in property <int> gallery-index: 0;
 
     callback back;
+    in property <string> update-label;
+    in property <bool> update-enabled;
+    callback update-clicked;
     callback play-clicked;
     callback store-clicked;
     callback manage-clicked(length,length);
@@ -393,9 +396,9 @@ export component GameDetailPage inherits Rectangle {
                 }
             }
 
-            // Source .gd-play-row: controls, activity and Manage on ONE row.
             Rectangle {
-                height: root.narrow ? 150px : 100px; background: transparent;
+                private property <bool> stacked: root.narrow || self.width < actions.preferred-width + 570px;
+                height: self.stacked && root.activity-available ? 150px : 100px; background: transparent;
                 actions := HorizontalLayout {
                     x: 0px; y: 25px; width: self.preferred-width; height: 46px;
                     spacing: 12px;
@@ -406,10 +409,14 @@ export component GameDetailPage inherits Rectangle {
                         enabled: root.play-enabled; busy: root.play-busy; control-height: Tokens.control-height; focus-id: 7210;
                         clicked => { root.play-clicked(); }
                     }
+                    if root.update-label != "": SecondaryButton {
+                        label: root.update-label; enabled: root.update-enabled; control-height: 44px; focus-id: 7214;
+                        clicked => { root.update-clicked(); }
+                    }
                     if root.store-enabled: SecondaryButton { label: root.store-label; control-height: 44px; focus-id: 7211; clicked => { root.store-clicked(); } }
                 }
                 if root.activity-available: Rectangle {
-                    x: root.narrow ? 0px : actions.width + 26px; y: root.narrow ? 84px : 22px;
+                    x: parent.stacked ? 0px : actions.width + 26px; y: parent.stacked ? 84px : 22px;
                     width: 420px; height: 64px; background: transparent;
                     Image { x: 0px; source: @image-url("../../../assets/icons/clock-3.svg"); y: 17px; width: 22px; height: 22px; }
                     Text { x: 32px; y: 0px; height: 16px; text: root.activity-label; color: Tokens.muted; font-size: 11px; }

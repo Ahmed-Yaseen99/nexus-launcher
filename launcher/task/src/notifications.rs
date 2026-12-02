@@ -55,18 +55,90 @@ impl State{
 }
 pub fn message_key(peer:&str,id:&str)->String{serde_json::json!(["message",peer,id]).to_string()}
 pub fn parse_reads(raw:&str)->Vec<String>{if raw.len()>300_000{return Vec::new();}let Ok(keys)=serde_json::from_str::<Vec<String>>(raw)else{return Vec::new();};if keys.len()>500||keys.iter().any(|k|k.len()>512){return Vec::new();}let mut seen=HashSet::new();keys.into_iter().filter(|k|seen.insert(k.clone())).collect()}
+/// Same candidate and freshness rule as the Core background check targets
+/// (`core_game_updates::candidate_scope`): a ready Store game with a verified
+/// four-part installed version whose row has no error, is not checking, and
+/// has a check for that same path and installed version newer than 30 minutes.
+/// A paused or recovered download is a passive checkpoint, not an active
+/// transfer, so it does not make an otherwise eligible game ineligible.
+pub(crate) fn stale_updates(snapshot:&Json,now:chrono::DateTime<chrono::Utc>)->Vec<&Json>{
+ let updates=snapshot.child("gameUpdates");
+ snapshot.items("games").iter().filter(|game|{
+  if game.text("installState")!=Some("ready")||game.text("id").is_none()||game.text("path").is_none()
+      ||!game.text("storeId").is_some_and(crate::core_entitlements::product_id)
+      ||!game.text("installedVersion").is_some_and(|v|crate::core_game_updates::version(v).is_some()){return false;}
+  let row=game.text("id").and_then(|id|updates?.child(id));
+  let Some(row)=row else {return true;};
+  let failed=row.flag("error")==Some(true)||row.text("error").is_some_and(|e|!e.is_empty());
+  if failed||row.flag("checking")==Some(true){return true;}
+  let matches=|key:&str,current:Option<&str>|row.text(key)==current;
+  if !matches("path",game.text("path"))||!matches("installedVersion",game.text("installedVersion")){return true;}
+  !row.text("checkedAt").and_then(|stamp|chrono::DateTime::parse_from_rfc3339(stamp).ok())
+   .is_some_and(|stamp|(0..1800).contains(&now.signed_duration_since(stamp).num_seconds()))
+ }).collect()
+}
 /// Original notification update admission, independently of inbox support.
+/// `stale_updates` is the shared target list; admission below only decides
+/// whether the launcher may start that read now.
 pub(crate) fn updates_due(snapshot:&Json,now:chrono::DateTime<chrono::Utc>)->bool{
  if snapshot.child("settings").and_then(|v|v.flag("firstRunCompleted"))!=Some(true)||snapshot.child("auth").and_then(|v|v.flag("stored"))!=Some(true)||snapshot.child("auth").and_then(|v|v.flag("running"))==Some(true){return false;}
  // Native Core does not publish the old Electron backend capabilities.
  if snapshot.child("connectivity").and_then(|v|v.text("state"))!=Some("online")
      || snapshot.child("credentialStore").and_then(|v|v.text("provider"))!=Some("portable")
      || snapshot.child("auth").and_then(|v|v.text("username")).is_none(){return false;}
- if snapshot.child("gameOperation").and_then(|v|v.text("status")).is_some_and(|s|matches!(s,"preparing"|"running"|"stopping"|"finalizing"))||[snapshot.child("backend"),snapshot.child("runtime"),snapshot.child("launcherUpdate")].into_iter().flatten().any(|v|v.flag("updating")==Some(true))||snapshot.items("downloads").iter().any(|v|matches!(v.text("status"),Some("running"|"queued"|"paused")))||snapshot::any_game_update_checking(snapshot){return false;}
- let eligible=snapshot.items("games").iter().filter(|g|g.text("installState")==Some("ready")&&g.text("path").is_some()&&g.text("storeId").is_some_and(crate::core_entitlements::product_id)&&g.text("installedVersion").is_some_and(|v|crate::core_game_updates::version(v).is_some())).collect::<Vec<_>>();
- !eligible.is_empty()&&!eligible.iter().all(|g|g.text("id").and_then(|id|snapshot.child("gameUpdates")?.child(id)?.text("checkedAt")).and_then(|v|chrono::DateTime::parse_from_rfc3339(v).ok()).is_some_and(|t|{let age=now.signed_duration_since(t).num_seconds();(0..1800).contains(&age)}))
+ if snapshot.child("gameOperation").and_then(|v|v.text("status")).is_some_and(|s|matches!(s,"preparing"|"running"|"stopping"|"finalizing"))||[snapshot.child("backend"),snapshot.child("runtime"),snapshot.child("launcherUpdate")].into_iter().flatten().any(|v|v.flag("updating")==Some(true))||snapshot.flag(crate::core_game_content::INSTALL_ACTIVE)==Some(true)||snapshot.items("downloads").iter().any(active_download)||snapshot::any_game_update_checking(snapshot){return false;}
+ !stale_updates(snapshot,now).is_empty()
+}
+/// A transfer the launcher owns still blocks a concurrent Store read. A paused,
+/// recovered or queued-recovery checkpoint without a live transfer does not.
+pub(crate) fn active_download(download:&Json)->bool{
+ let waiting=download.flag("waiting")==Some(true);
+ match download.text("status"){
+  Some("running")=>true,
+  Some("paused")=>!waiting && download.flag("recovered")!=Some(true),
+   Some("queued")=>!waiting,
+  _=>false,
+ }
 }
 #[cfg(test)]mod tests{use super::*;use serde_json::json;
+ #[test]fn passive_recovery_row_no_longer_suppresses_the_whole_update_check(){
+  let now=chrono::Utc::now();
+  let base=json!({"settings":{"firstRunCompleted":true},"auth":{"stored":true,"username":"fixture-store"},"credentialStore":{"provider":"portable"},"connectivity":{"state":"online"},"games":[{"id":"fuzion","path":"/inert","installState":"ready","storeId":"9NJDD0JGPP2Q","installedVersion":"1.0.0.0"}],"downloads":[]});
+  let due=|downloads:serde_json::Value|{let mut snapshot=base.clone();snapshot["downloads"]=downloads;updates_due(&Json::from_value(&snapshot),now)};
+  assert!(due(json!([])));
+  // A recovered/paused checkpoint the launcher did not start is passive.
+  assert!(due(json!([{"status":"paused","recovered":true,"canResumeRecovered":true,"gameId":"fuzion","kind":"install"}])));
+  assert!(due(json!([{"status":"paused","waiting":true,"kind":"install"}])));
+  assert!(due(json!([{"status":"queued","waiting":true,"kind":"content"}])));
+  // Active transfers still block the independent Store read.
+  assert!(!due(json!([{"status":"running","kind":"install"}])));
+  assert!(!due(json!([{"status":"paused","canPause":true,"kind":"install"}])));
+  assert!(!due(json!([{"status":"queued","kind":"install"}])));
+ }
+ #[test]fn stale_updates_is_the_shared_candidate_scope_and_ignores_passive_rows(){
+  let now=chrono::Utc::now();
+  let stamp=|secs:i64|(now+chrono::Duration::seconds(secs)).to_rfc3339();
+  let game=|id:&str,installed:&str|json!({"id":id,"path":"/inert","installState":"ready","storeId":"9NJDD0JGPP2Q","installedVersion":installed});
+  let snapshot=json!({"games":[game("old","2.0.0.0"),game("fresh","1.0.0.0"),game("failed","1.0.0.0"),game("missing","1.0.0.0"),game("nons","1.0"),game("notready","1.0.0.0")],
+   "downloads":[{"status":"paused","recovered":true}],
+   "gameUpdates":{"old":{"checkedAt":stamp(-4000),"path":"/inert","installedVersion":"1.0.0.0"},
+    "fresh":{"checkedAt":stamp(-60),"path":"/inert","installedVersion":"1.0.0.0"},
+    "failed":{"checkedAt":stamp(-60),"path":"/inert","installedVersion":"1.0.0.0","error":"Update availability could not be verified by the captured account service."},
+    "missing":{"checkedAt":stamp(-60),"path":"/inert","installedVersion":"1.0.0.0","error":true},
+    "nons":{"checkedAt":stamp(-60)}}});
+  let mut raw=snapshot.clone();raw["games"][5]["installState"]=json!("incomplete");
+  let view=Json::from_value(&raw);
+   let rows=stale_updates(&view,now);
+  let ids=rows.iter().filter_map(|row|row.text("id")).collect::<Vec<_>>();
+  assert_eq!(ids,vec!["old","failed","missing"],"a fresh verified row is excluded; errors, stale checks and version changes are not freshness");
+  // A changed installed version invalidates an otherwise fresh row.
+  let mut reinstalled=raw.clone();reinstalled["games"][1]["installedVersion"]=json!("1.1.0.0");
+  assert_eq!(stale_updates(&Json::from_value(&reinstalled),now).iter().filter_map(|row|row.text("id")).collect::<Vec<_>>(),vec!["old","fresh","failed","missing"]);
+  // Nothing stale means no request, even with an eligible game present.
+  let mut all_fresh=raw.clone();all_fresh["gameUpdates"]["old"]=json!({"checkedAt":stamp(-60),"path":"/inert","installedVersion":"2.0.0.0"});
+   for id in ["failed","missing"]{all_fresh["gameUpdates"][id]=json!({"checkedAt":stamp(-60),"path":"/inert","installedVersion":"1.0.0.0"});}
+  assert!(stale_updates(&Json::from_value(&all_fresh),now).is_empty());
+ }
  #[test]
  fn desktop_cloud_notice_tracks_first_problem_per_online_cloud_session() {
      let mut view=json!({"games":[{"id":"game","title":"Fixture title"}],"gameOperation":{"kind":"launch","cloudSession":true,"offline":false,"gameId":"game","id":"first","status":"running"}});
@@ -91,7 +163,7 @@ pub(crate) fn updates_due(snapshot:&Json,now:chrono::DateTime<chrono::Utc>)->boo
      view["gameOperation"]["id"]="second".into();assert!(observe(&view).is_some());
      assert_eq!(State::default().items(&Json::from_value(&view)).iter().filter(|item|item.kind=="cloud").count(),1);
  }
- #[test]fn automatic_update_check_waits_for_idle_signed_in_stale_installed_game(){let base=serde_json::json!({"settings":{"firstRunCompleted":true},"auth":{"stored":true,"username":"fixture-store"},"credentialStore":{"provider":"portable"},"connectivity":{"state":"online"},"games":[{"id":"g","path":"/inert","installState":"ready","storeId":"9NJDD0JGPP2Q","installedVersion":"1.0.0.0"}],"downloads":[]});let now=chrono::Utc::now();assert!(updates_due(&Json::from_value(&base),now));let mut busy=base.clone();busy["downloads"]=json!([{"status":"paused"}]);assert!(!updates_due(&Json::from_value(&busy),now));let mut fresh=base.clone();fresh["gameUpdates"]=json!({"g":{"checkedAt":now.to_rfc3339()}});assert!(!updates_due(&Json::from_value(&fresh),now));let mut signed_out=base;signed_out["auth"]["stored"]=false.into();assert!(!updates_due(&Json::from_value(&signed_out),now));}
+ #[test]fn automatic_update_check_waits_for_idle_signed_in_stale_installed_game(){let base=serde_json::json!({"settings":{"firstRunCompleted":true},"auth":{"stored":true,"username":"fixture-store"},"credentialStore":{"provider":"portable"},"connectivity":{"state":"online"},"games":[{"id":"g","path":"/inert","installState":"ready","storeId":"9NJDD0JGPP2Q","installedVersion":"1.0.0.0"}],"downloads":[]});let now=chrono::Utc::now();assert!(updates_due(&Json::from_value(&base),now));let mut busy=base.clone();busy["downloads"]=json!([{"status":"paused"}]);assert!(!updates_due(&Json::from_value(&busy),now));let mut fresh=base.clone();fresh["gameUpdates"]=json!({"g":{"checkedAt":now.to_rfc3339(),"path":"/inert","installedVersion":"1.0.0.0"}});assert!(!updates_due(&Json::from_value(&fresh),now));let mut signed_out=base;signed_out["auth"]["stored"]=false.into();assert!(!updates_due(&Json::from_value(&signed_out),now));}
  #[test]fn exact_message_and_update_keys_no_ownership_or_availability_inference(){let snapshot=Json::from_value(&json!({"auth":{"player":"fixture"},"games":[{"id":"g","title":"Game","path":"/not-executed"}],"gameUpdates":{"g":{"available":true,"latestVersion":"2"}}}));let mut state=State::default();state.sync(&snapshot);state.inbox=Some(Json::from_value(&json!([{"type":"OneToOne","participants":["123"],"unread":true,"lastMessage":{"id":"one"},"gamertag":"Peer"},{"type":"Group","participants":["123"],"unread":true,"lastMessage":{"id":"ignored"}}])));let rows=state.items(&snapshot);assert_eq!(rows.len(),2);state.remember([rows[1].key.clone()]);assert!(!state.items(&snapshot)[1].unread);assert!(state.items(&snapshot)[0].unread);state.viewed("123",&Json::from_value(&json!([{"id":"one"}])));assert!(!state.items(&snapshot)[0].unread);assert_ne!(message_key("123","one"),message_key("123","two"));state.sync(&Json::from_value(&json!({"auth":{"player":"other"}})));assert!(state.inbox.is_none());assert!(state.reads.is_empty());}
  #[test]fn stale_response_never_consumes_a_new_owner_request(){let mut state=State{scope:Some("new".into()),inbox_request:Some(("new-request".into(),"new".into())),..State::default()};assert!(!state.accept("old-request",true));assert!(state.inbox_request.is_some());assert!(state.accept("new-request",true));assert!(state.inbox_request.is_none());}
  #[test]fn account_local_read_state_round_trips_in_private_test_root(){let root=std::env::var_os("NEXUS_NOTIFICATION_TEST_ROOT").map(PathBuf::from).unwrap_or_else(||PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("private/notification-read-proof").join(format!("{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos())));eprintln!("[notification-read-proof] {}",root.display());let snapshot=Json::from_value(&json!({"auth":{"player":"read-proof-a"}}));let mut s=State{storage:Some(std::path::PathBuf::from(&root)),..State::default()};s.sync(&snapshot);s.remember(["read-proof-key".into()]);let mut loaded=State{storage:Some(root.into()),..State::default()};loaded.sync(&snapshot);assert!(loaded.reads.contains(&"read-proof-key".into()));loaded.sync(&Json::from_value(&json!({"auth":{"player":"read-proof-b"}})));assert!(loaded.reads.is_empty());}

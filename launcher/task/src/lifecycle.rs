@@ -60,7 +60,7 @@ pub enum Event {
     CloseRequested,
     /// The companion answered the internal `shutdown` request.
     ShutdownAnswered,
-    /// A live Core refused Quit until the cloud warning is reviewed.
+    /// A live Core refused Quit until a warning is reviewed.
     ShutdownNeedsReview,
     /// Child stdout closed (EOF) or a protocol fault ended the channel.
     ChannelEnded,
@@ -210,9 +210,10 @@ impl Lifecycle {
     }
 
     /// Requests `shutdown` once (the wire makes it idempotent).
-    pub fn request_shutdown(&mut self, wire: &Wire) {
+    pub fn request_shutdown(&mut self, wire: &Wire) { self.request_shutdown_for_download(wire,None); }
+    pub fn request_shutdown_for_download(&mut self, wire:&Wire, download:Option<&str>) {
         self.apply(Event::CloseRequested);
-        wire.request_shutdown();
+        if download.is_some(){wire.request_shutdown_for_download(download);}else{wire.request_shutdown();}
     }
 
     /// An internal `shutdown` answer. Only this event advances the pending

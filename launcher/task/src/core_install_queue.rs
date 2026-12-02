@@ -261,6 +261,13 @@ impl Queue {
             let _ = c.try_send(Control::Drain);
         }
     }
+
+    /// The window/channel has already gone away. Keep the control sender alive
+    /// until the installer has settled, rather than dropping it mid-transfer.
+    pub(crate) fn settle_after_host_exit(mut self) {
+        if let Some(send)=&self.send {let _=send.send(Control::Drain);}
+        if let Some(worker)=self.worker.take(){let _=worker.join();}
+    }
 }
 impl Drop for Queue {
     fn drop(&mut self) {

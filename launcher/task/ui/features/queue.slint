@@ -6,9 +6,9 @@ import { PadScrollHook, PadScrollLayer } from "../primitives.slint";
 
 import { ScrollView } from "std-widgets.slint";
 import { Tokens } from "../tokens.slint";
-import { SecondaryButton, Ring, Kind, Focus, Spinner, ProgressBar } from "../primitives.slint";
+import { PrimaryButton, SecondaryButton, Ring, Kind, Focus, Spinner, ProgressBar } from "../primitives.slint";
 import { GameArt } from "../components.slint";
-import { DownloadRow } from "../models.slint";
+import { DownloadRow, GameUpdateRow } from "../models.slint";
 import { Tooltip } from "overlays.slint";
 
 export component DownloadItem inherits Rectangle {
@@ -238,6 +238,28 @@ export component DownloadItem inherits Rectangle {
     }
 }
 
+component QueueTab inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> selected;
+    in property <int> focus-id;
+    callback activated;
+    width: max(124px, wording.preferred-width + 49px);
+    height: 44px;
+    border-radius: 6px;
+    background: hit.has-hover ? Tokens.secondary-hover : transparent;
+    accessible-role: tab;
+    accessible-label: root.label;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.selected;
+    accessible-action-default => { root.activated(); }
+    Image { x: 13px; y: 13px; width: 16px; height: 16px; source: root.icon; colorize: root.selected ? Tokens.green : Tokens.muted; }
+    wording := Text { x: 37px; width: parent.width - 44px; height: parent.height; vertical-alignment: center; text: root.label; color: root.selected ? Tokens.text : Tokens.muted; font-size: 13px; font-weight: 650; }
+    if root.selected: Rectangle { x: 9px; y: parent.height - 2px; width: parent.width - 18px; height: 2px; border-radius: 1px; background: Tokens.green; }
+    Ring { id: root.focus-id; radius: 6px; }
+    hit := TouchArea { clicked => { Focus.request(root.focus-id, Kind.Button); root.activated(); } }
+}
+
 export component QueuePage inherits Rectangle {
     in property <string> title;
     in property <string> clear-finished;
@@ -247,6 +269,12 @@ export component QueuePage inherits Rectangle {
     in property <string> empty-title;
     in property <string> empty-detail;
     in property <[DownloadRow]> rows;
+    in property <[GameUpdateRow]> update-rows;
+    in property <bool> updates-view;
+    in property <string> downloads-label;
+    in property <string> updates-label;
+    callback tab(string);
+    callback update(string);
     in property <int> columns: 1;
     in property <bool> narrow: false;
     callback clear-clicked;
@@ -288,9 +316,17 @@ export component QueuePage inherits Rectangle {
                     clicked => { root.clear-clicked(); }
                 }
             }
-            Rectangle { height: 17px; }
             Rectangle {
-                visible: root.progress-note != "";
+                height: 45px;
+                Rectangle { y: parent.height - 1px; width: parent.width; height: 1px; background: Tokens.line; }
+                HorizontalLayout {
+                    height: 44px; spacing: 6px; alignment: start;
+                    QueueTab { label: root.downloads-label; icon: @image-url("../../../assets/icons/download.svg"); selected: !root.updates-view; focus-id: 5097; activated => { root.tab("downloads"); } }
+                    QueueTab { label: root.updates-label; icon: @image-url("../../../assets/icons/refresh-cw.svg"); selected: root.updates-view; focus-id: 5098; activated => { root.tab("updates"); } }
+                }
+            }
+            Rectangle { height: 16px; }
+            if root.progress-note != "": Rectangle {
                 horizontal-stretch: 1.0;
                 height: 40px;
                 background: #e3bd6914;
@@ -299,7 +335,7 @@ export component QueuePage inherits Rectangle {
                 border-radius: 4px;
                 Text { x: 12px; width: parent.width - 24px; y: (parent.height - self.preferred-height) / 2; text: root.progress-note; color: Tokens.amber; font-size: 12px; wrap: word-wrap; }
             }
-            if root.rows.length == 0: Rectangle {
+            if root.rows.length == 0 && root.update-rows.length == 0: Rectangle {
                 horizontal-stretch: 1.0;
                 height: 390px;
                 background: transparent;
@@ -321,6 +357,26 @@ export component QueuePage inherits Rectangle {
             }
             VerticalLayout {
                 spacing: 9px;
+                for update in root.update-rows: Rectangle {
+                    height: 86px; border-radius: 8px; background: Tokens.surface;
+                    border-width: 1px; border-color: Tokens.line;
+                    Rectangle {
+                        x: 12px; y: 11px; width: 64px; height: 64px; border-radius: 6px; clip: true; background: Tokens.secondary-background;
+                        if update.cover-loaded: Image { source: update.cover; width: parent.width; height: parent.height; image-fit: cover; }
+                        if !update.cover-loaded: Image { source: @image-url("../../../assets/icons/gamepad-2.svg"); width: 26px; height: 26px; colorize: Tokens.muted; }
+                    }
+                    VerticalLayout {
+                        x: 90px; y: (parent.height - self.height) / 2; width: max(0px, button.x - 103px); height: self.preferred-height; spacing: 6px;
+                        Text { text: update.title; color: Tokens.text; font-size: 16px; font-weight: 650; overflow: elide; }
+                        Text { text: update.version; color: Tokens.muted; font-size: 12px; overflow: elide; }
+                    }
+                    button := PrimaryButton {
+                        x: parent.width - self.width - 14px; y: (parent.height - self.height) / 2;
+                        has-icon: true; icon: @image-url("../../../assets/icons/download.svg");
+                        label: update.label; enabled: update.enabled; focus-id: update.focus-id;
+                        clicked => { root.update(update.id); }
+                    }
+                }
                 for row[i] in root.rows : DownloadItem {
                     task: row;
                     pause => { root.pause(row.id); }

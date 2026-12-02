@@ -172,7 +172,7 @@ struct Outbound {
 }
 
 pub struct Wire {
-    to_child: Option<Sender<Vec<u8>>>,
+    to_child: Mutex<Option<Sender<Vec<u8>>>>,
     from_child: Mutex<Receiver<WireMessage>>,
     outbound: Mutex<Outbound>,
     ready: Mutex<Option<Ready>>,
@@ -220,7 +220,7 @@ pub fn spawn_core(profile: &Path) -> Result<(Arc<Wire>, Child), WireError> {
     }
 
     let wire = Arc::new(Wire {
-        to_child: Some(write_tx),
+        to_child: Mutex::new(Some(write_tx)),
         from_child: Mutex::new(rx),
         outbound: Mutex::new(Outbound { next: 1, slots: Vec::new(), queue: VecDeque::new() }),
         ready: Mutex::new(None),
@@ -384,14 +384,14 @@ impl Wire {
     #[cfg(test)]
     pub fn detached_for_tests() -> Arc<Wire> { Self::detached(false) }
     #[cfg(test)]
-    pub fn capturing_for_tests()->(Arc<Wire>,mpsc::Receiver<Vec<u8>>){let(tx,rx)=mpsc::channel();let mut wire=Self::detached(false);Arc::get_mut(&mut wire).unwrap().to_child=Some(tx);(wire,rx)}
+    pub fn capturing_for_tests()->(Arc<Wire>,mpsc::Receiver<Vec<u8>>){let(tx,rx)=mpsc::channel();let wire=Self::detached(false);*wire.to_child.lock().unwrap()=Some(tx);(wire,rx)}
 
     pub fn disconnected() -> Arc<Wire> { Self::detached(true) }
 
     fn detached(closed: bool) -> Arc<Wire> {
         let (_message_tx, message_rx) = mpsc::channel::<WireMessage>();
         Arc::new(Wire {
-            to_child: None,
+            to_child: Mutex::new(None),
             from_child: Mutex::new(message_rx),
             outbound: Mutex::new(Outbound { next: 1, slots: Vec::new(), queue: VecDeque::new() }),
             ready: Mutex::new(None),
@@ -429,13 +429,19 @@ impl Wire {
         self.outbound.lock().unwrap().slots.clear();
     }
 
+    pub fn close_input_after_window_exit(&self) {
+        self.mark_closed();
+        self.to_child.lock().unwrap().take();
+    }
+
     /// Sends one request frame (already carrying `id`, `window`, `method`,
     /// `args`). The outbound slot is released by `complete_request`.
     pub fn write_frame(&self, value: &Value) -> Result<(), WireError> {
         if self.is_closed() {
             return Err(WireError::Closed);
         }
-        let Some(sender) = self.to_child.as_ref() else {
+        let input=self.to_child.lock().unwrap();
+        let Some(sender) = input.as_ref() else {
             return Err(WireError::Closed);
         };
         let frame = encode_frame(value, STREAM_LIMIT)?;
@@ -484,16 +490,18 @@ impl Wire {
     /// Sends the internal `shutdown` request exactly once. The caller keeps the
     /// child and event loop alive until the companion answers and closes; this
     /// function never sleeps, never kills and never marks the channel closed.
-    /// Only the host's matching CLOUD_SAVE_WARNING refusal permits another
-    /// explicit Quit. This is not an automatic shutdown retry.
+    /// Only the host's matching warning refusal permits another explicit Quit.
+    /// This is not an automatic shutdown retry.
     pub fn allow_shutdown_retry_after_warning(&self){self.shutdown_sent.store(false,std::sync::atomic::Ordering::SeqCst);}
-    pub fn request_shutdown(&self) {
+    pub fn request_shutdown(&self) { self.request_shutdown_for_download(None); }
+    pub fn request_shutdown_for_download(&self, download:Option<&str>) {
         if self.shutdown_sent.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
+        let args=download.map(|id|vec![id]).unwrap_or_default();
         let _ = self.write_frame(&json!({
             "v": VERSION, "kind": "request", "id": "shutdown",
-            "window": "main", "method": "shutdown", "args": [],
+            "window": "main", "method": "shutdown", "args": args,
         }));
     }
 

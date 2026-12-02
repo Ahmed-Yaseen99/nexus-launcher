@@ -8,7 +8,17 @@ use std::{
     os::unix::fs::MetadataExt,
     path::Path,
 };
-pub(crate) const KEYS: &[&str] = &["interfaceLanguage", "closeToTray", "runtimeRoot", "parallelDownloads", "verboseLogs", crate::shader_cache::KEY, crate::core_download_limit::KEY];
+pub(crate) const AUTO_STEAM: &str = "autoAddGamesToSteam";
+/// Opt-in automatic installed-game updates. Default false: without an explicit
+/// opt-in nothing is queued and automatic checks stay read-only.
+pub(crate) const AUTO_GAME_UPDATES: &str = "autoUpdateGames";
+pub(crate) const KEYS: &[&str] = &["interfaceLanguage", "closeToTray", "runtimeRoot", "parallelDownloads", "verboseLogs", AUTO_STEAM, AUTO_GAME_UPDATES, crate::shader_cache::KEY, crate::core_download_limit::KEY];
+
+/// Only an explicit stored `true` opts in. A missing, null or malformed value
+/// means false, so an unreadable preference can never start a download.
+pub(crate) fn auto_game_updates(settings: &Value) -> bool {
+    settings[AUTO_GAME_UPDATES].as_bool() == Some(true)
+}
 
 pub(crate) fn valid_parallel_downloads(value: i64) -> bool { (1..=16).contains(&value) }
 
@@ -35,7 +45,7 @@ pub(crate) fn update(profile: &Path, patch: &Value) -> io::Result<()> {
                     return Err(invalid("Choose a supported interface language"));
                 }
             }
-            "closeToTray" | "verboseLogs" if value.is_boolean() => (),
+            "closeToTray" | "verboseLogs" | AUTO_STEAM | AUTO_GAME_UPDATES if value.is_boolean() => (),
             "parallelDownloads" => {
                 if !value.as_i64().is_some_and(valid_parallel_downloads) {
                     return Err(invalid("Choose a whole number from 1 to 16 for parallel streams"));

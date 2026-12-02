@@ -213,7 +213,7 @@ fn never_mark_complete_if_backend_leaves_barrier_or_destination_differs() {
     assert!(checked_game(&f.profile, &f.dir, f.uid, &wrong).is_err());
     assert_eq!(f.find()["status"], "paused");
     assert!(
-        capture_target(&f.profile, f.game["id"].as_str().unwrap(), "update-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        capture_target(&f.profile, f.game["id"].as_str().unwrap(), "update-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", None)
             .err()
             .unwrap()
             .to_string()

@@ -203,6 +203,7 @@ pub struct Controller {
     images: crate::images::Artwork,
     // Live local state that outlives a page switch (source keeps App mounted).
     pub page: String,
+    pub(crate) queue_updates: bool,
     pub search: String,
     pub submitted_search: String,
     pub search_open: bool,
@@ -708,6 +709,7 @@ impl Controller {
             requested_snapshot: false,
             images: crate::images::Artwork::new(),
             page: "home".to_string(),
+            queue_updates: false,
             search: String::new(),
             submitted_search: String::new(),
             search_open: false,
@@ -1827,8 +1829,15 @@ impl Controller {
         }
         if matches!(method.as_str(), "check-game-updates" | "stop-game-update-check") {
             if label=="background-game-updates" {
-                if !ok || result["preempted"]==true {
-                    self.notifications.next_updates=Some(std::time::Instant::now()+std::time::Duration::from_secs(10));
+                let retry = if !ok || result["cancelled"]==true || result["preempted"]==true {
+                    Some(10)
+                } else if !crate::notifications::stale_updates(&self.snapshot, chrono::Utc::now()).is_empty() {
+                    // The preceding snapshot suppresses soft background failures.
+                    // Retry stale eligible games later, not every UI tick.
+                    Some(60)
+                } else { None };
+                if let Some(seconds)=retry {
+                    self.notifications.next_updates=Some(std::time::Instant::now()+std::time::Duration::from_secs(seconds));
                 }
                 self.paint(ui);
                 return;
@@ -1921,7 +1930,7 @@ impl Controller {
                 let message = error.and_then(|data| data.get("message")).and_then(Value::as_str).unwrap_or("The game update failed.");
                 self.toast(ui, "error", &self.lang.text(message));
             } else if result.get("status").and_then(Value::as_str) == Some("queued") {
-                self.navigate_live(ui, wire, "downloads");
+                self.queue_updates=true;self.navigate_live(ui, wire, "downloads");
             } else if result.get("status").and_then(Value::as_str) == Some("complete") {
                 self.toast(ui, "info", &self.lang.text("Game update complete."));
             } else {
@@ -2759,6 +2768,12 @@ impl Controller {
     pub fn event(&mut self, ui: &App, name: &str, data: &Value, _seq: u64) {
         match name {
             "snapshot" => self.apply_snapshot(ui, data),
+            crate::core_steam::AUTO_EVENT=>{
+                let (Some(title),Some(confirmed))=(data["title"].as_str().filter(|s|!s.trim().is_empty()&&s.len()<=1024&&!s.chars().any(char::is_control)),data["confirmed"].as_bool())else{return;};
+                let detail=if confirmed{self.lang.text_cs("Shortcut confirmed in Steam.","Zástupce ve Steamu je připravený.")}else{self.lang.text_cs("Steam did not confirm the shortcut. You can try Add to Steam from the game menu.","Steam zástupce nepotvrdil. Zkus Přidat do Steamu z nabídky hry.")};
+                self.toast(ui,if confirmed{"success"}else{"error"},&format!("{title}: {detail}"));
+                let _=crate::platform::notify_desktop(title,&detail);
+            },
             _ => {
                 // Other pushes (keyring-state, operation-log, ...) are routed to
                 // their surfaces as those pages are wired.
@@ -3202,6 +3217,15 @@ impl Controller {
                 self.paint(ui);
             }
             "detail-play" if ready => self.detail_play(ui, wire),
+            "detail-update" if ready && self.detail.open && self.detail.kind=="game" => {
+                let game=self.detail.id.clone();self.open_game_update(ui,wire,&game);
+            }
+            "queue-tab" if self.page=="downloads" && !self.detail.open && matches!(target,"downloads"|"updates") => {
+                self.queue_updates = target=="updates";self.paint(ui);
+            }
+            "queue-update" if ready && self.page=="downloads" && !self.detail.open && self.queue_updates => {
+                self.open_game_update(ui,wire,target);
+            }
             "detail-store-page" => self.detail_store_page(ui, wire),
             "content-open" => self.content_open(ui, wire, target),
             "content-close" => {
@@ -3315,6 +3339,17 @@ impl Controller {
 
             "dialog-cancel" if self.dialog.as_ref().is_some_and(|d|d.kind=="runtime-import-running")=>self.cancel_runtime_import(ui,wire),
             "add-launcher-to-steam" if ready&&self.launcher_steam_available()=>self.open_steam(ui,wire,None),
+            "settings-auto-steam" | "settings-auto-update" if ready&&self.page=="settings"&&matches!(value,"true"|"false")=>{
+                let (key,label)=if action=="settings-auto-steam"{(crate::core_settings::AUTO_STEAM,"save-auto-steam")}else{
+                    if !self.implemented("update-installed-game"){return;}
+                    (crate::core_settings::AUTO_GAME_UPDATES,"save-auto-update")
+                };
+                if self.supports_setting(key)&&!self.pending.values().any(|m|m=="update-settings") {
+                    if let Err(reason)=self.send(ui,wire,"update-settings",vec![json!({(key): value=="true"})],label){
+                        self.toast(ui,"error",&self.lang.text(&reason));
+                    }
+                }
+            }
 
             "dialog-cancel" if self.dialog.as_ref().is_some_and(|dialog|dialog.kind=="vc-running") => self.cancel_vc(ui,wire),
             "dialog-cancel" if self.dialog.as_ref().is_some_and(|d|d.kind=="save-import-preview") => {
@@ -4364,6 +4399,26 @@ impl Controller {
         if self.detail.back_to == "library" {
             self.library_product(&self.detail.product_id).is_some_and(|row|row.text("access")==Some("bundle"))
         } else { self.bundle_install_available(&self.detail.product_id) }
+    }
+
+    pub(crate) fn game_update_button(&self, id: &str) -> Option<MenuItemSpec> {
+        self.game_menu_items(id).into_iter().find(|item| matches!(item.action.as_str(),"apply-game-update"|"update-downloads"|"preview-update"))
+    }
+
+    fn open_game_update(&mut self, ui:&App, wire:&Wire, id:&str) {
+        if self.dialog.is_some() || self.picker.is_some() || !self.companion_note.is_empty() { return; }
+        let Some(button)=self.game_update_button(id).filter(|item|item.enabled) else{return;};
+        match button.action.as_str() {
+            "apply-game-update" => {
+                if let Err(reason)=self.send(ui,wire,"update-installed-game",vec![json!(id)],"update-installed-game") {
+                    self.toast(ui,"error",&self.lang.text(&reason));
+                }
+                self.paint(ui);
+            }
+            "update-downloads" => { self.queue_updates=true; self.navigate_live(ui,wire,"downloads"); }
+            "preview-update" => self.preview_game_update(ui,wire,id),
+            _=>(),
+        }
     }
 
     fn game_menu_items(&self, id: &str) -> Vec<MenuItemSpec> {
@@ -5615,14 +5670,7 @@ impl Controller {
         match item.action.as_str() {
             "check-update" => self.check_game_updates(ui, wire, Some(&game_id)),
             "preview-update" => self.preview_game_update(ui, wire, &game_id),
-            "update-downloads" => self.navigate_live(ui, wire, "downloads"),
-            "apply-game-update" => {
-                self.dialog = Some(DialogState {
-                    kind: "installed-update".into(), target: game_id, title: self.lang.text("Game update"),
-                    detail: self.lang.t("ui.xodus_may_replace_changed_game_files_in_place_do_499b40f"),
-                    cancel: self.lang.t("ui.cancel_19766ed"), confirm: Some(self.lang.t("ui.update_game_60a47ea")), danger: None, busy: false,
-                });
-            }
+            "update-downloads" | "apply-game-update" => self.open_game_update(ui,wire,&game_id),
             "browse" => self.request_folder(ui, wire, &game_id, false),
             "applications" | "desktop"=>{
                 if let Err(reason)=self.send(ui,wire,"create-game-shortcut",vec![json!(game_id),json!(item.action)],"game-shortcut"){
@@ -6250,12 +6298,6 @@ impl Controller {
                 }
                 self.paint(ui);
                 return;
-            }
-            "installed-update" if self.implemented("update-installed-game") => {
-                self.dialog = None;
-                if let Err(reason) = self.send(ui, wire, "update-installed-game", vec![json!(dialog.target)], "update-installed-game") {
-                    self.toast(ui, "error", &self.lang.text(&reason));
-                }
             }
             "delete-files-confirm" if self.remove_game_request.is_none() && self.implemented(crate::core::GAME_DELETE_FILES) => {
                 let Some((_,review))=self.remove_delete_review.as_ref().filter(|(id,_)|id==&dialog.target) else {return;};

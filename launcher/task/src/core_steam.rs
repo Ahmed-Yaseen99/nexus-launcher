@@ -18,6 +18,8 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
+pub(crate) const AUTO_EVENT: &str = "auto-steam-shortcut";
+pub(crate) const AUTO_REQUEST: &str = "internal-auto-steam-shortcut";
 pub(crate) const METHODS: &[&str] = &[
     "prepare-steam-shortcut",
     "add-to-steam",
@@ -262,6 +264,11 @@ impl Service {
             worker: Some(worker),
         });
         Ok(())
+    }
+    pub(crate) fn auto_ready(&self) -> bool { !self.busy() && self.prepared.is_none() }
+    pub(crate) fn automatic(&mut self, profile:&Path, game:&str) -> io::Result<()> {
+        if !self.auto_ready(){return Err(invalid("Finish choosing a Steam destination first"));}
+        self.add(profile,AUTO_REQUEST,&[json!(game)])
     }
     pub fn prepare(&mut self, profile: &Path, request: &str, id: Option<&str>) -> io::Result<()> {
         if self.busy() {

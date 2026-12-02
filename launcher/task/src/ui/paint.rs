@@ -1178,6 +1178,9 @@ fn paint_detail(ctrl: &mut Controller, ui: &App) {
         else { t.t("ui.install_569ca49") }.into());
     ui.set_detail_play_enabled(can_stop || ctrl.can_launch_detail() || ctrl.can_install_detail());
     ui.set_detail_play_busy(launch_busy && !can_stop);
+    let update = if installed && !launch_busy {ctrl.game_update_button(&detail.id)} else {None};
+    ui.set_detail_update_enabled(update.as_ref().is_some_and(|item|item.enabled));
+    ui.set_detail_update_label(update.map(|item|if item.action=="apply-game-update"&&item.label==t.t("ui.update_game_60a47ea"){t.text_cs("Update","Aktualizovat")}else{item.label}).unwrap_or_default().into());
     ui.set_detail_manage_visible(installed);
     ui.set_detail_activity_available(ctrl.implemented("game-activity"));
     let (operation_title, operation_phase, operation_tone) = operation
@@ -1470,6 +1473,9 @@ fn paint_queue(ctrl: &mut Controller, ui: &App) {
     ui.set_queue_page_title(t.t("ui.install_queue_128d2c9").into());
     ui.set_queue_clear_finished(t.t("ui.clear_finished_2a16b4f").into());
     let finished = tasks.iter().any(|task| task.terminal());
+    ui.set_queue_updates(ctrl.queue_updates);
+    ui.set_queue_downloads_label(t.text_cs("Downloads","Stahování").into());
+    ui.set_queue_updates_label(t.text_cs("Updates","Aktualizace").into());
     let cleanup_busy = ctrl.queue_cleanup_pending() || !ctrl.companion_note.is_empty()
         || snapshot.flag(crate::core_game_content::INSTALL_ACTIVE) == Some(true)
         || tasks.iter().any(|task| task.cancelling);
@@ -1477,8 +1483,8 @@ fn paint_queue(ctrl: &mut Controller, ui: &App) {
     ui.set_queue_clear_enabled(finished && !cleanup_busy && tasks.iter().all(|task| {
         task.active() || (task.terminal() && !task.control_pending)
     }));
-    ui.set_queue_empty_title(t.t("ui.nothing_in_the_queue_ef2b1ef").into());
-    ui.set_queue_empty_detail(t.t("ui.installations_started_from_store_will_appear_her_a8638da").into());
+    ui.set_queue_empty_title(if ctrl.queue_updates{t.text_cs("No game updates","Žádné aktualizace her")}else{t.t("ui.nothing_in_the_queue_ef2b1ef")}.into());
+    ui.set_queue_empty_detail(if ctrl.queue_updates{t.text_cs("Available updates appear here.","Dostupné aktualizace se zobrazí tady.")}else{t.t("ui.installations_started_from_store_will_appear_her_a8638da")}.into());
     ui.set_queue_progress_note(if !ctrl.implemented("start-install") {
         t.text("Starting new downloads is not available in this build.")
     } else if ctrl.game_delays_installs() && tasks.iter().any(|task|task.status=="queued") {
@@ -1488,7 +1494,28 @@ fn paint_queue(ctrl: &mut Controller, ui: &App) {
     } else { String::new() }.into());
     let mut rows = Vec::new();
     let games = snapshot::games(&snapshot);
+    let updates = if ctrl.queue_updates {
+        games.iter().filter_map(|game| {
+            let version=snapshot.child("gameUpdates")?.child(&game.id)?;
+            if version.flag("available")!=Some(true)||version.text("error").is_some_and(|e|!e.is_empty())||version.flag("error")==Some(true){return None;}
+            if tasks.iter().any(|task|task.kind.as_deref()==Some("update")&&task.game_id.as_deref()==Some(&game.id)&&task.active()){return None;}
+            let last=version.text("latestVersion").filter(|text|!text.is_empty())?;
+            let version=game.installed_version.as_deref().map_or_else(||last.to_owned(),|old|format!("{old} → {last}"));
+            Some((game,version))
+        }).take(256).enumerate().map(|(i,(game,version))|{
+            let action=ctrl.game_update_button(&game.id);
+            let url=game.art(false).or_else(||game.store_id.as_deref().and_then(|id|ctrl.cached_product_art(id,false))).map(str::to_owned);
+            let cover=ctrl.peek_art(url.as_deref());
+            crate::generated::GameUpdateRow {
+            id:game.id.clone().into(), title:game.title.clone().into(),version:version.into(),
+            label:action.as_ref().filter(|item|item.action=="preview-update").map(|item|item.label.clone()).unwrap_or_else(||t.text_cs("Update","Aktualizovat")).into(),
+            enabled:action.is_some_and(|item|item.enabled), focus_id:22000+i as i32,
+            cover_loaded:cover.is_some(), cover:cover.unwrap_or_default(),
+        }}).collect::<Vec<_>>()
+    }else{Vec::new()};
+    ui.set_queue_update_rows(model(updates));
     for (index, task) in tasks.iter().enumerate() {
+        if (task.kind.as_deref()==Some("update")) != ctrl.queue_updates {continue;}
         let running = task.running();
         let recovering = task.recovered && ctrl.checkpoint_resume_pending(&task.id);
         let paused = task.status == "paused";
@@ -1663,6 +1690,15 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
     ui.set_settings_launcher_steam_label(t.text("Add launcher to Steam").into());
     ui.set_settings_launcher_steam_enabled(ctrl.launcher_steam_available());
     ui.set_settings_launcher_steam_busy(ctrl.steam_shortcut_pending());
+    ui.set_settings_auto_steam_label(t.text_cs("Import installed games to Steam", "Importovat nainstalované hry do Steamu").into());
+    ui.set_settings_auto_steam_help(t.text_cs("Automatically imports games into your Steam Library after you install them in Nexus.", "Po instalaci hry v Nexusu ji automaticky přidá do knihovny Steamu.").into());
+    ui.set_settings_auto_steam_on(snapshot.child("settings").and_then(|s|s.flag(crate::core_settings::AUTO_STEAM))==Some(true));
+    ui.set_settings_auto_steam_enabled(ctrl.supports_setting(crate::core_settings::AUTO_STEAM));
+    let auto_update=crate::core_settings::AUTO_GAME_UPDATES;
+    ui.set_settings_auto_update_label(t.text_cs("Automatically update games", "Automaticky aktualizovat hry").into());
+    ui.set_settings_auto_update_help(t.text_cs("Downloads available updates when Nexus is idle and no game is running.", "Stahuje dostupné aktualizace, když je Nexus nečinný a neběží žádná hra.").into());
+    ui.set_settings_auto_update_on(snapshot.child("settings").and_then(|s|s.flag(auto_update))==Some(true));
+    ui.set_settings_auto_update_enabled(ctrl.supports_setting(auto_update)&&ctrl.implemented("update-installed-game"));
     ui.set_settings_launcher_version(env!("CARGO_PKG_VERSION").into());
     ui.set_settings_launcher_detail(
         snapshot

@@ -291,6 +291,10 @@ impl Waiting {
 
     pub(crate) fn unavailable(&self)->bool {self.unavailable}
 
+    pub(crate) fn has_ready_work(&self)->bool {
+        self.unavailable || self.dispatched.is_some() || self.jobs.iter().any(|job|job.ready)
+    }
+
     fn save(&self,exclude:Option<&str>,extra:Option<&Saved>)->io::Result<()> {
         self.save_with_history(exclude,extra,&self.terminal)
     }
@@ -359,9 +363,14 @@ impl Waiting {
 
     pub(crate) fn enqueue_update(&mut self, profile:&Path, game:&str, configured:&str, account:&str,
                                   active:Option<&Queue>, rows:&[Value])->io::Result<Value> {
+        self.enqueue_bound_update(profile,game,configured,account,active,rows,None)
+    }
+
+    pub(crate) fn enqueue_bound_update(&mut self,profile:&Path,game:&str,configured:&str,account:&str,
+                                       active:Option<&Queue>,rows:&[Value],verified:Option<(&str,&str,&str)>)->io::Result<Value>{
         let market=super::effective_market(configured).ok_or_else(||invalid("Choose a Store market before updating"))?;
         let id=new_id("update")?;
-        let binding=installed_update::capture_target(profile,game,&id)?;
+        let binding=installed_update::capture_target(profile,game,&id,verified)?;
         let product=binding["productId"].as_str().ok_or_else(||invalid("No Store product for this update"))?;
         self.check_slot(product,active,rows)?;
         let request=json!({"kind":"update","productId":product,"selectionMarket":market,"target":binding});

@@ -782,6 +782,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             });
         }
         let weak = ui.as_weak();
+        let close_host=host.clone();
         let delay = options.screenshot_delay_ms;
         let shot = Timer::default();
         shot.start(TimerMode::SingleShot, Duration::from_millis(delay), move || {
@@ -802,15 +803,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         save_snapshot(&ui,&path.with_file_name(format!("{}-after-close.png",path.file_stem().and_then(|s|s.to_str()).unwrap_or("capture"))));
                     }
                 }
+                close_host.request_close(&ui);
             }
-            let _ = slint::quit_event_loop();
         });
         std::mem::forget(shot);
     }
     if let Some(ms) = options.quit_after_ms {
         let quit = Timer::default();
-        quit.start(TimerMode::SingleShot, Duration::from_millis(ms.max(200)), || {
-            let _ = slint::quit_event_loop();
+        let close_host=host.clone();
+        let weak=ui.as_weak();
+        quit.start(TimerMode::SingleShot, Duration::from_millis(ms.max(200)), move || {
+            if let Some(ui)=weak.upgrade(){close_host.request_close(&ui);}
         });
         std::mem::forget(quit);
     }
@@ -827,8 +830,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     ui.show()?;
     let result = slint::run_event_loop_until_quit().map(|()| ());
     host.keyboard.borrow_mut().finish();
-    // Normal close path: request shutdown (once), then exit only after the
-    // companion closed its channel. No kill by timer, no restart.
+    // Any remaining companion must settle after the event loop returns.
+    // Neither a closed pipe nor a timer counts as process settlement.
     host.close_and_wait();
     if let Some(instance)=&instance{instance.stop();}
     drop(instance);
@@ -896,6 +899,7 @@ fn wire_host_callbacks(ui: &App, host: &Rc<Host>) {
                     return;
                 }
                 if !crate::scene_input::intent_allowed(){return;}
+                if action=="dialog-confirm" && host.confirm_download_close(&ui) {return;}
                 host.controller.borrow_mut().intent(&ui, &host.wire, &host.expected_profile, &host.connection.borrow().clone(), &action, &target, &value);
                 #[cfg(debug_assertions)]
                 INSTALL_PROBE.with(|slot| {
@@ -1013,14 +1017,16 @@ fn wire_host_callbacks(ui: &App, host: &Rc<Host>) {
         let host = host.clone();
         let weak = ui.as_weak();
         ui.on_force_exit(move || {
+            let Some(ui)=weak.upgrade() else{return;};
+            // No force action while the companion may still be awaiting explicit
+            // download consent or settling an owned download.
+            if !ui.get_shutdown_pending() || !ui.get_shutdown_can_force(){return;}
             if let Some(force) = host.force_tx.as_ref() {
                 let _ = force.send(crate::lifecycle::ForceCommand::Kill);
             }
             host.lifecycle.borrow_mut().apply(crate::lifecycle::Event::ForceRequested);
-            if let Some(ui) = weak.upgrade() {
-                ui.set_shutdown_pending(false);
-                let _ = ui.hide();
-            }
+            ui.set_shutdown_pending(false);
+            let _ = ui.hide();
             let _ = slint::quit_event_loop();
         });
     }
@@ -1066,6 +1072,43 @@ impl Host {
     }
 
     fn request_close(&self, ui: &App) -> slint::CloseRequestResponse {
+        if self.controller.borrow().dialog.as_ref().is_some_and(|d|d.kind=="quit-active-download") {
+            self.show_launcher(ui);
+            return slint::CloseRequestResponse::KeepWindowShown;
+        }
+        self.request_confirmed_close(ui,None)
+    }
+
+    fn show_download_close_warning(&self,ui:&App,id:&str) {
+        self.close_requested.set(false);
+        self.component_restart.set(false);
+        ui.set_shutdown_pending(false);
+        self.show_launcher(ui);
+        let mut controller=self.controller.borrow_mut();
+        let lang=controller.lang();
+        controller.dialog=Some(crate::controller::DialogState{
+            kind:"quit-active-download".into(),target:id.into(),
+            title:lang.text_cs("Download in progress","Probíhá stahování"),
+            detail:lang.text_cs("A game is still downloading. If you quit, Nexus will wait until the download can be stopped safely.","Hra se stále stahuje. Pokud Nexus ukončíš, počká, až půjde stahování bezpečně ukončit."),
+            cancel:lang.text_cs("Keep downloading","Pokračovat ve stahování"),
+            confirm:Some(lang.text_cs("Quit Nexus","Ukončit Nexus")),danger:None,busy:false,
+        });
+        controller.paint(ui);
+    }
+
+    fn confirm_download_close(&self,ui:&App)->bool {
+        let id={
+            let mut controller=self.controller.borrow_mut();
+            if !controller.dialog.as_ref().is_some_and(|d|d.kind=="quit-active-download"){return false;}
+            let id=controller.dialog.take().unwrap().target;
+            controller.paint(ui);
+            id
+        };
+        self.request_confirmed_close(ui,Some(&id));
+        true
+    }
+
+    fn request_confirmed_close(&self, ui:&App, download:Option<&str>) -> slint::CloseRequestResponse {
         self.close_requested.set(true);
         { let mut controller = self.controller.borrow_mut(); controller.guide_shortcut.stop(); controller.stop_guide(); controller.advance_game_notices(false, true); controller.close_pop_chats(); }
         // Only actual child ownership decides whether settlement is needed.
@@ -1080,9 +1123,10 @@ impl Host {
             let controller = self.controller.borrow();
             ui.set_shutdown_label(controller.lang().text("Waiting for launcher operations to finish…").into());
             ui.set_force_exit_label(controller.lang().text("Force quit launcher").into());
+            ui.set_shutdown_can_force(*self.connection.borrow()!=Connection::Ready);
             ui.set_shutdown_pending(true);
         }
-        self.lifecycle.borrow_mut().request_shutdown(&self.wire);
+        self.lifecycle.borrow_mut().request_shutdown_for_download(&self.wire,download);
         slint::CloseRequestResponse::KeepWindowShown
     }
 
@@ -1162,13 +1206,22 @@ impl Host {
                     // Only the companion's own shutdown answer may advance the
                     // pending shutdown; a snapshot or read reply never does.
                     if id == "shutdown" {
-                        let review=!ok&&error.as_ref().and_then(|value|value.get("code")).and_then(serde_json::Value::as_str)==Some("CLOUD_SAVE_WARNING");
+                        let code=error.as_ref().and_then(|e|e["code"].as_str());
+                        let download=error.as_ref().and_then(|e|e["downloadId"].as_str()).filter(|id|!id.is_empty()&&id.len()<=128&&id.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_')));
+                        if let Some(download)=download.filter(|_|!ok&&code==Some("ACTIVE_DOWNLOAD_CONFIRMATION")) {
+                            if self.lifecycle.borrow_mut().shutdown_needs_review(&self.wire){
+                                self.show_download_close_warning(ui,download);
+                                continue;
+                            }
+                        }
+                        let review=!ok&&code==Some("CLOUD_SAVE_WARNING");
                         if review&&self.lifecycle.borrow_mut().shutdown_needs_review(&self.wire){
                             self.close_requested.set(false);self.hidden_to_tray.set(false);ui.set_shutdown_pending(false);let _=ui.show();
                             ui.invoke_intent("cloud-warning-open".into(),"".into(),"".into());
                             continue;
                         }
                         self.lifecycle.borrow_mut().shutdown_answered();
+                        ui.set_shutdown_can_force(true);
                         if !ok {
                             let reason = error.as_ref().and_then(|value| value.get("message"))
                                 .and_then(serde_json::Value::as_str).unwrap_or("Launcher shutdown is not complete.");
@@ -1208,6 +1261,7 @@ impl Host {
                     // mark the transport dead and WAIT for the real process exit.
                     self.wire.mark_closed();
                     self.lifecycle.borrow_mut().apply(crate::lifecycle::Event::ChannelEnded);
+                    ui.set_shutdown_can_force(true);
                     self.set_connection(ui, Connection::Closed);
                     self.controller.borrow_mut().companion_closed(ui, &problem);
                 }
@@ -1218,6 +1272,7 @@ impl Host {
                     // wait for the OS exit.
                     self.wire.mark_closed();
                     self.lifecycle.borrow_mut().apply(crate::lifecycle::Event::ChannelEnded);
+                    ui.set_shutdown_can_force(true);
                     self.set_connection(ui, Connection::Closed);
                     let _ = self.started;
                     self.controller.borrow_mut().companion_closed(ui, "");
@@ -1420,17 +1475,14 @@ impl Host {
         }
     }
 
-    /// Ownership-aware close: request `shutdown` once, then wait for the child to
-    /// close its stdout or exit on its own. There is no fixed deadline that
-    /// kills admitted work; if the companion is already gone this returns
-    /// immediately.
+    /// Normal quit already used the consent flow. If the event loop returns
+    /// unexpectedly, close the pipe so Core can settle owned work without a UI.
+    /// Never auto-confirm the current download or kill on a timer.
     fn close_and_wait(&self) {
-        // A normal close path always requests shutdown (the wire method is
-        // idempotent, so a prior close request is not resent).
-        self.lifecycle.borrow_mut().request_shutdown(&self.wire);
         if !self.has_child.get() {
             return;
         }
+        self.wire.close_input_after_window_exit();
         // The cached OS exit record is the single truth: if the tick already
         // observed the exit there is nothing left to wait for.
         if let Some(record) = self.lifecycle.borrow().exit() {
@@ -1521,7 +1573,20 @@ mod tray_tests {
         assert!(requests.try_recv().is_err());
         host.apply_tray_intent(&ui, TrayIntent::Quit);
         assert!(ui.get_shutdown_pending() && host.close_requested.get() && host.has_child.get());
-        assert_eq!(next()["method"], "shutdown");
+        let request=next();
+        assert_eq!(request["method"], "shutdown");
+        assert_eq!(request["args"],serde_json::json!([]));
+        assert!(!ui.get_shutdown_can_force());
+        assert!(host.lifecycle.borrow_mut().shutdown_needs_review(&host.wire));
+        host.show_download_close_warning(&ui,"test-download");
+        assert!(ui.get_dialog_open() && !host.close_requested.get());
+        host.apply_tray_intent(&ui,TrayIntent::Quit);
+        assert!(requests.try_recv().is_err(),"A second Quit isn't confirmation");
+        assert!(host.confirm_download_close(&ui));
+        let request=next();
+        assert_eq!(request["method"], "shutdown");
+        assert_eq!(request["args"],serde_json::json!(["test-download"]));
+        assert!(host.close_requested.get() && !ui.get_shutdown_can_force());
         host.apply_tray_intent(&ui, TrayIntent::Open(TrayPage::Home));
         assert_eq!(ui.get_page(), "settings");
         assert!(requests.try_recv().is_err());

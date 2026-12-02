@@ -15,7 +15,7 @@ import { ContextMenu, DialogShell, SelectPicker, Tooltip } from "features/overla
 import { QueuePage } from "features/queue.slint";
 import { GameSettingsDialog, LaunchToolFields } from "features/game-settings.slint";
 import { SettingsPage } from "features/settings.slint";
-import { QueuePreviewRow, DownloadRow, FactRow, TagRow, GalleryThumb, AchievementRow, RuntimeFamilyRow, LibraryLocationRow } from "models.slint";
+import { QueuePreviewRow, DownloadRow, GameUpdateRow, FactRow, TagRow, GalleryThumb, AchievementRow, RuntimeFamilyRow, LibraryLocationRow } from "models.slint";
 import { GameDetailPage, GalleryLightbox, AchievementsDialog } from "features/detail.slint";
 import { FirstRunWizard } from "features/wizard.slint";
 import { ContentDialog } from "features/content.slint";
@@ -241,6 +241,10 @@ export component App inherits Window {
     in property <string> queue-empty-title;
     in property <string> queue-empty-detail;
     in property <[DownloadRow]> queue-rows;
+    in property <[GameUpdateRow]> queue-update-rows;
+    in property <bool> queue-updates;
+    in property <string> queue-downloads-label;
+    in property <string> queue-updates-label;
 
     // Settings page.
     in property <string> settings-title;
@@ -258,6 +262,14 @@ export component App inherits Window {
     in property <string> settings-launcher-steam-label;
     in property <bool> settings-launcher-steam-enabled: false;
     in property <bool> settings-launcher-steam-busy: false;
+    in property <bool> settings-auto-steam-on;
+    in property <bool> settings-auto-steam-enabled;
+    in property <string> settings-auto-steam-label;
+    in property <string> settings-auto-steam-help;
+    in property <bool> settings-auto-update-on;
+    in property <bool> settings-auto-update-enabled;
+    in property <string> settings-auto-update-label;
+    in property <string> settings-auto-update-help;
     in property <string> settings-account-title;
     in property <string> settings-account-subtitle;
     in property <string> settings-account-login-label;
@@ -459,6 +471,8 @@ export component App inherits Window {
     in property <bool> detail-play-visible: false;
     in property <bool> detail-play-enabled: false;
     in property <bool> detail-play-busy: false;
+    in property <string> detail-update-label;
+    in property <bool> detail-update-enabled;
     in property <string> detail-store-label;
     in property <bool> detail-store-enabled: false;
     in property <string> detail-manage-label;
@@ -781,6 +795,7 @@ export component App inherits Window {
     // window close is deferred and this cleanup surface is shown; the app exits
     // when the companion closes its channel (force-exit is explicit only).
     in property <bool> shutdown-pending: false;
+    in property <bool> shutdown-can-force: false;
     // One explicit controller text-entry session (Steam keyboard owner).
     in property <bool> text-entry-active: false;
     in property <string> shutdown-label;
@@ -1081,6 +1096,11 @@ export component App inherits Window {
                     empty-title: root.queue-empty-title;
                     empty-detail: root.queue-empty-detail;
                     rows: root.queue-rows;
+                    update-rows: root.queue-update-rows;
+                    updates-view: root.queue-updates;
+                    downloads-label: root.queue-downloads-label; updates-label: root.queue-updates-label;
+                    tab(key) => { root.intent("queue-tab", key, ""); }
+                    update(id) => { root.intent("queue-update", id, ""); }
                     clear-clicked => { root.intent("queue-clear", "", ""); }
                     pause(id) => { root.intent("queue-pause", id, ""); }
                     cancel(id) => { root.intent("queue-cancel", id, ""); }
@@ -1111,6 +1131,8 @@ export component App inherits Window {
                     play-visible: root.detail-play-visible;
                     play-enabled: root.detail-play-enabled;
                     play-busy: root.detail-play-busy;
+                    update-label: root.detail-update-label; update-enabled: root.detail-update-enabled;
+                    update-clicked => { root.intent("detail-update", "", ""); }
                     store-label: root.detail-store-label;
                     store-enabled: root.detail-store-enabled;
                     manage-label: root.detail-manage-label;
@@ -1213,6 +1235,12 @@ export component App inherits Window {
                     launcher-steam-label: root.settings-launcher-steam-label;
                     launcher-steam-enabled: root.settings-launcher-steam-enabled;
                     launcher-steam-busy: root.settings-launcher-steam-busy;
+                     auto-steam-on: root.settings-auto-steam-on; auto-steam-enabled: root.settings-auto-steam-enabled;
+                     auto-steam-label: root.settings-auto-steam-label; auto-steam-help: root.settings-auto-steam-help;
+                     auto-steam-toggled(value) => { root.intent("settings-auto-steam", "", value ? "true" : "false"); }
+                     auto-update-on: root.settings-auto-update-on; auto-update-enabled: root.settings-auto-update-enabled;
+                     auto-update-label: root.settings-auto-update-label; auto-update-help: root.settings-auto-update-help;
+                     auto-update-toggled(value) => { root.intent("settings-auto-update", "", value ? "true" : "false"); }
                     account-title: root.settings-account-title;
                     account-subtitle: root.settings-account-subtitle;
                     account-status: root.settings-account-status;
@@ -2054,7 +2082,7 @@ export component App inherits Window {
                 Text { text: root.shutdown-label; color: Tokens.text; font-size: 14px; horizontal-alignment: center; wrap: word-wrap; }
                 HorizontalLayout {
                     alignment: center;
-                    SecondaryButton { label: root.force-exit-label; focus-id: 9100; clicked => { root.force-exit(); } }
+                    if root.shutdown-can-force: SecondaryButton { label: root.force-exit-label; focus-id: 9100; clicked => { root.force-exit(); } }
                 }
             }
         }

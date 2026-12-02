@@ -2511,8 +2511,9 @@ fn settings_have_a_scoped_backend_update_and_no_saved_data_import() {
     let mut pixels=vec![Rgb8Pixel::default();1440*1100];
     for _ in 0..8 {clock.set(clock.get()+Duration::from_millis(40));slint::platform::update_timers_and_animations();window.draw_if_needed(|r|{r.render(&mut pixels,1440);});}
     assert_eq!(ui.get_settings_launcher_version(),"0.6.0");
+    assert_eq!(ui.get_settings_auto_steam_label(),"Import installed games to Steam");
     let positions=hits.borrow();
-    assert!(positions[&6110] < positions[&6120]);
+    assert!(positions[&6120] < positions[&6124] && positions[&6124] < positions[&6123] && positions[&6123] < positions[&6110]);
     assert!(positions.contains_key(&6158));
     assert_eq!(positions[&6140],positions[&6148]);
     assert_eq!(positions[&6140],positions[&6159]);
@@ -2538,6 +2539,46 @@ fn settings_have_a_scoped_backend_update_and_no_saved_data_import() {
     c.intent(&ui,&wire,"fixture",ready,"runtime-folder-open","/not-a-trusted-argument","");
     let folder:serde_json::Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
     assert_eq!(folder["method"],"runtime-folder");assert_eq!(folder["args"],json!([]));
+    assert!(!ui.get_settings_auto_update_on());
+    c.intent(&ui,&wire,"fixture",ready,"settings-auto-update","","true");
+    let update:serde_json::Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+    assert_eq!(update["method"],"update-settings");assert_eq!(update["args"],json!([{"autoUpdateGames":true}]));
+}
+
+#[test]
+fn launcher_polish_queue_updates_immediately_and_steam_switch_keeps_its_scope() {
+    use serde_json::{json,Value};
+    use slint::Model;
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(ScenePlatform{window:window.clone(),clock:Rc::new(Cell::new(Duration::ZERO))})).unwrap();
+    let ui=crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(1440,940));
+    let mut c=Controller::new(crate::i18n::Lang::new("en"));
+    c.implemented.extend(["update-installed-game","update-settings"].map(str::to_owned));
+    c.page="downloads".into();
+    c.apply_snapshot(&ui,&json!({"settings":{"firstRunCompleted":true},"editableSettings":["autoAddGamesToSteam"],"auth":{"stored":true,"username":"fixture"},
+        "games":[{"id":"game","title":"One","installState":"ready","storeId":"9NBLGGH4R315","installedVersion":"1.0.0.0"}],
+        "gameUpdates":{"game":{"available":true,"latestVersion":"2.0.0.0"}},"downloads":[{"id":"install","kind":"install","status":"queued"},{"id":"patch","gameId":"other","kind":"update","status":"paused"}]}));
+    let (wire,frames)=crate::wire::Wire::capturing_for_tests();
+    let ready=&crate::domain::connection::Connection::Ready;
+    assert_eq!(ui.get_queue_rows().iter().map(|r|r.id.to_string()).collect::<Vec<_>>(),["install"]);
+    c.intent(&ui,&wire,"fixture",ready,"queue-tab","updates","");
+    assert_eq!(ui.get_queue_rows().iter().map(|r|r.id.to_string()).collect::<Vec<_>>(),["patch"]);
+    assert_eq!(ui.get_queue_update_rows().row_data(0).unwrap().version,"1.0.0.0 → 2.0.0.0");
+    c.intent(&ui,&wire,"fixture",ready,"queue-update","game","");
+    assert!(c.dialog.is_none());
+    let update:Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+    assert_eq!(update["method"],"update-installed-game");assert_eq!(update["args"],json!(["game"]));
+    c.intent(&ui,&wire,"fixture",ready,"queue-update","game","");
+    assert!(frames.try_recv().is_err(),"Do not queue a duplicate while waiting for Core");
+    c.page="settings".into();c.paint(&ui);
+    assert!(!ui.get_settings_auto_steam_on());
+    c.intent(&ui,&wire,"fixture",ready,"settings-auto-steam","","true");
+    let req:Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+    assert_eq!(req["method"],"update-settings");assert_eq!(req["args"],json!([{"autoAddGamesToSteam":true}]));
+    let id=req["id"].as_str().unwrap();wire.complete_request(id);
+    c.response(&ui,&wire,id,true,&json!({"firstRunCompleted":true,"autoAddGamesToSteam":true}),None);
+    assert!(ui.get_settings_auto_steam_on());
 }
 
 #[test]

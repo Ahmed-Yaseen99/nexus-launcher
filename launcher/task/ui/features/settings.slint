@@ -48,6 +48,16 @@ export component SettingsPage inherits Rectangle {
     in property <bool> launcher-steam-enabled: false;
     in property <bool> launcher-steam-busy: false;
     callback launcher-steam-clicked;
+    in property <bool> auto-steam-on;
+    in property <bool> auto-steam-enabled;
+    in property <string> auto-steam-label;
+    in property <string> auto-steam-help;
+    callback auto-steam-toggled(bool);
+    in property <bool> auto-update-on;
+    in property <bool> auto-update-enabled;
+    in property <string> auto-update-label;
+    in property <string> auto-update-help;
+    callback auto-update-toggled(bool);
     in property <string> account-title;
     in property <string> account-subtitle;
     in property <string> account-status;
@@ -333,29 +343,9 @@ export component SettingsPage inherits Rectangle {
                 }
             }
 
-            // 2. Close to tray.
+            // Launcher.
             Rectangle {
-                height: 88px;
-                background: #222529;
-                border-width: 1px;
-                border-color: rgba(255, 255, 255, 0.12);
-                border-radius: 8px;
-                CheckField {
-                    x: 24px;
-                    width: parent.width - 48px;
-                    label: root.tray-label;
-                    description: root.tray-help;
-                    checked: root.tray-on;
-                    enabled: !root.busy && root.tray-editable && (root.tray-available || root.tray-on);
-                    as-switch: true;
-                    focus-id: 6110;
-                    toggled(value) => { root.tray-toggled(value); }
-                }
-            }
-
-            // 3. Launcher.
-            Rectangle {
-                height: 150px;
+                height: tray-switch.y + tray-switch.height + 16px;
                 background: #222529;
                 border-width: 1px;
                 border-color: rgba(255, 255, 255, 0.12);
@@ -369,6 +359,30 @@ export component SettingsPage inherits Rectangle {
                     SecondaryButton { label: root.backend-check; icon: @image-url("../../../assets/icons/refresh-cw.svg"); has-icon: true; enabled: root.launcher-check-enabled; busy: root.launcher-check-busy; focus-id: 6120; clicked => { root.check-updates(); } }
                     if root.update-all-visible: PrimaryButton { label: root.update-all-label; focus-id: 6122; clicked => { root.update-all-clicked(); } }
                     SecondaryButton { label: root.launcher-steam-label; enabled: root.launcher-steam-enabled; busy: root.launcher-steam-busy; focus-id: 6121; clicked => { root.launcher-steam-clicked(); } }
+                }
+                update-switch := CheckField {
+                    x: 24px; y: 145px; width: parent.width - 48px;
+                    label: root.auto-update-label; description: root.auto-update-help;
+                    checked: root.auto-update-on; enabled: root.auto-update-enabled && !root.busy;
+                    as-switch: true; focus-id: 6124;
+                    toggled(value) => { root.auto-update-toggled(value); }
+                }
+                Rectangle { x: 24px; y: update-switch.y + update-switch.height + 8px; width: parent.width - 48px; height: 1px; background: Tokens.line; }
+                steam-switch := CheckField {
+                    x: 24px; y: update-switch.y + update-switch.height + 17px; width: parent.width - 48px;
+                    label: root.auto-steam-label; description: root.auto-steam-help;
+                    checked: root.auto-steam-on; enabled: root.auto-steam-enabled && !root.busy;
+                    as-switch: true; focus-id: 6123;
+                    toggled(value) => { root.auto-steam-toggled(value); }
+                }
+                Rectangle { x: 24px; y: steam-switch.y + steam-switch.height + 8px; width: parent.width - 48px; height: 1px; background: Tokens.line; }
+                tray-switch := CheckField {
+                    x: 24px; y: steam-switch.y + steam-switch.height + 17px; width: parent.width - 48px;
+                    label: root.tray-label; description: root.tray-help;
+                    checked: root.tray-on;
+                    enabled: !root.busy && root.tray-editable && (root.tray-available || root.tray-on);
+                    as-switch: true; focus-id: 6110;
+                    toggled(value) => { root.tray-toggled(value); }
                 }
             }
 

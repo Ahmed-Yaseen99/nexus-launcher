@@ -81,6 +81,7 @@ mod core_launch;
 mod core_game_service;
 mod core_game_invite;
 mod core_game_updates;
+mod core_auto_game_updates;
 mod core_game_update_plan;
 mod core_cloud_diagnostics;
 mod core_content_license;

@@ -207,7 +207,7 @@ fn ensure_destination(
     Ok(())
 }
 
-pub(super) fn capture_target(profile: &Path, game: &str, id: &str) -> io::Result<Value> {
+pub(super) fn capture_target(profile: &Path, game: &str, id: &str, verified:Option<(&str,&str,&str)>) -> io::Result<Value> {
     if !crate::game_shortcuts::valid_id(game) {
         return Err(invalid("Choose an installed game"));
     }
@@ -240,6 +240,11 @@ pub(super) fn capture_target(profile: &Path, game: &str, id: &str) -> io::Result
     )?;
     let proof = crate::core_folders::game(profile, entry)?;
     let inspected = crate::core_import::inspect(path)?;
+    if verified.is_some_and(|(product,expected_path,version)|entry["storeId"]!=product
+        || path!=Path::new(expected_path) || entry["installedVersion"]!=version
+        || inspected["installedVersion"]!=version || inspected["installState"]!="ready") {
+        return Err(invalid("The installation changed since the update was checked"));
+    }
     if inspected["storeId"] != entry["storeId"]
         || !matches!(
             inspected["installState"].as_str(),

@@ -10,6 +10,11 @@ fn inbox_delay(in_game: bool, failures: u8) -> Duration {
         .min(Duration::from_secs(60))
 }
 impl Controller {
+    pub(crate) fn game_updates_requestable(&self) -> bool {
+        self.can_check_game_updates()
+            && !self.pending.values().any(|method| matches!(method.as_str(), "check-game-updates" | "game-update-preview"))
+            && !self.snapshot.child("componentUpdates").is_some_and(|status| status.flag("applying")==Some(true))
+    }
     pub fn set_notification_store(&mut self, profile: &std::path::Path) {
         if profile.is_absolute() {
             self.notifications.storage = Some(profile.join("notification-reads"));
@@ -36,7 +41,7 @@ impl Controller {
         {
             self.notifications.next_updates =
                 Some(Instant::now() + std::time::Duration::from_secs(10));
-            if self.can_check_game_updates()
+            if self.game_updates_requestable()
                 && crate::notifications::updates_due(&self.snapshot, chrono::Utc::now())
             {
                 if self
@@ -210,6 +215,53 @@ mod tests {
         assert_eq!(inbox_delay(false, 0), Duration::from_secs(60));
     }
 
+    #[test]
+    fn startup_check_is_requestable_during_component_discovery_and_passive_recovery_rows() {
+        let window = slint::platform::software_renderer::MinimalSoftwareWindow::new(
+            slint::platform::software_renderer::RepaintBufferType::NewBuffer,
+        );
+        struct TestPlatform(std::rc::Rc<slint::platform::software_renderer::MinimalSoftwareWindow>);
+        impl slint::platform::Platform for TestPlatform {
+            fn create_window_adapter(
+                &self,
+            ) -> Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError>
+            {
+                Ok(self.0.clone())
+            }
+        }
+        slint::platform::set_platform(Box::new(TestPlatform(window))).unwrap();
+        let ui = App::new().unwrap();
+        let (wire, requests) = Wire::capturing_for_tests();
+        let mut ctrl = Controller::new(crate::i18n::Lang::new("en"));
+        ctrl.implemented = vec!["check-game-updates".into()];
+        let now = chrono::Utc::now().to_rfc3339();
+        let data = json!({"settings":{"firstRunCompleted":true},"auth":{"stored":true,"username":"fixture-store"},
+            "credentialStore":{"provider":"portable"},"connectivity":{"state":"online"},
+            "componentUpdates":{"running":true,"applying":false},
+            "downloads":[{"status":"paused","recovered":true,"canResumeRecovered":true,"gameId":"fuzion","kind":"install"}],
+            "games":[{"id":"fuzion","path":"/inert","title":"Fixture","storeId":"9NJDD0JGPP2Q","installedVersion":"1.0.0.0","installState":"ready"}],
+            "gameUpdates":{"other":{"checkedAt":now}}});
+        ctrl.apply_snapshot(&ui, &data);
+        ctrl.notifications.sync(&ctrl.snapshot);
+        ctrl.notifications.next_updates = Some(Instant::now());
+        ctrl.advance_notifications(&ui, &wire, true, true);
+        let raw = requests.try_recv().expect("a passive recovery row must not suppress the startup check");
+        let captured: Value = serde_json::from_slice(&raw[4..]).unwrap();
+        assert_eq!(captured["method"], "check-game-updates");
+        assert_eq!(captured["args"], json!([{"background":true}]));
+        let id = captured["id"].as_str().unwrap().to_owned();
+        wire.complete_request(&id);
+        ctrl.response(&ui, &wire, &id, true, &json!({"cancelled":false}), None);
+        // Read-only plan discovery is published as a snapshot value too.
+        assert!(ctrl.game_updates_requestable(), "a finished discovery never leaves a stale reservation");
+        assert!(!ctrl.pending.values().any(|method| method == "check-game-updates"));
+    }
+    #[test]
+    fn component_apply_and_active_transfer_still_block_the_startup_check() {
+        assert!(crate::core_game_updates::requestable(false, false, false, false, false, false, false, false, false, false, false, false, false, false).is_ok());
+        assert!(crate::core_game_updates::requestable(false, false, false, false, false, false, false, false, false, false, false, true, false, false).is_err());
+        assert!(crate::core_game_updates::requestable(false, false, false, false, true, false, false, false, false, false, false, false, false, false).is_err());
+    }
     #[test]
     fn startup_updates_native_scheduler_dispatches_once_and_silently_reschedules_for_play() {
         let window = slint::platform::software_renderer::MinimalSoftwareWindow::new(

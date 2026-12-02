@@ -202,7 +202,9 @@ fn snapshot_view(profile: &Path, include_hidden: bool) -> io::Result<Value> {
     Ok(json!({
         "settings": { "firstRunCompleted":completed, "installRoot":install_root,
             "interfaceLanguage": language, "market": market, "closeToTray":settings["closeToTray"].as_bool().unwrap_or(false),
+            (crate::core_settings::AUTO_STEAM):settings[crate::core_settings::AUTO_STEAM].as_bool().unwrap_or(false),
             "parallelDownloads":crate::core_settings::parallel_downloads(settings),
+            (crate::core_settings::AUTO_GAME_UPDATES):crate::core_settings::auto_game_updates(settings),
              "verboseLogs":settings["verboseLogs"].as_bool().unwrap_or(false),
              "shaderCacheLimitGiB":crate::shader_cache::configured(directory.as_ref(),owner,settings).gib(),
             "multiAccountEnabled":settings[crate::core_saved_accounts::KEY].as_bool().unwrap_or(false),
@@ -285,6 +287,29 @@ fn automatic_save_import_preview(args: &[Value], already_checked: bool) -> io::R
     Ok(())
 }
 
+fn auto_steam_install<'a>(snapshot:&Value,notice:&'a Value)->Option<(&'a str,&'a str)> {
+    if snapshot["settings"][crate::core_settings::AUTO_STEAM]!=true || notice["kind"]!="install" {return None;}
+    let id=notice["id"].as_str().filter(|s|crate::game_shortcuts::valid_id(s))?;
+    if !snapshot["games"].as_array()?.iter().any(|g|g["id"]==id&&g["installState"]=="ready"&&g["path"].is_string()){return None;}
+    Some((id,notice["title"].as_str().filter(|s|!s.trim().is_empty()&&s.len()<=1024&&!s.chars().any(char::is_control))?))
+}
+
+fn auto_steam_event(seq:u64,title:&str,confirmed:bool)->Value {
+    json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":crate::core_steam::AUTO_EVENT,"data":{"title":title,"confirmed":confirmed}})
+}
+
+// Only the matching owned transfer may be interrupted by this Quit. A stale
+// confirmation cannot bypass the warning for a different active worker.
+fn shutdown_consent<'a>(main:bool,args:Option<&[Value]>,active:Option<&'a str>)->Result<(),Option<&'a str>> {
+    let confirmed=match args.filter(|_|main) {
+        Some([])=>None,
+        Some([Value::String(id)]) if !id.is_empty() && id.len()<=128 && id.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_'))=>Some(id.as_str()),
+        _=>return Err(None),
+    };
+    if let Some(active)=active.filter(|id|Some(*id)!=confirmed){return Err(Some(active));}
+    Ok(())
+}
+
 pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
     crate::app_paths::admit_profile(profile)?;
     crate::core_managed_backend::initialize(profile);
@@ -323,6 +348,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
     if party_supported {data["partyVoice"]=party.view();}
     let mut game_updates:Option<crate::core_game_updates::Check>=None;
     let mut game_updates_owner:Option<String>=None;
+    let mut auto_game_updates=crate::core_auto_game_updates::Attempts::default();
     let mut update_preview=crate::core_game_update_plan::Service::default();
     let mut catalog_jobs=ReadJobs(Vec::new());
     let mut removal_preview: Option<(String, std::thread::JoinHandle<io::Result<Value>>)> = None;
@@ -337,6 +363,8 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut reports=crate::core_diagnostics::Reports::default();
     let mut diagnostic_save:Option<(String,crate::core_diagnostics::Saving)>=None;
     let mut steam=crate::core_steam::Service::default();
+    let mut auto_steam_queue=std::collections::VecDeque::<(String,String)>::new();
+    let mut auto_steam_title=None::<String>;
     let mut components=crate::core_components::Planner::default();
     let mut runtime_import=crate::core_runtime_import::Service::default();
     use crate::core_save_import::{self as save_data, APPLY as SAVE_APPLY, PREVIEW as SAVE_PREVIEW, DISMISS as SAVE_DISMISS, CANCEL as SAVE_CANCEL};
@@ -405,7 +433,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
     methods.extend(["game-runtime-readiness","game-launch-options","install-game-vc-runtime","launch-game","cancel-game"]);
     send(json!({"v":wire::VERSION,"kind":"ready","protocol":wire::PROTOCOL,
         "sourceCommit":wire::EXPECTED_SOURCE_COMMIT,"profile":profile,"mode":MODE,
-        "implementedMethods":methods,"events":["snapshot",crate::download_notices::EVENT]}))?;
+        "implementedMethods":methods,"events":["snapshot",crate::download_notices::EVENT,crate::core_steam::AUTO_EVENT]}))?;
     loop {
         if let Some(result)=backend_first.as_mut().and_then(|task|task.poll()) {
             backend_first=None;
@@ -568,10 +596,23 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 match result{Ok(result)=>send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":true,"result":result}))?,Err(error)=>send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":false,"error":{"code":"COMPONENT_CHECK_FAILED","message":error.to_string(),"retryable":false}}))?,}
             }
         }
-        if let Some((request,result))=steam.poll(){match result{
-            Ok(result)=>send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":true,"result":result}))?,
-            Err(error)=>send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":false,"error":{"code":if error.kind()==io::ErrorKind::Interrupted{"STEAM_SHORTCUT_CANCELLED"}else{"STEAM_SHORTCUT_FAILED"},"message":error.to_string(),"retryable":false}}))?,
-        }}
+        if let Some((request,result))=steam.poll(){
+            if request==crate::core_steam::AUTO_REQUEST && auto_steam_title.is_some(){
+                let title=auto_steam_title.take().unwrap();
+                seq+=1;
+                send(auto_steam_event(seq,&title,result.is_ok()))?;
+            }else{match result{
+                Ok(result)=>send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":true,"result":result}))?,
+                Err(error)=>send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":false,"error":{"code":if error.kind()==io::ErrorKind::Interrupted{"STEAM_SHORTCUT_CANCELLED"}else{"STEAM_SHORTCUT_FAILED"},"message":error.to_string(),"retryable":false}}))?,
+            }}
+        }
+        if data["settings"][crate::core_settings::AUTO_STEAM]!=true {auto_steam_queue.clear();}
+        if steam.auto_ready() {
+            if let Some((game,title))=auto_steam_queue.pop_front(){
+                if steam.automatic(profile,&game).is_ok(){auto_steam_title=Some(title);}
+                else{seq+=1;send(auto_steam_event(seq,&title,false))?;}
+            }
+        }
         if let Some(result)=diagnostic_save.as_mut().and_then(|(_,job)|job.poll()){
             let (request,_)=diagnostic_save.take().unwrap();
             match result{
@@ -642,6 +683,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             if let Some(request)=closing_after_launch.take(){
                 if play.is_none(){
                     if data["gameOperation"]["cloudSaveWarning"].is_string()&&data["cloudSaveWarningAcknowledged"]!=true{send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":false,"error":{"code":"CLOUD_SAVE_WARNING","message":"Cloud upload completion was not confirmed. Review the warning before closing.","retryable":false}}))?;}
+                    else if let Some(active)=install.as_ref(){active.drain();shutdown_after_install=Some(request);}
                     else if party.busy()||steam.busy()||components.busy()||runtime_import.busy()||content.busy()||diagnostic_save.is_some(){shutdown_after_install=Some(request);}
                     else{
                         // This close succeeds immediately. Give any pending
@@ -843,6 +885,11 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;
             }
             for notice in completed {
+                if let Some((game,title))=auto_steam_install(&data,&notice){
+                    if auto_steam_queue.len()<64 && !auto_steam_queue.iter().any(|(id,_)|id==game){
+                        auto_steam_queue.push_back((game.into(),title.into()));
+                    }else if auto_steam_queue.len()>=64{seq+=1;send(auto_steam_event(seq,title,false))?;}
+                }
                 seq+=1;
                 send(crate::download_notices::event(seq,notice))?;
             }
@@ -926,12 +973,17 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             && !content.busy() && runtime_probe.is_none() && !vc_probe.busy() && offline_check.is_none()
             && !offline_accounts.pending() && !update_preview.busy() && game_updates.is_none() {
             let configured=data["settings"]["market"].as_str().unwrap_or("neutral");
+            let auto_queued=play.is_none() && !steam.busy()
+                && crate::core_auto_game_updates::idle(&data,online,!waiting.has_ready_work())
+                && update_owner.as_ref().is_some_and(|account|crate::core_auto_game_updates::schedule(profile,&data,
+                    crate::core_auto_game_updates::Ready{configured,account,rows:data["downloads"].as_array().map(Vec::as_slice).unwrap_or(&[])},
+                    &mut waiting,&mut auto_game_updates,chrono::Utc::now()));
             let (next, changed)=match play.as_ref() {
                 None=>waiting.pump(profile,configured,&data["auth"]),
                 Some(session)=>session.transfer_lease(&data["auth"]).map_or((None,false),|transfer|
                     waiting.pump_during_play(profile,configured,&data["auth"],transfer)),
             };
-            if changed {
+            if changed || auto_queued {
                 let rows=data["downloads"].as_array_mut().ok_or_else(||invalid("Invalid install queue"))?;
                 waiting.refresh_checkpoints(profile,rows)?;
                 if let Some(active)=next {
@@ -961,6 +1013,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 if party.busy(){party.abandon(&data["auth"]);}
                 if let Some((_,_,job))=launching.take(){job.cancel();if let Ok(session)=job.finish(){play=Some(session);}}
                 if let Some(mut session)=play.take(){let _=session.stop();while matches!(session.poll(),Ok(None)){std::thread::sleep(std::time::Duration::from_millis(100));}}
+                if let Some(active)=install.take(){active.settle_after_host_exit();}
                 return Ok(());
             },
             Ok(Err(error)) => return Err(Box::new(error)),
@@ -979,6 +1032,22 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 "code":"SHUTTING_DOWN","message":"Waiting for the current installation to settle.","retryable":false}}))?;
             continue;
         }
+        let shutdown_request=method==Some("shutdown");
+        if shutdown_request {
+            match shutdown_consent(main_request,args.map(Vec::as_slice),install.as_ref().map(|job|job.id.as_str())) {
+                Ok(())=>(),
+                Err(Some(active))=>{
+                    send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{
+                        "code":"ACTIVE_DOWNLOAD_CONFIRMATION","message":"A download is still in progress.","downloadId":active,"retryable":false}}))?;
+                    continue;
+                }
+                Err(None)=>{
+                    send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{
+                        "code":"BAD_ARGUMENTS","message":"Invalid launcher shutdown request.","retryable":false}}))?;
+                    continue;
+                }
+            }
+        }
         if launching.is_some() && data["auth"]["action"]==crate::core_saved_accounts::READ
             && !matches!(method,Some("get-snapshot"|"shutdown"|"cancel-game")) {
             send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{
@@ -986,7 +1055,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         if login.as_ref().is_some_and(|op|op.local_account_job()) {
-            if main_request && args.is_some_and(Vec::is_empty) && method==Some("shutdown") {
+            if shutdown_request {
                 shutdown_after_install=Some(id.to_owned());
                 continue;
             }
@@ -997,7 +1066,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         if save_import.mutating() && !matches!(method, Some("get-snapshot" | SAVE_CANCEL)) {
-            if main_request && method==Some("shutdown") && args.is_some_and(Vec::is_empty) {
+            if shutdown_request {
                 save_import.cancel(); shutdown_after_install=Some(id.to_owned());
             } else {
                 send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"PROFILE_BUSY","message":"Wait for the saved-data import to finish.","retryable":true}}))?;
@@ -1192,10 +1261,19 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                  if background&&(!online||data["settings"]["firstRunCompleted"]!=true||offline_check.is_some()||offline_accounts.pending()) {
                      return Err(invalid("Background game update checks require an idle, online launcher."));
                  }
-                if update_preview.busy()||game_updates.is_some()||play.is_some()||launching.is_some()||install.is_some()||vc.is_some()||login.is_some()||cancel_download.is_some()||runtime_probe.is_some()||vc_probe.busy()||steam.busy()||components.busy()||runtime_import.busy()||content.busy(){return Err(invalid("Finish the active game, installation, sign-in or component operation first"));}
+                // Read-only overlap is allowed: component plan discovery only reads
+                // release metadata and local pointers, so only a component apply
+                // (and the other captured-input owners) blocks this check.
+                if let Err(reason)=crate::core_game_updates::requestable(update_preview.busy(),game_updates.is_some(),
+                    play.is_some(),launching.is_some(),install.is_some(),vc.is_some(),login.is_some(),cancel_download.is_some(),
+                    false,false,steam.busy(),components.applying(),runtime_import.busy(),content.busy()){
+                    return Err(invalid(reason));
+                }
                 let owner=crate::core_install_queue::waiting::Waiting::account(&data["auth"]).ok_or_else(||invalid("Sign in before checking game updates"))?.to_owned();
                  let all=data["games"].as_array().ok_or_else(||invalid("Saved game list is unavailable"))?;let target=args.first().and_then(Value::as_str);
-                 let games=all.iter().filter(|g|target.is_none_or(|id|g["id"]==id)&&(!background||crate::core_game_updates::eligible(g))).cloned().collect::<Vec<_>>();
+                 let games=if background {crate::core_game_updates::candidate_scope(all,&data["gameUpdates"],chrono::Utc::now())}
+                      else {all.iter().filter(|g|target.is_none_or(|id|g["id"]==id)).cloned().collect::<Vec<_>>()};
+                  if background && games.is_empty(){return Ok(Some(json!({"cancelled":false})));}
                  let job=crate::core_game_updates::Check::start(profile,id,&owner,games,&mut data,background)?;game_updates_owner=Some(owner);game_updates=Some(job);Ok(None)
             })();match outcome{Ok(Some(result))=>send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":true,"result":result}))?,Ok(None)=>{seq+=1;send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;},Err(error)=>send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"UPDATE_CHECK_UNAVAILABLE","message":error.to_string(),"retryable":false}}))?,}continue;
         }
@@ -1508,13 +1586,13 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             if main_request&&args.is_some_and(|a|a.len()==2&&a[0].is_string()&&a[1].is_string()&&a[0]==data["gameOperation"]["id"]&&a[1]==data["gameOperation"]["cloudSaveWarning"]){data["cloudSaveWarningAcknowledged"]=true.into();seq+=1;send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":true,"result":{"acknowledged":true}}))?;}
             else{send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"BAD_ARGUMENTS","message":"Invalid warning acknowledgement.","retryable":false}}))?;}continue;
         }
-        if main_request&&method==Some("shutdown")&&args.is_some_and(Vec::is_empty)&&play.is_none()&&launching.is_none()&&data["gameOperation"]["cloudSaveWarning"].is_string()&&data["cloudSaveWarningAcknowledged"]!=true{
+        if shutdown_request&&play.is_none()&&launching.is_none()&&data["gameOperation"]["cloudSaveWarning"].is_string()&&data["cloudSaveWarningAcknowledged"]!=true{
             send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"CLOUD_SAVE_WARNING","message":"Review the cloud-save warning before closing. Local progress was preserved; upload completion was not confirmed.","retryable":false}}))?;continue;
         }
         if launching.is_some()&&["login","import-game","update-game","update-settings","start-install","install-game-content","resume-download","pause-download","cancel-download","add-game-library","set-default-game-library","remove-game-library","set-store-market"].contains(&method.unwrap_or("")){
             send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"GAME_BUSY","message":"Wait for the current game preparation to finish or cancel it first.","retryable":true}}))?;continue;
         }
-        if main_request&&method==Some("shutdown")&&args.is_some_and(Vec::is_empty)&&launching.is_some(){
+        if shutdown_request&&launching.is_some(){
             launching.as_ref().unwrap().2.cancel();closing_after_launch=Some(id.to_owned());data["gameOperation"]["status"]="stopping".into();seq+=1;send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;continue;
         }
         if method==Some("runtime-families"){
@@ -1741,7 +1819,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         if let Some(active) = login.as_ref() {
-            if main_request && args.is_some_and(Vec::is_empty) && method == Some("shutdown") {
+            if shutdown_request {
                 active.cancel(); shutdown_after_install = Some(id.to_owned()); continue;
             }
             if method != Some("get-snapshot") {
@@ -2079,7 +2157,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             }
             continue;
         }
-        let valid_request = main_request && args.is_some_and(Vec::is_empty);
+        let valid_request = main_request && (shutdown_request || args.is_some_and(Vec::is_empty));
         if method == Some(crate::domain::wire::SET_SIGNIN_BROWSER) {
             let key = args.filter(|a| main_request && a.len()==1).and_then(|a|a[0].as_str());
             let result = (|| -> Result<Value, RpcError> {
@@ -2328,6 +2406,31 @@ mod account_capability_tests {
 #[cfg(test)]
 mod save_import_offer_tests {
     use super::*;
+
+    #[test]
+    fn automatic_steam_shortcut_requires_opt_in_and_new_ready_install() {
+        let notice=json!({"id":"fixture-install","kind":"install","title":"Fixture game"});
+        let mut snapshot=json!({"settings":{},"games":[{"id":"fixture-install","path":"/fixture/game","installState":"ready"}]});
+        assert_eq!(auto_steam_install(&snapshot,&notice),None);
+        snapshot["settings"][crate::core_settings::AUTO_STEAM]=true.into();
+        assert_eq!(auto_steam_install(&snapshot,&notice),Some(("fixture-install","Fixture game")));
+        for kind in ["update","content"] {
+            let mut other=notice.clone();other["kind"]=kind.into();assert_eq!(auto_steam_install(&snapshot,&other),None);
+        }
+        snapshot["games"][0]["installState"]="interrupted".into();
+        assert_eq!(auto_steam_install(&snapshot,&notice),None);
+    }
+
+    #[test]
+    fn quitting_with_a_download_requires_consent_for_that_exact_worker() {
+        assert_eq!(shutdown_consent(true,Some(&[]),None),Ok(()));
+        assert_eq!(shutdown_consent(true,Some(&[]),Some("older")),Err(Some("older")));
+        assert_eq!(shutdown_consent(true,Some(&[json!("older")]),Some("older")),Ok(()));
+        assert_eq!(shutdown_consent(true,Some(&[json!("older")]),Some("newer")),Err(Some("newer")));
+        assert_eq!(shutdown_consent(true,Some(&[json!("older")]),None),Ok(()));
+        assert_eq!(shutdown_consent(false,Some(&[]),None),Err(None));
+        assert_eq!(shutdown_consent(true,Some(&[json!("../../outside")]),None),Err(None));
+    }
 
     #[test]
     fn automatic_save_import_preview_rejects_manual_and_repeat_requests() {

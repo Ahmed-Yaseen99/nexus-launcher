@@ -19,7 +19,7 @@ impl Controller{
    "home"=>{ids.extend([1022,1025,1061,1062,1063,1064]);if ui.get_home_has_featured(){ids.extend([1020,1021]);}if ui.get_recent_games().row_count()==0{ids.insert(1023);}if !ui.get_gamepass_error().is_empty(){ids.insert(1024);}let featured=ui.get_home_featured_card();ids.extend([featured.focus_id,featured.action_id,featured.menu_id]);for card in ui.get_recent_games().iter().chain(ui.get_home_secondary().iter()).chain(ui.get_gamepass_games().iter()){ids.extend([card.focus_id,card.action_id,card.menu_id]);}},
    "library"=>{ids.extend(2200..2215);if ui.get_library_has_more(){ids.insert(2990);}if !ui.get_library_show_sort(){ids.remove(&2212);}for row in ui.get_library_rows().iter(){for card in row.cards.iter(){ids.extend([card.focus_id,card.action_id,card.menu_id]);}}},
    "store"=>{if !ui.get_store_search_mode(){ids.extend((0..ui.get_store_featured_ids().row_count()).map(|i|3100+i as i32));}if !ui.get_store_error().is_empty(){ids.insert(3200);}if ui.get_store_has_more(){ids.insert(3300);}for row in ui.get_store_rows().iter(){for card in row.cards.iter(){ids.extend([card.focus_id,card.action_id]);}}},
-   "downloads"=>{if ui.get_queue_show_clear()&&ui.get_queue_clear_enabled(){ids.insert(5099);}for row in ui.get_queue_rows().iter(){if row.show_pause&&row.pause_enabled&&!row.pause_busy{ids.insert(row.pause_id);}if row.show_cancel&&!row.cancel_busy{ids.insert(row.cancel_id);}if row.show_retry&&row.retry_enabled{ids.insert(row.retry_id);}if !row.log.is_empty(){ids.insert(row.log_id);}if row.show_folder&&row.folder_enabled{ids.insert(row.folder_id);}if row.show_remove&&!row.busy{ids.insert(row.remove_id);}}},
+   "downloads"=>{ids.extend([5097,5098]);ids.extend(ui.get_queue_update_rows().iter().filter(|row|row.enabled).map(|row|row.focus_id));if ui.get_queue_show_clear()&&ui.get_queue_clear_enabled(){ids.insert(5099);}for row in ui.get_queue_rows().iter(){if row.show_pause&&row.pause_enabled&&!row.pause_busy{ids.insert(row.pause_id);}if row.show_cancel&&!row.cancel_busy{ids.insert(row.cancel_id);}if row.show_retry&&row.retry_enabled{ids.insert(row.retry_id);}if !row.log.is_empty(){ids.insert(row.log_id);}if row.show_folder&&row.folder_enabled{ids.insert(row.folder_id);}if row.show_remove&&!row.busy{ids.insert(row.remove_id);}}},
    "settings"=>{ids.extend(6100..6200);ids.insert(6690);for row in ui.get_settings_library_locations().iter(){if !row.is_default&&row.available{ids.insert(row.default_focus_id);}if row.removable{ids.insert(row.remove_focus_id);}}},_=>(),
   }ids.remove(&0);ids
  }
@@ -36,7 +36,7 @@ impl Controller{
     layout.set(1060,Region::Social);
     if self.detail.open {
         layout.preferred_body=7210;
-        for id in [7200,7210,7211,7212,7213]{layout.set(id,Region::Header);}
+        for id in [7200,7210,7211,7212,7213,7214]{layout.set(id,Region::Header);}
         return layout;
     }
     fn game(layout:&mut Layout, region:Region, card:crate::generated::GameCard){
@@ -71,7 +71,7 @@ impl Controller{
             layout.set(3200,Region::Footer);layout.set(3300,Region::Footer);
         }
         "settings"=>for id in &self.focus_view_ids { if layout.region(*id)==Region::Body{layout.set(*id,Region::Settings);} },
-        "downloads"=>{layout.set(5099,Region::Header);}
+        "downloads"=>{for id in [5097,5098,5099]{layout.set(id,Region::Header);}}
         _=>{}
     }
     layout
