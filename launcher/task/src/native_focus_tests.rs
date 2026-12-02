@@ -2486,6 +2486,37 @@ fn compiled_verbose_logging_toggle_only_saves_on_explicit_click() {
 }
 
 #[test]
+fn detail_show_more_moves_screenshots_and_collapse_restores_layout() {
+    use slint::{LogicalPosition,platform::{PointerEventButton,WindowEvent}};
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock=Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform{window:window.clone(),clock:clock.clone()})).unwrap();
+    let ui=crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(1440,1180));ui.show().unwrap();
+    ui.set_booting(false);ui.set_detail_open(true);ui.set_detail_title("Fixture game".into());
+    ui.set_detail_description(("The verified preview has multiple lines of original text. ".repeat(45)).into());
+    ui.set_detail_gallery(crate::ui::models::model((0..4).map(|i|crate::generated::GalleryThumb{index:i,focus_id:7300+i,..Default::default()}).collect()));
+    let weak=ui.as_weak();ui.on_intent(move|action,_,_| {
+        if action=="detail-about" {if let Some(ui)=weak.upgrade(){ui.set_detail_about_expanded(!ui.get_detail_about_expanded());}}
+    });
+    let hits=Rc::new(RefCell::new(std::collections::BTreeMap::new()));let out=hits.clone();
+    ui.global::<crate::generated::Focus>().on_publish(move|_,id,_,x,y,w,h,enabled|{
+        if enabled && matches!(id,7220|7300..=7303) {out.borrow_mut().insert(id,(x+w/2.,y+h/2.));}
+    });
+    let mut px=vec![Rgb8Pixel::default();1440*1180];
+    let mut frame=||{for _ in 0..6 {clock.set(clock.get()+Duration::from_millis(32));slint::platform::update_timers_and_animations();window.draw_if_needed(|r|{r.render(&mut px,1440);});}};
+    let click=||{
+        let (x,y)=hits.borrow()[&7220];assert!((62.0..1180.0).contains(&y),"description toggle y={y}");
+        let position=LogicalPosition::new(x,y);
+        for event in [WindowEvent::PointerMoved{position},WindowEvent::PointerPressed{position,button:PointerEventButton::Left},WindowEvent::PointerReleased{position,button:PointerEventButton::Left}]{ui.window().dispatch_event(event);}
+    };
+    frame();let before=hits.borrow().clone();click();frame();assert!(ui.get_detail_about_expanded());
+    let after=hits.borrow().clone();let delta=after[&7220].1-before[&7220].1;assert!(delta>50.0);
+    for id in 7300..=7303 {assert!((after[&id].1-before[&id].1-delta).abs()<2.0);}
+    click();frame();assert!(!ui.get_detail_about_expanded());assert_eq!(before,*hits.borrow());
+}
+
+#[test]
 fn search_header_shares_the_tab_background_without_a_divider() {
     const W:usize=1440;
     const H:usize=900;

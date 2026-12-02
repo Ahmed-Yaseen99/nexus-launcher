@@ -347,6 +347,11 @@ export component GameDetailPage inherits Rectangle {
         content-width: self.visible-width;
         // Leave clearance for the floating Social control at the bottom.
         content-height: content.preferred-height + 86px;
+        // Collapsing a long description can leave the viewport below the new page end.
+        changed content-height => {
+            let bottom = min(0px, page-scroll.visible-height - page-scroll.content-height);
+            if (page-scroll.content-y < bottom) { page-scroll.content-y = bottom; }
+        }
         content := VerticalLayout {
             x: (page-scroll.visible-width - self.width) / 2;
             width: min(1460px, page-scroll.visible-width) - 2 * (root.narrow ? 16px : 38px);
@@ -515,29 +520,29 @@ export component GameDetailPage inherits Rectangle {
 
             // Two-column content: About + gallery | facts.
             Rectangle {
-                height: root.narrow ? info-column.y + info-column.height + 18px : max(430px, info-column.y + info-column.height + 18px);
+                height: max(root.narrow ? 0px : 430px, about-col.y + about-col.height, info-column.y + info-column.height + 18px);
                 background: transparent;
                 about-col := Rectangle {
                     x: 0px;
                     y: 26px;
                     width: root.narrow ? parent.width : parent.width - 263px;
-                    height: parent.height - 26px;
+                    height: gallery-row.y + gallery-row.height;
                     background: transparent;
                     Text { x: 0px; y: 0px; text: root.about-title; color: Tokens.text; font-size: 17px; font-weight: 600; }
-                    Text {
+                    about-copy := Text {
                         x: 0px;
                         y: 32px;
                         width: parent.width;
-                        height: root.about-expanded ? parent.height - 120px : 96px;
+                        height: root.about-expanded ? max(96px, self.preferred-height) : 96px;
                         text: root.description;
                         color: #c2c8cf;
                         font-size: 13px;
                         wrap: word-wrap;
-                        overflow: elide;
+                        overflow: root.about-expanded ? clip : elide;
                     }
-                    Rectangle {
+                    about-toggle := Rectangle {
                         x: 0px;
-                        y: 138px;
+                        y: about-copy.y + about-copy.height + 10px;
                         width: 120px;
                         height: 34px;
                         background: transparent;
@@ -546,10 +551,10 @@ export component GameDetailPage inherits Rectangle {
                         about-hit := TouchArea { clicked => { Focus.request(7220, Kind.Button); root.toggle-about(); } }
                     }
                     // Screenshots gallery: up to four 16/10 thumbs, hover 1.04/150ms.
-                    Text { x: 0px; y: 190px; text: root.gallery-title; color: Tokens.text; font-size: 17px; font-weight: 600; }
-                    Rectangle {
+                    gallery-heading := Text { x: 0px; y: about-toggle.y + about-toggle.height + 18px; text: root.gallery-title; color: Tokens.text; font-size: 17px; font-weight: 600; }
+                    gallery-row := Rectangle {
                         x: 0px;
-                        y: 228px;
+                        y: gallery-heading.y + 38px;
                         width: parent.width;
                         height: parent.width / 4 * 0.625;
                         background: transparent;
@@ -572,23 +577,16 @@ export component GameDetailPage inherits Rectangle {
                     Text {
                         visible: root.gallery.length == 0;
                         x: 0px;
-                        y: 228px;
+                        y: gallery-row.y;
                         text: "—";
                         color: Tokens.muted;
                         font-size: 12px;
-                    }
-                    Rectangle {
-                        x: 0px;
-                        y: 228px + (root.narrow ? 0px : 0px);
-                        width: parent.width;
-                        height: 0px;
-                        background: transparent;
                     }
                 }
                 if !root.narrow: Rectangle { x: parent.width - 225px; y: 26px; width: 1px; height: info-column.height; background: Tokens.line; }
                 info-column := VerticalLayout {
                     x: root.narrow ? 0px : parent.width - 201px;
-                    y: root.narrow ? 470px : 26px;
+                    y: root.narrow ? max(470px, about-col.y + about-col.height + 18px) : 26px;
                     width: root.narrow ? parent.width : 201px;
                     height: self.preferred-height;
                     spacing: 17px;
