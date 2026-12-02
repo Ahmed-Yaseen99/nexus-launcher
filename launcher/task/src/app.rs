@@ -789,7 +789,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 use slint::Model;
                 if std::env::var("NEXUS_UI_CAPTURE_ACTION").as_deref()==Ok("search-typing"){eprintln!("[nexus-search-capture] actual-results={:?}",ui.get_search_results().iter().map(|row|row.title.to_string()).collect::<Vec<_>>());}
                 if std::env::var("NEXUS_UI_CAPTURE_ACTION").as_deref()==Ok("auto-page"){let count=if ui.get_page().as_str()=="library"{ui.get_library_rows().iter().map(|row|row.cards.row_count()).sum::<usize>()}else{ui.get_store_rows().iter().map(|row|row.cards.row_count()).sum::<usize>()};eprintln!("[nexus-autopage-capture] page={} after={count}",ui.get_page());}
-                if ui.get_page().as_str()=="settings"{eprintln!("[nexus-runtime-capture] scan-busy={} import-enabled={}",ui.get_settings_runtime_scan_busy(),ui.get_settings_runtime_import_enabled());}
+                if ui.get_page().as_str()=="settings"{eprintln!("[nexus-runtime-capture] scan-busy={} folder-enabled={}",ui.get_settings_runtime_scan_busy(),ui.get_settings_runtime_open_enabled());}
                 save_snapshot(&ui, &path);
                 if std::env::var("NEXUS_UI_CAPTURE_CLOSE_CHECK").as_deref()==Ok("1"){
                     use slint::platform::{WindowEvent,PointerEventButton};

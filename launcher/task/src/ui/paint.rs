@@ -1739,9 +1739,6 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
     let native_sdk_check = ctrl.implemented(crate::core_components::BACKEND_CHECK);
     ui.set_settings_portable_visible(portable.is_some() || native_sdk_check);
     ui.set_settings_native_sdk_check(native_sdk_check);
-    ui.set_settings_native_sdk_check_enabled(ctrl.can_check_backend_packages());
-    ui.set_settings_native_sdk_check_busy(ctrl.backend_package_check_pending());
-    ui.set_settings_native_sdk_check_label(t.text_cs("Verify backend", "Ověřit backend").into());
     ui.set_settings_portable_title(t.text_cs("Nexus Backend", "Nexus Backend").into());
     ui.set_settings_portable_detail(if snapshot.text("backendBootstrap").is_some_and(|s|s!="ready") {backend_bootstrap_status(ctrl)} else {match (snapshot.flag("nativeBackendUnavailable"),snapshot.text("nativeBackendVersion")) {
         (Some(true),_)=>t.text("Unavailable"),
@@ -1761,20 +1758,25 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
     ui.set_settings_backend_status(if backend.available() { t.t("ui.validated_3dac322") } else { t.text("Unavailable") }.into());
     ui.set_settings_backend_status_tone(if backend.available() { "ready" } else { "unknown" }.into());
     ui.set_settings_backend_block(backend.block_reason().map(|reason| t.text(reason)).unwrap_or_default().into());
+    let component_updates=ctrl.implemented("component-updates-plan");
     ui.set_settings_backend_check(t.t("ui.check_for_updates_f26f327").into());
-    ui.set_settings_backend_diagnostics_label(t.t("ui.open_backend_diagnostic_log_deebd52").into());
+    ui.set_settings_backend_check_enabled(if component_updates {ctrl.can_check_component_updates()} else {ctrl.can_check_backend_packages()});
+    ui.set_settings_backend_check_busy(ctrl.backend_release_check_pending());
+    ui.set_settings_backend_update_visible(ctrl.pending_backend_update().is_some());
+    ui.set_settings_backend_update_enabled(ctrl.backend_update_enabled());
+    ui.set_settings_backend_folder_label(if snapshot.flag("nativeBackendManaged")==Some(true) && ctrl.implemented(crate::domain::wire::BACKEND_FOLDER) {t.text_cs("Open backend folder","Otevřít složku backendu").into()} else {Default::default()});
+    ui.set_settings_backend_folder_enabled(ctrl.backend_folder_available());
+    ui.set_settings_backend_diagnostics_label(t.text_cs("Open diagnostic log", "Otevřít diagnostický log").into());
     ui.set_settings_backend_diagnostics_visible(ctrl.implemented("read-backend-diagnostic-log"));
     ui.set_settings_backend_diagnostics_enabled(ctrl.backend_diagnostics_available());
     ui.set_settings_backend_import(t.t("backend.install_from_archive").into());
-    ui.set_settings_backend_update(if backend.available() { t.t("ui.update_backend_bddcd8b") } else { t.t("ui.install_backend_73e7239") }.into());
+    ui.set_settings_backend_update(if component_updates {t.text_cs("Update", "Aktualizovat")} else if backend.available() { t.t("ui.update_backend_bddcd8b") } else { t.t("ui.install_backend_73e7239") }.into());
     ui.set_settings_runtime_title(t.text("Game runtimes").into());
     ui.set_settings_runtime_detail(Default::default());
     ui.set_settings_runtime_location_label(t.text("Choose runtime folder").into());
     ui.set_settings_runtime_root_enabled(ctrl.can_choose_runtime_root());
-    ui.set_settings_runtime_import_standard(t.text_cs("Import", "Importovat").into());
-    ui.set_settings_runtime_import_cachyos(t.text_cs("Import", "Importovat").into());
-    ui.set_settings_runtime_import_enabled(ctrl.can_import_runtime());
-    ui.set_settings_runtime_rollback(if ctrl.implemented(crate::core_runtime_import::rollback::REVIEW){t.text_cs("Previous build…","Předchozí sestava…").into()}else{Default::default()});
+    ui.set_settings_runtime_open_label(t.text_cs("Open runtime folder", "Otevřít složku runtimů").into());
+    ui.set_settings_runtime_open_enabled(ctrl.runtime_folder_available());
     ui.set_settings_runtime_check_label(t.text_cs("Check releases", "Zkontrolovat vydání").into());
     ui.set_settings_runtime_check_enabled(ctrl.can_check_runtime_release());
     ui.set_settings_runtime_check_busy(ctrl.runtime_release_pending().unwrap_or("").into());
@@ -1828,8 +1830,9 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
             }
             if let Some(error) = state.text("error") { lines.push(t.text(error)); }
         }
-        let install_label=ctrl.runtime_install_offer(id).map(|_|t.t_values(
-            if installed.is_some(){"runtime.families_update"}else{"runtime.families_install"},&[("name",&title)]));
+        let install_label=ctrl.runtime_install_offer(id).map(|_|if installed.is_some() {
+            t.t_values("runtime.families_update",&[("name",&title)])
+        } else {t.t("ui.install_569ca49")});
         crate::generated::RuntimeFamilyRow {id:id.into(),title:title.into(),detail:lines.join("\n").into(),status:status.into(),tone:tone.into(),
             install_label:install_label.unwrap_or_default().into(),install_enabled:ctrl.can_install_runtime_release(id)}
     }).collect();
@@ -2159,6 +2162,13 @@ fn paint_overlays(ctrl: &mut Controller, ui: &App) {
     ui.set_dialog_game_settings(ctrl.game_settings.is_some());
     if let Some(draft) = &ctrl.game_settings {
         ui.set_game_settings_name(draft.title.clone().into());
+        let cloud_disable_supported=ctrl.game_cloud_disable_supported(&draft.runtime);
+        ui.set_game_settings_cloud_saves_label(t.text_cs("Disable cloud saves", "Vypnout ukládání do cloudu").into());
+        ui.set_game_settings_cloud_saves_enabled(cloud_disable_supported || draft.cloud_saves_disabled);
+        ui.set_game_settings_cloud_saves_detail(if cloud_disable_supported {
+            t.text_cs("Applies next time you play.","Platí od příštího spuštění.")
+        } else {String::new()}.into());
+        ui.set_game_settings_cloud_saves_disabled(draft.cloud_saves_disabled);
         let tools = &draft.launch_tools;
         ui.set_game_settings_launch_tools(crate::generated::LaunchToolFields {
             general_tab: t.text("General").into(),

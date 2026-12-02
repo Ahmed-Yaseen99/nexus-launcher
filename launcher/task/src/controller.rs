@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 
 use crate::domain::json::{Fields, Json};
 use crate::domain::snapshot::{self, AuthVm, BackendVm, SettingsVm};
-use crate::domain::wire::{DOWNLOAD_FOLDER, EXPORT_APPLICATION_SHORTCUT, EXPORT_DESKTOP_SHORTCUT, EXPORT_DETAIL_SHORTCUT, EXPORT_FOLDER_SHORTCUT, EXPORT_STEAM_SHORTCUT, GAME_FOLDER};
+use crate::domain::wire::{BACKEND_FOLDER,DOWNLOAD_FOLDER, EXPORT_APPLICATION_SHORTCUT, EXPORT_DESKTOP_SHORTCUT, EXPORT_DETAIL_SHORTCUT, EXPORT_FOLDER_SHORTCUT, EXPORT_STEAM_SHORTCUT, GAME_FOLDER, RUNTIME_FOLDER};
 use crate::i18n::Lang;
 use crate::wire::{self, Ready, Wire};
 use crate::generated::App;
@@ -177,7 +177,7 @@ mod install_flow_tests {
     #[test]
     fn desktop_game_choices_share_pad_values_and_reject_headers_unknown_or_busy_selection(){
         let mut ctrl=Controller::new(Lang::new("en"));
-        ctrl.game_settings=Some(GameSettingsDraft{title:"Fixture".into(),locale:"sr-Latn-RS".into(),runtime:"default".into(),runtime_at_open:"default".into(),launch_tools:Default::default(),tools_at_open:Default::default(),package_locales:vec!["cs-CZ".into()],locale_request:None,save_request:None});
+        ctrl.game_settings=Some(GameSettingsDraft{title:"Fixture".into(),locale:"sr-Latn-RS".into(),runtime:"default".into(),runtime_at_open:"default".into(),cloud_saves_disabled:false,cloud_saves_disabled_at_open:false,launch_tools:Default::default(),tools_at_open:Default::default(),package_locales:vec!["cs-CZ".into()],locale_request:None,save_request:None});
         let locale=ctrl.game_locale_options();let system=locale.iter().find(|(key,_,_)|key.is_empty()).unwrap();
         assert_eq!(ctrl.game_setting_key_for_label("game-locale",&system.1),Some(String::new()));
         let custom=locale.iter().find(|(key,_,_)|key=="sr-Latn-RS").unwrap();assert!(custom.2);
@@ -226,9 +226,9 @@ pub struct Controller {
     // Request bookkeeping: host id -> semantic label used by the caller.
     pending: HashMap<String, String>,
     pub pending_kind: HashMap<String, String>,
-    game_folder_query: Option<(String, String, bool)>,
+    game_folder_query: Option<(String, String, &'static str)>,
     retained_log:retained_controller::State,
-    game_folder_result: Option<(std::sync::mpsc::Receiver<Result<(), String>>, bool)>,
+    game_folder_result: Option<(std::sync::mpsc::Receiver<Result<(), String>>, &'static str)>,
     pub snapshot_pending: bool,
     pub initial_pending: bool,
     backend_bootstrap_pending: bool,
@@ -452,6 +452,8 @@ pub struct GameSettingsDraft {
     pub locale: String,
     pub runtime: String,
     runtime_at_open: String,
+    pub cloud_saves_disabled:bool,
+    cloud_saves_disabled_at_open:bool,
     pub launch_tools: LaunchToolsDraft,
     tools_at_open: LaunchToolsDraft,
     pub package_locales: Vec<String>,
@@ -992,16 +994,21 @@ impl Controller {
         }
         if self.page=="settings" && !self.offline_permissions.attempted {self.check_offline_permissions(ui,wire);}
         use std::sync::mpsc::TryRecvError;
-        let Some((reply, download)) = &self.game_folder_result else { return };
+        let Some((reply, method)) = &self.game_folder_result else { return };
         let outcome = match reply.try_recv() {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err("The folder opener stopped before answering.".into()),
             Ok(outcome) => outcome,
         };
-        let success = if *download { "Download folder opened." } else { "Game folder opened." };
+        let success = match *method {
+            DOWNLOAD_FOLDER=>self.lang.text("Download folder opened."),
+            RUNTIME_FOLDER=>self.lang.text_cs("Runtime folder opened.","Složka runtime otevřena."),
+            BACKEND_FOLDER=>self.lang.text_cs("Backend folder opened.","Složka backendu otevřena."),
+            _=>self.lang.text("Game folder opened."),
+        };
         self.game_folder_result = None;
         match outcome {
-            Ok(()) => self.toast(ui, "success", &self.lang.text(success)),
+            Ok(()) => self.toast(ui, "success", &success),
             Err(reason) => self.toast(ui, "error", &self.lang.text(&reason)),
         }
         self.paint(ui);
@@ -1283,9 +1290,23 @@ impl Controller {
 
     fn request_folder(&mut self, ui: &App, wire: &Wire, target: &str, download: bool) {
         let method = if download { DOWNLOAD_FOLDER } else { GAME_FOLDER };
+        self.request_saved_folder(ui,wire,method,target,vec![json!(target)]);
+    }
+
+    pub(crate) fn runtime_folder_available(&self) -> bool {
+        self.page=="settings" && self.dialog.is_none() && self.picker.is_none()
+            && self.runtime_import_root().is_some() && self.folder_available(RUNTIME_FOLDER)
+    }
+
+    pub(crate) fn backend_folder_available(&self)->bool {
+        self.page=="settings" && self.dialog.is_none() && self.picker.is_none()
+            && self.snapshot.flag("nativeBackendManaged")==Some(true) && self.folder_available(BACKEND_FOLDER)
+    }
+
+    fn request_saved_folder(&mut self,ui:&App,wire:&Wire,method:&'static str,target:&str,args:Vec<Value>) {
         if !self.folder_available(method) { return; }
-        match self.send(ui, wire, method, vec![json!(target)], "open-folder") {
-            Ok(request) => self.game_folder_query = Some((request, target.to_owned(), download)),
+        match self.send(ui, wire, method, args, "open-folder") {
+            Ok(request) => self.game_folder_query = Some((request, target.to_owned(), method)),
             Err(reason) => self.toast(ui, "error", &self.lang.text(&reason)),
         }
         self.paint(ui);
@@ -1323,7 +1344,7 @@ impl Controller {
     fn known_channel(method:&str)->bool{
         crate::domain::wire::INVOKE_CHANNELS.contains(&method)
         || matches!(method, crate::core_catalog::ARTWORK | crate::core_social::GAME_INBOX_PREVIEW)
-        || matches!(method,"shutdown"|crate::domain::wire::FINISH_LOCAL_SETUP|crate::domain::wire::CANCEL_LOGIN|crate::domain::wire::SET_SIGNIN_BROWSER|crate::domain::wire::SET_STORE_MARKET|crate::domain::wire::SET_LIBRARY_FILTERS|crate::domain::wire::ACKNOWLEDGE_CLOUD_WARNING|crate::domain::wire::CREDENTIAL_PROVIDER_STATUS|GAME_FOLDER|DOWNLOAD_FOLDER|EXPORT_FOLDER_SHORTCUT|EXPORT_DETAIL_SHORTCUT|EXPORT_APPLICATION_SHORTCUT|EXPORT_DESKTOP_SHORTCUT|EXPORT_STEAM_SHORTCUT)
+        || matches!(method,"shutdown"|crate::domain::wire::FINISH_LOCAL_SETUP|crate::domain::wire::CANCEL_LOGIN|crate::domain::wire::SET_SIGNIN_BROWSER|crate::domain::wire::SET_STORE_MARKET|crate::domain::wire::SET_LIBRARY_FILTERS|crate::domain::wire::ACKNOWLEDGE_CLOUD_WARNING|crate::domain::wire::CREDENTIAL_PROVIDER_STATUS|GAME_FOLDER|DOWNLOAD_FOLDER|RUNTIME_FOLDER|BACKEND_FOLDER|EXPORT_FOLDER_SHORTCUT|EXPORT_DETAIL_SHORTCUT|EXPORT_APPLICATION_SHORTCUT|EXPORT_DESKTOP_SHORTCUT|EXPORT_STEAM_SHORTCUT)
         || matches!(method,"xbox-social-profile"|crate::core_saved_accounts::READ|crate::core::GAME_REMOVAL_PREVIEW|crate::core::GAME_DELETE_FILES)
         || matches!(method,crate::core_save_import::PREVIEW|crate::core_save_import::APPLY|crate::core_save_import::DISMISS|crate::core_save_import::CANCEL)
         || matches!(method,crate::core_runtime_import::rollback::REVIEW)
@@ -1427,6 +1448,7 @@ impl Controller {
         self.paint(ui);
     }
     pub(crate) fn can_import_runtime(&self)->bool{self.runtime_input_idle()&&self.implemented("runtime-family-import")&&self.runtime_import_root().is_some()&&self.pending_chooser.is_none()&&self.dialog.is_none()}
+    pub(crate) fn can_rollback_runtime(&self)->bool{self.runtime_input_idle()&&self.implemented(crate::core_runtime_import::rollback::REVIEW)&&self.runtime_import_root().is_some()&&self.pending_chooser.is_none()&&self.dialog.is_none()}
     pub(crate) fn can_choose_runtime_root(&self)->bool{self.runtime_input_idle()&&self.supports_setting("runtimeRoot")&&self.snapshot.items("games").is_empty()&&self.pending_chooser.is_none()&&self.dialog.is_none()}
     fn begin_runtime_chooser(&mut self,ui:&App,family:&str){
         let root=self.runtime_import_root();let purpose=match family{"root" if self.can_choose_runtime_root()=>ChooserPurpose::NativeRuntimeRoot,"nexus" if self.can_import_runtime()=>ChooserPurpose::RuntimeImportStandard,"nexus-cachyos" if self.can_import_runtime()=>ChooserPurpose::RuntimeImportCachyos,_=>return};
@@ -2024,12 +2046,15 @@ impl Controller {
                 return;
             }
         }
-        if matches!(method.as_str(), GAME_FOLDER | DOWNLOAD_FOLDER) {
-            let Some((request, target, download)) = &self.game_folder_query else { return };
-            if request != id { return; }
-            let download = *download;
-            if (method == DOWNLOAD_FOLDER) != download { return; }
-            let valid = result.get("id").and_then(Value::as_str) == Some(target.as_str());
+        if matches!(method.as_str(), GAME_FOLDER | DOWNLOAD_FOLDER | RUNTIME_FOLDER | BACKEND_FOLDER) {
+            let Some((request, target, expected_method)) = &self.game_folder_query else { return };
+            if request != id || method != *expected_method { return; }
+            let expected_method = *expected_method;
+            let valid = result.get("id").and_then(Value::as_str) == Some(target.as_str())
+                && (expected_method != RUNTIME_FOLDER || self.page=="settings"
+                    && self.runtime_import_root().as_deref()==Some(target.as_str())
+                    && result["folder"].as_str()==Some(target.as_str()))
+                && (expected_method!=BACKEND_FOLDER || self.page=="settings" && self.snapshot.flag("nativeBackendManaged")==Some(true));
             self.game_folder_query = None;
             let outcome = if !ok {
                 Err(error.and_then(|data| data.get("message")).and_then(Value::as_str)
@@ -2044,7 +2069,7 @@ impl Controller {
                 Err("The companion returned a mismatched folder.".into())
             };
             match outcome {
-                Ok(receive) => self.game_folder_result = Some((receive, download)),
+                Ok(receive) => self.game_folder_result = Some((receive, expected_method)),
                 Err(reason) => self.toast(ui, "error", &self.lang.text(&reason)),
             }
             self.paint(ui);
@@ -2555,7 +2580,17 @@ impl Controller {
                 self.paint(ui);
             }
             "component-updates-plan" => {
-                self.show_component_plan(ui,Json::from_value(result));
+                if label=="check-backend-release" {
+                    if self.page=="settings" {
+                        let state=result["items"].get(0).and_then(|row|row["state"].as_str());
+                        let message=match state {
+                            Some("ready")=>self.lang.text_cs("A backend update is available.","Je dostupná aktualizace backendu."),
+                            Some("unchanged")=>self.lang.text_cs("Nexus Backend is up to date.","Nexus Backend je aktuální."),
+                            _=>self.lang.text_cs("No verified backend update is available.","Není dostupná ověřená aktualizace backendu."),
+                        };
+                        self.toast(ui,"info",&message);
+                    }
+                } else {self.show_component_plan(ui,Json::from_value(result));}
                 self.paint(ui);
             }
             "update-settings" => {
@@ -3258,7 +3293,7 @@ impl Controller {
             "runtime-check-release" if ready=>self.check_runtime_release(ui,wire,target),
             "runtime-install-release" if ready=>self.install_runtime_release(ui,wire,target),
             "runtime-rollback" if ready&&self.dialog.is_none()&&self.picker.is_none()=>{
-                if !self.runtime_input_idle()||!matches!(target,"nexus"|"nexus-cachyos"){return;}
+                if !self.can_rollback_runtime()||!matches!(target,"nexus"|"nexus-cachyos"){return;}
                 let method=crate::core_runtime_import::rollback::REVIEW;
                 let args=vec![json!(target)];
                 let title=self.lang.text_cs("Runtime rollback","Návrat runtime");
@@ -3271,6 +3306,12 @@ impl Controller {
             }
             "runtime-import" if ready=>self.begin_runtime_chooser(ui,target),
             "runtime-root-pick" if ready=>self.begin_runtime_chooser(ui,"root"),
+            "settings-backend-folder" if ready&&self.backend_folder_available()=> {
+                self.request_saved_folder(ui,wire,BACKEND_FOLDER,"backend",Vec::new());
+            }
+            "runtime-folder-open" if ready&&self.runtime_folder_available()=> {
+                if let Some(root)=self.runtime_import_root(){self.request_saved_folder(ui,wire,RUNTIME_FOLDER,&root,Vec::new());}
+            }
 
             "dialog-cancel" if self.dialog.as_ref().is_some_and(|d|d.kind=="runtime-import-running")=>self.cancel_runtime_import(ui,wire),
             "add-launcher-to-steam" if ready&&self.launcher_steam_available()=>self.open_steam(ui,wire,None),
@@ -3288,9 +3329,11 @@ impl Controller {
             "game-locale-picker" => self.open_game_locale_picker(ui),
             "game-locale-select"|"game-runtime-select"=>self.select_game_setting_label(ui,if action=="game-locale-select"{"game-locale"}else{"game-runtime"},target),
             "game-settings-edit" => {
+                if target=="cloud-saves-disabled" && value=="true" && !self.game_settings.as_ref().is_some_and(|draft|self.game_cloud_disable_supported(&draft.runtime)) {return;}
                 if let Some(draft) = self.game_settings.as_mut().filter(|draft| draft.save_request.is_none()) {
                     match target {
                         "title" => draft.title = value.to_owned(),
+                        "cloud-saves-disabled" if matches!(value,"true"|"false")=>draft.cloud_saves_disabled=value=="true",
                         "dual-sense" => draft.launch_tools.dual_sense = value == "true",
                         "dual-shock-4" => draft.launch_tools.dual_shock_4 = value == "true",
                         "mango-hud" => draft.launch_tools.mango_hud = value == "true",
@@ -3544,7 +3587,7 @@ impl Controller {
                         detail:self.lang.text_cs("Verified component updates are ready. Restart Nexus to finish.","Ověřené aktualizace jsou připravené. Restartuj Nexus pro dokončení."),
                         cancel:self.lang.text_cs("Not now","Teď ne"),confirm:Some(self.lang.text_cs("Restart Nexus","Restartovat Nexus")),danger:None,busy:false});
                     self.paint(ui);
-                } else if let Some(plan)=crate::domain::snapshot::pending_component_plan(&self.snapshot) {
+                } else if let Some(plan)=crate::domain::snapshot::pending_component_plan(&self.snapshot).filter(|plan|plan.text("scope")!=Some("backend")) {
                     self.navigate_live(ui,wire,"settings");
                     self.show_component_plan(ui,plan);
                 }
@@ -3583,6 +3626,12 @@ impl Controller {
                 self.send_account_action(ui, wire, "account-refresh");
             }
             "settings-runtime-scan" if ready => self.refresh_settings_runtimes(ui, wire),
+            "settings-backend-check" if ready && self.page=="settings" && self.can_check_component_updates()=>{
+                if let Err(reason)=self.send(ui,wire,"component-updates-plan",vec![json!("backend")],"check-backend-release") {
+                    self.toast(ui,"error",&self.lang.text(&reason));
+                }
+                self.paint(ui);
+            }
             "settings-backend-check" if ready && self.page == "settings" && !self.implemented("component-updates-plan") && self.can_check_backend_packages() => {
                 if let Err(reason) = self.send(ui, wire, crate::core_components::BACKEND_CHECK, Vec::new(), "backend-check") {
                     self.toast(ui, "error", &self.lang.text(&reason));
@@ -3594,9 +3643,13 @@ impl Controller {
                     self.begin_chooser(ui, ChooserPurpose::ImportBackend, None);
                 }
             }
-            "settings-backend-update" => {
-                if ready {
-                    let _ = self.send(ui, wire, "backend-update", Vec::new(), "backend-update");
+            "settings-backend-update" if ready && self.page=="settings"=>{
+                if self.implemented("component-updates-plan") {
+                    if let Some(plan)=self.pending_backend_update().filter(|plan|self.can_apply_component_plan(plan)) {
+                        self.show_component_plan(ui,plan);
+                    }
+                } else if self.implemented("backend-update") {
+                    let _=self.send(ui,wire,"backend-update",Vec::new(),"backend-update");
                 }
             }
             "settings-field" => {
@@ -3723,6 +3776,10 @@ impl Controller {
         self.snapshot.child("downloadBandwidth").is_some_and(|vm| vm.flag("locked") == Some(true))
     }
 
+    pub(crate) fn backend_release_check_pending(&self)->bool {
+        self.backend_package_check_pending() || self.pending_labels.values().any(|label|label=="check-backend-release")
+    }
+
     pub(crate) fn backend_package_check_pending(&self) -> bool {
         self.pending.values().any(|method| matches!(method.as_str(),crate::core_components::BACKEND_CHECK | crate::core_components::BACKEND_VERIFY_DOWNLOAD))
     }
@@ -3736,18 +3793,17 @@ impl Controller {
     fn show_component_plan(&mut self, ui:&App, plan:Json) {
         if self.page!="settings" || self.dialog.is_some() || self.picker.is_some() {return;}
         let applicable = self.can_apply_component_plan(&plan);
-        let mut lines = vec![self.lang.text(if applicable {
-            "Confirm to update only the ready components below. Game files, prefixes and saves stay in place."
-        } else { "This check does not install or update any components." })];
+        let mut lines = Vec::new();
         for item in plan.items("items").iter().take(12) {
             let (Some(label), Some(state)) = (item.text("label"), item.text("state")) else { continue };
-            let status = self.lang.t(match state {
-                "ready" => "updates.ready",
-                "unchanged" => "updates.unchanged",
-                "skipped" => "updates.skipped",
-                "deferred" => "updates.deferred",
+            let status = match (item.text("component"),state) {
+                (_,"ready") => self.lang.t("updates.ready"),
+                (_,"unchanged") => self.lang.t("updates.unchanged"),
+                (Some("launcher"),"deferred") => self.lang.text_cs("No update offered", "Žádná aktualizace v nabídce"),
+                (_,"skipped") => self.lang.t("updates.skipped"),
+                (_,"deferred") => self.lang.text_cs("Unavailable", "Nedostupné"),
                 _ => continue,
-            });
+            };
             let label: String = label.chars().take(112).collect();
             let version = |key| item.text(key).filter(|v| v.len() <= 80 && !v.chars().any(char::is_control));
             let versions = match (version("currentVersion"), version("targetVersion")) {
@@ -3756,26 +3812,40 @@ impl Controller {
                 (_, Some(target)) => format!(" ({target})"),
                 _ => String::new(),
             };
-            let mut row = format!("{label}: {status}{versions}");
-            if let Some(reason)=item.text("reason").filter(|s|s.len()<=800&&!s.chars().any(char::is_control)){
-                row.push_str(&format!("\n{}",self.lang.text(reason)));
-            }else if item.text("component") == Some("launcher") && state == "deferred" {
-                row.push_str(&format!("\n{}", self.lang.text("This build has no native launcher update channel.")));
-            }
-            lines.push(row);
+            lines.push(format!("{label}: {status}{versions}"));
         }
-        if lines.len() == 1 { lines.push(self.lang.text("No component update results are available.")); }
+        if lines.is_empty() { lines.push(self.lang.text("No component update results are available.")); }
+        let backend=plan.text("scope")==Some("backend");
+        if applicable && backend {lines.push(self.lang.text_cs("Only Nexus Backend will be updated. Restart Nexus to use the new version.","Aktualizuje se jen Nexus Backend. Nová verze se použije po restartu Nexusu."));}
         self.dialog = Some(DialogState {
             kind: "component-update-preview".into(), target: plan.string("id"),
-            title: self.lang.text_cs("Component updates", "Aktualizace součástí"), detail: lines.join("\n\n"),
-            cancel: self.lang.t("ui.close_7d9eb7a"), confirm: applicable.then(|| self.lang.text_cs("Update all", "Aktualizovat vše")), danger: None, busy: false,
+            title: if backend {self.lang.text_cs("Nexus Backend update","Aktualizace backendu Nexus")} else {self.lang.text_cs("Component updates", "Aktualizace součástí")}, detail: lines.join("\n\n"),
+            cancel: self.lang.t("ui.close_7d9eb7a"), confirm: applicable.then(|| if backend {self.lang.text_cs("Update backend","Aktualizovat backend")} else {self.lang.text_cs("Update all", "Aktualizovat vše")}), danger: None, busy: false,
         });
         self.component_update_plan = applicable.then_some(plan);
         self.component_update_retry = None;
         self.paint(ui);
     }
+    pub(crate) fn pending_backend_update(&self)->Option<Json> {
+        let status=self.snapshot.child("componentUpdates")?;
+        let backend=status.child("backend")?;
+        let plan=backend.child("plan")?;
+        let id=plan.text("id")?;
+        (status.flag("running")!=Some(true) && plan.text("scope")==Some("backend")
+            && backend.child("result").and_then(|v|v.text("planId"))!=Some(id)
+            && plan.flag("nativeApplySupported")==Some(true)
+            && matches!(plan.items("items"),[row] if row.text("id")==Some("backend") && row.text("component")==Some("backend") && row.text("state")==Some("ready"))
+            && plan.text("createdAt").and_then(|at|chrono::DateTime::parse_from_rfc3339(at).ok())
+                .is_some_and(|at|(0..300).contains(&chrono::Utc::now().signed_duration_since(at).num_seconds())))
+            .then(||plan.clone())
+    }
+
+    pub(crate) fn backend_update_enabled(&self)->bool {
+        self.dialog.is_none() && self.picker.is_none() && self.pending_backend_update().is_some_and(|plan|self.can_apply_component_plan(&plan))
+    }
+
     pub(crate) fn component_update_ready(&self) -> bool {
-        crate::domain::snapshot::pending_component_plan(&self.snapshot).is_some()
+        crate::domain::snapshot::pending_component_plan(&self.snapshot).is_some_and(|plan|plan.text("scope")!=Some("backend"))
     }
 
     pub fn component_update_check_pending(&self) -> bool {
@@ -3864,8 +3934,11 @@ impl Controller {
 
     pub fn component_update_phase(&self, plan_id: &str) -> Option<String> {
         let status = self.snapshot.child("componentUpdates")?;
-        if status.flag("running") != Some(true) || status.child("plan")?.text("id") != Some(plan_id) { return None; }
-        let phase: String = status.text("phase")?.chars().filter(|ch| !ch.is_control()).take(112).collect();
+        if status.flag("running") != Some(true) {return None;}
+        let section=if status.child("plan").and_then(|p|p.text("id"))==Some(plan_id) {status} else {
+            status.child("backend").filter(|b|b.child("plan").and_then(|p|p.text("id"))==Some(plan_id))?
+        };
+        let phase: String = section.text("phase")?.chars().filter(|ch| !ch.is_control()).take(112).collect();
         (!phase.is_empty()).then_some(phase)
     }
 
@@ -4536,13 +4609,19 @@ impl Controller {
         self.paint(ui);
     }
 
+    pub(crate) fn game_cloud_disable_supported(&self, selection:&str)->bool {
+        let family=match selection {"default"|"nexus"=>"nexus","nexus-cachyos"=>"nexus-cachyos",_=>return false};
+        self.snapshot.child("runtime").is_some_and(|runtime|runtime.items("variants").iter().any(|r|
+            r.text("id")==Some(family) && r.flag("cloudSaveDisableSupported")==Some(true)))
+    }
+
     fn game_runtime_key(&self, id: &str) -> Vec<Option<Json>> {
         let game = self.snapshot.items("games").iter().find(|v| v.text("id") == Some(id));
         let settings = self.snapshot.child("settings");
         let runtime = self.snapshot.child("runtime");
         let backend = self.snapshot.child("backend");
         let auth = self.snapshot.child("auth");
-        ["id", "path", "storeId", "installState", "importIdentity", "installedVersion", "packageName", "executable", "runtime", "runtimePrefixes", "runtimePrefixIdentity", "runtimeBuild", "runtimeSeparatePrefix", "importedRuntimeContext", "launchTools", "locale", "licenseAccount"]
+        ["id", "path", "storeId", "installState", "importIdentity", "installedVersion", "packageName", "executable", "runtime", "runtimePrefixes", "runtimePrefixIdentity", "runtimeBuild", "runtimeSeparatePrefix", "importedRuntimeContext", "launchTools", "locale", "licenseAccount", "cloudSavesDisabled"]
             .into_iter().map(|key| game.and_then(|v| v.child(key)).cloned())
             .chain(["runtimeRoot", "winePath", "market"].into_iter().map(|key| settings.and_then(|v| v.child(key)).cloned()))
             .chain(["stored", "username"].into_iter().map(|key| auth.and_then(|v| v.child(key)).cloned()))
@@ -5611,6 +5690,7 @@ impl Controller {
         let locale = game.string("locale");
         let runtime = game.text("runtime").unwrap_or("default").to_owned();
         let launch_tools = LaunchToolsDraft::from_game(game);
+        let cloud_saves_disabled=game.flag("cloudSavesDisabled")==Some(true);
         self.dialog = Some(DialogState {
             kind: "game-settings".into(), target: id.to_owned(), title: self.lang.t("ui.game_settings_fece860"),
             detail: String::new(), cancel: self.lang.t("ui.cancel_19766ed"),
@@ -5619,6 +5699,7 @@ impl Controller {
         let locale_request = self.send(ui, wire, "game-locales", vec![json!(id)], "game-locales").ok();
         self.game_settings = Some(GameSettingsDraft {
             title, locale, runtime_at_open: runtime.clone(), runtime,
+            cloud_saves_disabled,cloud_saves_disabled_at_open:cloud_saves_disabled,
             tools_at_open: launch_tools.clone(), launch_tools,
             package_locales: Vec::new(), locale_request, save_request: None,
         });
@@ -6124,6 +6205,11 @@ impl Controller {
             "cancel-download" => self.submit_download_cancel(ui,wire,false),
             "game-settings" => {
                 let Some(draft) = self.game_settings.as_ref().filter(|draft| !draft.title.trim().is_empty()) else { return };
+                if draft.cloud_saves_disabled && (draft.runtime!=draft.runtime_at_open || !draft.cloud_saves_disabled_at_open)
+                    && !self.game_cloud_disable_supported(&draft.runtime) {
+                    if let Some(dialog)=self.dialog.as_mut(){dialog.detail=self.lang.text_cs("This runtime cannot disable cloud saves. Choose a newer runtime or turn off this option.","Tento runtime neumí vypnout cloudové savy. Vyber novější runtime nebo tuto volbu vypni.");}
+                    self.paint(ui);return;
+                }
                 let mut patch = json!({"title": draft.title.trim(), "locale": draft.locale.trim()});
                 if draft.runtime != draft.runtime_at_open {
                     if draft.runtime != "default" && !snapshot::runtime_family_installed(&self.snapshot, &draft.runtime) {
@@ -6137,6 +6223,9 @@ impl Controller {
                 }
                 if draft.launch_tools != draft.tools_at_open {
                     patch["launchTools"] = draft.launch_tools.patch();
+                }
+                if draft.cloud_saves_disabled!=draft.cloud_saves_disabled_at_open {
+                    patch["cloudSavesDisabled"]=draft.cloud_saves_disabled.into();
                 }
                 match self.send(ui, wire, "update-game", vec![json!(dialog.target), patch], "game-settings") {
                     Ok(id) => {

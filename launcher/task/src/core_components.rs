@@ -316,28 +316,50 @@ fn discover_initial_runtime_reviews(root:&Path,cancel:&AtomicBool,mut read:impl 
     Ok(reviews)
 }
 
+fn backend_only_plan(current:Option<&str>,cancel:&AtomicBool,read:impl FnMut(&str,u64)->io::Result<Vec<u8>>)->io::Result<(Value,Vec<ApprovedRelease>)> {
+    check(cancel)?;
+    let (row,target)=crate::core_backend_release::plan(current,read);
+    check(cancel)?;
+    let mut plan=json!({"id":nonce()?,"scope":"backend","createdAt":chrono::Utc::now().to_rfc3339(),"nativeApplySupported":target.is_some(),"items":[row]});
+    if let Some(target)=target {plan["backendReview"]=json!({"version":target.version,"sdk":target.sdk,"token":target.token});}
+    Ok((plan,Vec::new()))
+}
+
 fn discover(snapshot:&Value,cancel:&AtomicBool)->io::Result<(Value,Vec<ApprovedRelease>)> {
-    let (mut view,targets)=discover_base(snapshot,cancel)?;
-    // Upgrade discovery follows installed channels. Review stable first-install
-    // metadata for both missing families without adding either to Update all.
-    if let Ok(root)=crate::core_runtime::configured_root(snapshot) {
-        view["initialRuntimeReviews"]=discover_initial_runtime_reviews(&root,cancel,|url,max|fetch(url,max,cancel))?;
-    }
-    let (launcher,launcher_target)=crate::core_launcher_release::plan_install(env!("CARGO_PKG_VERSION"),|url,limit|fetch(url,limit,cancel));
-    view["items"].as_array_mut().unwrap().push(launcher);
-    if let Some(target)=launcher_target {
-        view["launcherReview"]=target.wire();view["nativeApplySupported"]=true.into();
-    }
-    check(cancel)?;
-    let version=fs::metadata("/proc/self").and_then(|m|crate::core_account::backend_version(std::os::unix::fs::MetadataExt::uid(&m))).ok();
-    let (row,backend)=crate::core_backend_release::plan(version,|url,limit|fetch(url,limit,cancel));
-    view["items"][0]=row;
-    if let Some(backend)=backend {
-        view["backendReview"]=json!({"version":backend.version,"sdk":backend.sdk,"token":backend.token});
-        view["nativeApplySupported"]=true.into();
-    }
-    check(cancel)?;
-    Ok((view,targets))
+    std::thread::scope(|scope| {
+        check(cancel)?;
+        let launcher=std::thread::Builder::new().name("nexus-launcher-release".into()).spawn_scoped(scope,||{
+            crate::core_launcher_release::plan_install(env!("CARGO_PKG_VERSION"),|url,limit|fetch(url,limit,cancel))
+        })?;
+        let backend=std::thread::Builder::new().name("nexus-backend-release".into()).spawn_scoped(scope,||{
+            let version=fs::metadata("/proc/self").and_then(|m|crate::core_account::backend_version(std::os::unix::fs::MetadataExt::uid(&m))).ok();
+            crate::core_backend_release::plan(version,|url,limit|fetch(url,limit,cancel))
+        })?;
+        let runtime=(|| {
+            let (mut view,targets)=discover_base(snapshot,cancel)?;
+            // Look up first installs as well, but don't add them to Update all.
+            if let Ok(root)=crate::core_runtime::configured_root(snapshot) {
+                view["initialRuntimeReviews"]=discover_initial_runtime_reviews(&root,cancel,|url,max|fetch(url,max,cancel))?;
+            }
+            Ok::<_,io::Error>((view,targets))
+        })();
+        let launcher=launcher.join().map_err(|_|invalid("Launcher release check could not finish"));
+        let backend=backend.join().map_err(|_|invalid("Backend release check could not finish"));
+        check(cancel)?;
+        let (mut view,targets)=runtime?;
+        let (row,launcher_target)=launcher?;
+        view["items"].as_array_mut().unwrap().push(row);
+        if let Some(target)=launcher_target {
+            view["launcherReview"]=target.wire();view["nativeApplySupported"]=true.into();
+        }
+        let (row,backend)=backend?;
+        view["items"][0]=row;
+        if let Some(backend)=backend {
+            view["backendReview"]=json!({"version":backend.version,"sdk":backend.sdk,"token":backend.token});
+            view["nativeApplySupported"]=true.into();
+        }
+        Ok((view,targets))
+    })
 }
 #[cfg(test)]
 fn discover_with_launcher(snapshot:&Value,cancel:&AtomicBool,read_launcher:impl FnMut(&str,u64)->io::Result<Vec<u8>>)->io::Result<(Value,Vec<ApprovedRelease>)> {
@@ -374,8 +396,14 @@ fn discover_base(snapshot:&Value,cancel:&AtomicBool)->io::Result<(Value,Vec<Appr
     check(cancel)?;
     Ok((json!({"id":nonce()?,"createdAt":chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).to_rfc3339(),"nativeApplySupported":!targets.is_empty(),"items":items}),targets))
 }
+fn backend_committed(result:&io::Result<Value>)->bool {
+    result.as_ref().is_ok_and(|report|report["items"].as_array().is_some_and(|rows|
+        rows.iter().any(|row|row["id"]=="backend" && row["committed"]==true)))
+}
+
 enum CheckKind {
     Batch,
+    BackendPlan,
     Runtime(Review),
     Backend,
     BackendDownload,
@@ -393,7 +421,7 @@ impl Drop for Job {
         if let Some(worker) = self.worker.take() {
             // Batch discovery has no subprocess or persistent writes. A
             // closing launcher need not wait for a failed metadata connection.
-            if !matches!(self.kind,CheckKind::Batch) {let _=worker.join();}
+            if !matches!(self.kind,CheckKind::Batch | CheckKind::BackendPlan) {let _=worker.join();}
         }
     }
 }
@@ -405,35 +433,42 @@ pub(crate) struct Planner {
     policies: std::collections::BTreeMap<&'static str, (Review,Option<String>)>,
     batch:batch::State,
     backend_review:Option<(String,std::time::Instant)>,
+    backend_plan:Option<(std::time::Instant,Value)>,
+    backend_batch:batch::State,
 }
 impl Planner {
     pub fn busy(&self) -> bool {
-        self.job.is_some() || self.batch.running()
+        self.job.is_some() || self.applying()
     }
-    pub fn applying(&self)->bool {self.batch.running()}
+    pub fn applying(&self)->bool {self.batch.running() || self.backend_batch.running()}
     pub fn cancel_owned(&self) {
-        self.batch.cancel();
+        self.batch.cancel();self.backend_batch.cancel();
         if let Some(job) = &self.job {
             job.cancel.store(true, Ordering::Release);
         }
     }
     pub fn drop_discovery(&mut self) {
-        if self.job.as_ref().is_some_and(|job|matches!(job.kind,CheckKind::Batch)) {self.job.take();}
+        if self.job.as_ref().is_some_and(|job|matches!(job.kind,CheckKind::Batch|CheckKind::BackendPlan)) {self.job.take();}
     }
     pub fn status(&self, snapshot: &Value) -> Value {
         let root = crate::core_runtime::configured_root(snapshot).ok();
         let plan = self
             .last
             .as_ref()
-            .filter(|(context, _)| *context == root)
+            .filter(|(context,_)| *context==root)
             .map(|(_, plan)| plan);
-        match plan {
-            Some(plan) => {
-                let mut view=json!({"running":self.busy(),"plan":plan});
-                self.batch.project(&mut view);view
-            }
-            None => json!({"running":self.busy()}),
+        let mut view=json!({"running":self.busy(),"applying":self.applying()});
+        if let Some(plan)=plan {
+            view["plan"]=plan.clone();self.batch.project(&mut view);
         }
+        if let Some((at,plan))=&self.backend_plan {
+            // Preserve a running operation's progress after its approval window.
+            if at.elapsed()<Duration::from_secs(300) || self.backend_batch.running() {
+                let mut backend=json!({"plan":plan});self.backend_batch.project(&mut backend);
+                view["backend"]=backend;
+            }
+        }
+        view
     }
     pub fn start(&mut self, request: &str, snapshot: &Value) -> io::Result<()> {
         if self.busy() {
@@ -456,6 +491,19 @@ impl Planner {
         });
         Ok(())
     }
+    pub fn start_backend_plan(&mut self,request:&str)->io::Result<()> {
+        if self.busy(){return Err(invalid("A component update check is already running"));}
+        let cancel=Arc::new(AtomicBool::new(false));let signal=cancel.clone();
+        let worker=std::thread::Builder::new().name("nexus-backend-update-check".into()).spawn(move|| {
+            use std::os::unix::fs::MetadataExt;
+            let current=fs::metadata("/proc/self").and_then(|m|crate::core_account::backend_version(m.uid())).ok();
+            backend_only_plan(current,&signal,|url,limit|fetch(url,limit,&signal))
+        })?;
+        self.backend_plan=None;self.backend_batch.reset(Vec::new());
+        self.job=Some(Job{request:request.into(),root:None,kind:CheckKind::BackendPlan,cancel,worker:Some(worker)});
+        Ok(())
+    }
+
     pub fn start_backend_check(&mut self, request: &str) -> io::Result<()> {
         if self.busy() { return Err(invalid("A component update check is already running")); }
         let cancel = Arc::new(AtomicBool::new(false));
@@ -556,13 +604,27 @@ impl Planner {
     }
     pub fn start_batch(&mut self,profile:&Path,request:&str,snapshot:&Value,args:&[Value],retry:bool)->io::Result<()> {
         if self.busy() {return Err(invalid("A component operation is already running"));}
+        if let Some((at,plan))=self.backend_plan.as_ref().filter(|(_,plan)|args.first()==plan.get("id")) {
+            if at.elapsed()>=Duration::from_secs(300){return Err(stale("The backend update check expired. Check again."));}
+            return self.backend_batch.start(profile,request,plan,args,retry);
+        }
         let (context,plan)=self.last.as_ref().ok_or_else(||invalid("The component update plan is stale. Check again."))?;
         if crate::core_runtime::configured_root(snapshot).ok().as_ref()!=context.as_ref() {
             return Err(stale("The component update folder changed. Check again."));
         }
         self.batch.start(profile,request,plan,args,retry)
     }
-    pub fn poll_batch(&mut self)->Option<(String,io::Result<Value>)> {self.batch.poll()}
+    pub fn poll_batch(&mut self)->Option<(String,io::Result<Value>)> {
+        if let Some(result)=self.batch.poll() {
+            if backend_committed(&result.1){self.backend_plan=None;self.backend_batch.reset(Vec::new());}
+            return Some(result);
+        }
+        let result=self.backend_batch.poll()?;
+        // A general plan can contain stale backend/runtime dependencies after
+        // the backend pointer changes. A check alone must not discard it.
+        if backend_committed(&result.1){self.last=None;self.batch.reset(Vec::new());}
+        Some(result)
+    }
     pub fn ready(&self) -> bool {
         self.job
             .as_ref()
@@ -580,7 +642,7 @@ impl Planner {
             .unwrap()
             .join()
             .unwrap_or_else(|_| Err(invalid("Component update check worker failed")));
-        if !matches!(job.kind, CheckKind::Backend | CheckKind::BackendDownload) && crate::core_runtime::configured_root(current).ok() != job.root {
+        if !matches!(job.kind, CheckKind::Backend | CheckKind::BackendDownload | CheckKind::BackendPlan) && crate::core_runtime::configured_root(current).ok() != job.root {
             result = Err(invalid(
                 "The component update context changed. Check again.",
             ));
@@ -597,6 +659,10 @@ impl Planner {
                     self.record_initial_runtime_reviews(job.root.as_deref(),&mut plan);
                     self.last = Some((job.root.clone(),plan.clone()));
                     self.batch.reset(targets);
+                }
+                CheckKind::BackendPlan => {
+                    self.backend_plan=Some((std::time::Instant::now(),plan.clone()));
+                    self.backend_batch.reset(Vec::new());
                 }
                 CheckKind::Backend => {
                     let release=&plan["release"];

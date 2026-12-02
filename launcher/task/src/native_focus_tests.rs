@@ -348,7 +348,7 @@ fn compiled_scene_routes_actual_select_hit_to_its_original_callback(){
  eprintln!("[native-ui-feedback] featured-background-detail=true primary-callback-isolated=true social-tabs-stable=true close-stable=true redundant-refresh-absent=true");
  // Runtime reply must repaint after removing pending; the earlier snapshot was still busy.
  {let mut c=ctrl.borrow_mut();c.dialog=None;c.social_open=false;c.search_open=false;c.intent(&ui,&wire,"native-scene-fixture",&crate::domain::connection::Connection::Ready,"detail-close","","");c.page="settings".into();c.implemented.extend(["runtime-families","runtime-family-import"].into_iter().map(str::to_string));c.apply_snapshot(&ui,&serde_json::json!({"settings":{"firstRunCompleted":true,"runtimeRoot":"/owned/runtimes"},"runtime":{"root":"/owned/runtimes","variants":[]},"games":[]}));}while request_frames.try_recv().is_ok(){}
- ctrl.borrow_mut().intent(&ui,&wire,"native-scene-fixture",&crate::domain::connection::Connection::Ready,"settings-runtime-scan","","");assert!(ui.get_settings_runtime_scan_busy());let raw=request_frames.try_recv().unwrap();let request:serde_json::Value=serde_json::from_slice(&raw[4..]).unwrap();assert_eq!(request["method"],"runtime-families");let id=request["id"].as_str().unwrap();wire.complete_request(id);ctrl.borrow_mut().response(&ui,&wire,id,true,&serde_json::json!([]),None);assert!(!ui.get_settings_runtime_scan_busy());assert!(ui.get_settings_runtime_import_enabled());
+ ctrl.borrow_mut().intent(&ui,&wire,"native-scene-fixture",&crate::domain::connection::Connection::Ready,"settings-runtime-scan","","");assert!(ui.get_settings_runtime_scan_busy());let raw=request_frames.try_recv().unwrap();let request:serde_json::Value=serde_json::from_slice(&raw[4..]).unwrap();assert_eq!(request["method"],"runtime-families");let id=request["id"].as_str().unwrap();wire.complete_request(id);ctrl.borrow_mut().response(&ui,&wire,id,true,&serde_json::json!([]),None);assert!(!ui.get_settings_runtime_scan_busy());
  // Actual catalog-search debounce, stale query rejection and precise suggestion activation.
  {let mut c=ctrl.borrow_mut();c.page="home".into();c.implemented.push("catalog-search".into());c.intent(&ui,&wire,"native-scene-fixture",&crate::domain::connection::Connection::Ready,"search-edit","","Call");c.global_suggest_after=Some(std::time::Instant::now());c.advance_global_search(&ui,&wire);}let raw=request_frames.try_recv().unwrap();let first:serde_json::Value=serde_json::from_slice(&raw[4..]).unwrap();assert_eq!(first["method"],"catalog-search");assert_eq!(first["args"],serde_json::json!(["Call"]));
  {let mut c=ctrl.borrow_mut();c.intent(&ui,&wire,"native-scene-fixture",&crate::domain::connection::Connection::Ready,"search-edit","","Call Of");c.global_suggest_after=Some(std::time::Instant::now());c.advance_global_search(&ui,&wire);}let raw=request_frames.try_recv().unwrap();let second:serde_json::Value=serde_json::from_slice(&raw[4..]).unwrap();let id=first["id"].as_str().unwrap();wire.complete_request(id);ctrl.borrow_mut().response(&ui,&wire,id,true,&serde_json::json!({"products":[{"productId":"9NJDD0JGPP2Q","title":"Stale query"}]}),None);assert!(ctrl.borrow().global_suggestions.is_none());let id=second["id"].as_str().unwrap();wire.complete_request(id);ctrl.borrow_mut().response(&ui,&wire,id,true,&serde_json::json!({"products":[{"productId":"9NJDD0JGPP2Q","title":"Inert matching catalog game","publisher":"Fixture publisher"}]}),None);frame();let result=ui.get_search_results().row_data(0).unwrap();assert_eq!(result.title,"Inert matching catalog game");assert_eq!(result.id,"catalog:9NJDD0JGPP2Q");ctrl.borrow_mut().focus_moved(&ui,result.focus_id);let g=ctrl.borrow().paint_generation;let rect=ctrl.borrow().activation_rect(result.focus_id,g,&ui).unwrap();crate::app::activate_scene_control(&ui,result.focus_id,rect);assert!(ctrl.borrow().detail.open);assert_eq!(ctrl.borrow().detail.product_id,"9NJDD0JGPP2Q");
@@ -2295,7 +2295,7 @@ fn compiled_runtime_release_checks_both_families_before_first_install() {
         let position=LogicalPosition::new(x,650.);ui.window().dispatch_event(WindowEvent::PointerMoved{position});
         ui.window().dispatch_event(WindowEvent::PointerScrolled{position,delta_x:0.,delta_y:570.-y});draw();}
         let hit=hits.borrow()[&id];click(hit);draw();};
-    ctrl.borrow_mut().paint(&ui);draw();assert!(ui.get_settings_runtime_check_enabled());assert!(!ui.get_settings_runtime_import_enabled());
+    ctrl.borrow_mut().paint(&ui);draw();assert!(ui.get_settings_runtime_check_enabled());
     to_frame(6147,&mut draw);
     let request:Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
     assert_eq!(request["method"],"runtime-family-check");assert_eq!(request["args"],json!(["nexus",{"allowCachyos":false,"allowPrerelease":false}]));
@@ -2470,29 +2470,74 @@ fn compiled_verbose_logging_toggle_only_saves_on_explicit_click() {
 }
 
 #[test]
-fn settings_have_one_update_entry_and_no_saved_data_import() {
+fn search_header_shares_the_tab_background_without_a_divider() {
+    const W:usize=1440;
+    const H:usize=900;
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock=Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform{window:window.clone(),clock:clock.clone()})).unwrap();
+    let ui=crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(W as u32,H as u32));ui.show().unwrap();
+    let mut controller=Controller::new(crate::i18n::Lang::new("en"));
+    controller.apply_snapshot(&ui,&serde_json::json!({"settings":{"firstRunCompleted":true},"games":[]}));
+    let mut pixels=vec![Rgb8Pixel::default();W*H];
+    for page in ["library","store","downloads","settings"] {
+        controller.page=page.into();controller.paint(&ui);
+        for _ in 0..4 {
+            clock.set(clock.get()+Duration::from_millis(32));slint::platform::update_timers_and_animations();
+            window.draw_if_needed(|r|{r.render(&mut pixels,W);});
+        }
+        // Sample the canvas just inside the left edge, outside the buttons and cards.
+        for y in [16,60,61,62,70] {
+            assert_eq!(pixels[y*W+250],Rgb8Pixel{r:29,g:31,b:36},"{page} header row {y}");
+        }
+    }
+}
+
+#[test]
+fn settings_have_a_scoped_backend_update_and_no_saved_data_import() {
     use serde_json::json;
     let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     let clock=Rc::new(Cell::new(Duration::ZERO));
     slint::platform::set_platform(Box::new(ScenePlatform{window:window.clone(),clock:clock.clone()})).unwrap();
     let ui=crate::generated::App::new().unwrap();window.set_size(PhysicalSize::new(1440,1100));ui.show().unwrap();
     let mut c=Controller::new(crate::i18n::Lang::new("en"));c.page="settings".into();
-    c.implemented.extend(["component-updates-plan", "backend-check-update", "read-backend-diagnostic-log", "preview-save-import"].map(str::to_owned));
-    let hits=Rc::new(RefCell::new(std::collections::HashSet::new()));let render=hits.clone();
-    ui.global::<crate::generated::Focus>().on_publish(move|_,id,_,_,_,_,_,enabled|{if enabled {render.borrow_mut().insert(id);}});
-    c.apply_snapshot(&ui,&json!({"settings":{"firstRunCompleted":true,"runtimeRoot":"/private/runtime-fixture"},"nativeBackendVersion":"0.2.17","portableBackend":{"baseVersion":"0.2.15"},"games":[]}));
+    c.implemented.extend(["component-updates-plan", "component-updates-apply", "backend-check-update", "backend-folder", "read-backend-diagnostic-log", "preview-save-import", "update-settings", "update-installed-game", "runtime-family-import", "runtime-folder"].map(str::to_owned));
+    let hits=Rc::new(RefCell::new(std::collections::HashMap::new()));let render=hits.clone();
+    ui.global::<crate::generated::Focus>().on_publish(move|_,id,_,_,y,_,_,enabled|{if enabled {render.borrow_mut().insert(id,y);}});
+    c.apply_snapshot(&ui,&json!({"settings":{"firstRunCompleted":true,"runtimeRoot":"/private/runtime-fixture","closeToTray":true},"editableSettings":["closeToTray","autoAddGamesToSteam","autoUpdateGames"],"nativeBackendVersion":"0.2.17","nativeBackendManaged":true,"portableBackend":{"baseVersion":"0.2.15"},"games":[]}));
     assert_eq!(ui.get_settings_portable_detail(),"0.2.17");
     assert!(!ui.get_settings_runtime_detail().contains("/private/"));
     let mut pixels=vec![Rgb8Pixel::default();1440*1100];
     for _ in 0..8 {clock.set(clock.get()+Duration::from_millis(40));slint::platform::update_timers_and_animations();window.draw_if_needed(|r|{r.render(&mut pixels,1440);});}
-    assert_eq!(ui.get_settings_launcher_version(),"0.6.0");assert!(hits.borrow().contains(&6120));
-    for id in [6140,6185,6198] {assert!(!hits.borrow().contains(&id));}
+    assert_eq!(ui.get_settings_launcher_version(),"0.6.0");
+    let positions=hits.borrow();
+    assert!(positions[&6110] < positions[&6120]);
+    assert!(positions.contains_key(&6158));
+    assert_eq!(positions[&6140],positions[&6148]);
+    assert_eq!(positions[&6140],positions[&6159]);
+    for id in [6145,6146,6185,6198] {assert!(!positions.contains_key(&id));}
+    drop(positions);
     let (wire,frames)=crate::wire::Wire::capturing_for_tests();
     let ready=&crate::domain::connection::Connection::Ready;
-    for removed in ["settings-backend-check","settings-save-import"] {
-        c.intent(&ui,&wire,"fixture",ready,removed,"","");
-        assert!(frames.try_recv().is_err());assert!(c.dialog.is_none());
-    }
+    c.intent(&ui,&wire,"fixture",ready,"settings-save-import","","");
+    assert!(frames.try_recv().is_err());assert!(c.dialog.is_none());
+    c.intent(&ui,&wire,"fixture",ready,"settings-backend-check","","");
+    let check:serde_json::Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+    assert_eq!(check["method"],"component-updates-plan");assert_eq!(check["args"],json!(["backend"]));
+    let check_id=check["id"].as_str().unwrap();
+    let plan=json!({"id":"backend-fixture","scope":"backend","createdAt":chrono::Utc::now().to_rfc3339(),"nativeApplySupported":true,
+        "items":[{"id":"backend","component":"backend","state":"ready","label":"Nexus Backend","currentVersion":"0.2.17","targetVersion":"0.2.18"}]});
+    c.apply_snapshot(&ui,&json!({"settings":{"firstRunCompleted":true,"runtimeRoot":"/private/runtime-fixture"},"componentUpdates":{"backend":{"plan":plan}},"editableSettings":["autoUpdateGames"],"games":[]}));
+    wire.complete_request(check_id);c.response(&ui,&wire,check_id,true,&plan,None);
+    assert!(ui.get_settings_backend_update_visible() && ui.get_settings_backend_update_enabled());
+    c.intent(&ui,&wire,"fixture",ready,"settings-backend-update","","");
+    assert!(frames.try_recv().is_err());
+    assert_eq!(c.dialog.as_ref().and_then(|d|d.confirm.as_deref()),Some("Update backend"));
+    c.intent(&ui,&wire,"fixture",ready,"dialog-cancel","","");
+    c.intent(&ui,&wire,"fixture",ready,"runtime-folder-open","/not-a-trusted-argument","");
+    let folder:serde_json::Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+    assert_eq!(folder["method"],"runtime-folder");assert_eq!(folder["args"],json!([]));
 }
 
 #[test]

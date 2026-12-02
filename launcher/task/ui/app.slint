@@ -321,9 +321,6 @@ export component App inherits Window {
     in property <bool> credential-check-busy;
     in property <bool> settings-portable-visible;
     in property <bool> settings-native-sdk-check;
-    in property <bool> settings-native-sdk-check-enabled;
-    in property <bool> settings-native-sdk-check-busy;
-    in property <string> settings-native-sdk-check-label;
     in property <string> settings-portable-title;
     in property <string> settings-portable-detail;
     in property <string> settings-backend-title;
@@ -332,6 +329,12 @@ export component App inherits Window {
     in property <string> settings-backend-status-tone;
     in property <string> settings-backend-block;
     in property <string> settings-backend-check;
+    in property <bool> settings-backend-check-enabled;
+    in property <bool> settings-backend-check-busy;
+    in property <bool> settings-backend-update-visible;
+    in property <bool> settings-backend-update-enabled;
+    in property <string> settings-backend-folder-label;
+    in property <bool> settings-backend-folder-enabled;
     in property <string> settings-backend-import;
     in property <string> settings-backend-update;
     in property <string> settings-runtime-title;
@@ -341,10 +344,8 @@ export component App inherits Window {
     in property <bool> settings-runtime-scan-busy;
     in property <string> settings-runtime-location-label;
     in property <bool> settings-runtime-root-enabled;
-    in property <string> settings-runtime-import-standard;
-    in property <string> settings-runtime-import-cachyos;
-    in property <bool> settings-runtime-import-enabled;
-    in property <string> settings-runtime-rollback;
+    in property <string> settings-runtime-open-label;
+    in property <bool> settings-runtime-open-enabled;
     in property <string> settings-runtime-check-label;
     in property <bool> settings-runtime-check-enabled;
     in property <bool> settings-runtime-check-visible;
@@ -721,6 +722,10 @@ export component App inherits Window {
     in property <string> game-settings-runtime-label;
     in property <bool> game-settings-runtime-scanning;
     in property <string> game-settings-runtime-hint;
+    in property <string> game-settings-cloud-saves-label;
+    in property <string> game-settings-cloud-saves-detail;
+    in property <bool> game-settings-cloud-saves-disabled;
+    in property <bool> game-settings-cloud-saves-enabled;
     in property <string> game-settings-name-label;
     in property <string> game-settings-locale-label;
     in property <bool> game-settings-locale-scanning;
@@ -1267,9 +1272,6 @@ export component App inherits Window {
                     offline-toggle-label: root.settings-offline-toggle-label;
                     portable-visible: root.settings-portable-visible;
                      native-sdk-check: root.settings-native-sdk-check;
-                     native-sdk-check-enabled: root.settings-native-sdk-check-enabled;
-                     native-sdk-check-busy: root.settings-native-sdk-check-busy;
-                     native-sdk-check-label: root.settings-native-sdk-check-label;
                     portable-title: root.settings-portable-title;
                     portable-detail: root.settings-portable-detail;
                     backend-title: root.settings-backend-title;
@@ -1278,6 +1280,12 @@ export component App inherits Window {
                     backend-status-tone: root.settings-backend-status-tone;
                     backend-block: root.settings-backend-block;
                     backend-check: root.settings-backend-check;
+                     backend-check-enabled: root.settings-backend-check-enabled;
+                     backend-check-busy: root.settings-backend-check-busy;
+                     backend-update-visible: root.settings-backend-update-visible;
+                     backend-update-enabled: root.settings-backend-update-enabled;
+                     backend-folder-label: root.settings-backend-folder-label;
+                     backend-folder-enabled: root.settings-backend-folder-enabled;
                     backend-import: root.settings-backend-import;
                     backend-update: root.settings-backend-update;
                     runtime-title: root.settings-runtime-title;
@@ -1287,11 +1295,8 @@ export component App inherits Window {
                     runtime-scan-busy: root.settings-runtime-scan-busy;
                     runtime-location-label: root.settings-runtime-location-label;
                     runtime-root-enabled: root.settings-runtime-root-enabled;
-                    runtime-import-standard: root.settings-runtime-import-standard;
-                    runtime-import-cachyos: root.settings-runtime-import-cachyos;
-                    runtime-import-enabled: root.settings-runtime-import-enabled;
-                    runtime-rollback: root.settings-runtime-rollback;
-                    runtime-rollback-clicked(family) => { root.intent("runtime-rollback", family, ""); }
+                    runtime-open-label: root.settings-runtime-open-label;
+                    runtime-open-enabled: root.settings-runtime-open-enabled;
                     runtime-check-label: root.settings-runtime-check-label;
                     runtime-check-enabled: root.settings-runtime-check-enabled;
                     runtime-check-visible: root.settings-runtime-check-visible;
@@ -1410,13 +1415,14 @@ export component App inherits Window {
                     offline-refresh-clicked => { root.intent("settings-offline-refresh", "", ""); }
                     offline-toggled(value) => { root.intent("settings-offline-toggle", "", value ? "true" : "false"); }
                     backend-check-clicked => { root.intent("settings-backend-check", "", ""); }
+                     backend-folder-clicked => { root.intent("settings-backend-folder", "", ""); }
                     backend-import-clicked => { root.intent("settings-backend-import", "", ""); }
                     backend-update-clicked => { root.intent("settings-backend-update", "", ""); }
                     runtime-scan-clicked => { root.intent("settings-runtime-scan", "", ""); }
                     runtime-root-clicked => { root.intent("runtime-root-pick", "", ""); }
                     runtime-check-clicked(family) => { root.intent("runtime-check-release", family, ""); }
                     runtime-install-clicked(family) => { root.intent("runtime-install-release", family, ""); }
-                    runtime-import-clicked(family) => { root.intent("runtime-import", family, ""); }
+                    runtime-open-clicked => { root.intent("runtime-folder-open", "", ""); }
                     field-edited(key, value) => { root.intent("settings-field", key, value); }
                     browse-field(key) => { root.intent("settings-browse", key, ""); }
                     save-storage => { root.intent("settings-save-storage", "", ""); }
@@ -1442,7 +1448,6 @@ export component App inherits Window {
 
             // Search suggestions must paint and receive input above page cards.
             Topbar {
-                integrated: root.page == "home" && !root.detail-open;
                 x: 0px;
                 y: 0px;
                 width: parent.width;
@@ -1916,6 +1921,10 @@ export component App inherits Window {
             runtime-scanning: root.game-settings-runtime-scanning;
             runtime-opened => { root.intent("game-runtime-picker", "", ""); }
             runtime-hint: root.game-settings-runtime-hint;
+            cloud-saves-label: root.game-settings-cloud-saves-label;
+            cloud-saves-detail: root.game-settings-cloud-saves-detail;
+            cloud-saves-disabled: root.game-settings-cloud-saves-disabled;
+            cloud-saves-enabled: root.game-settings-cloud-saves-enabled;
             busy: root.dialog-busy;
             can-save: root.dialog-confirm-enabled;
             cancel-label: root.dialog-cancel;

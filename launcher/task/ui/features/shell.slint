@@ -223,8 +223,15 @@ export component Sidebar inherits Rectangle {
                     y: i * 86px; height: 82px; width: parent.width; clip: true;
                     border-radius: 5px; background: recent-area.has-hover ? #30343a : transparent;
                     GameArt { x: 4px; y: 10px; width: 60px; height: 60px; source: entry.art; loaded: entry.loaded; fit: true; border-radius: 5px; }
-                    Text { x: 76px; y: 9px; width: parent.width - 80px; height: 40px; text: entry.title; color: Tokens.text; font-size: 14px; font-weight: 650; wrap: word-wrap; overflow: elide; vertical-alignment: top; }
-                    Text { x: 76px; y: 53px; width: parent.width - 80px; height: 18px; text: entry.detail; color: #b7bdc4; font-size: 12px; overflow: elide; }
+                    recent-title := Text {
+                        x: 76px; y: 10px; width: parent.width - 80px; height: min(40px, self.preferred-height);
+                        text: entry.title; color: Tokens.text; font-size: 14px; font-weight: 650;
+                        wrap: word-wrap; overflow: elide; vertical-alignment: top;
+                    }
+                    Text {
+                        x: recent-title.x; y: recent-title.y + recent-title.height + 4px; width: recent-title.width; height: 18px;
+                        text: entry.detail; color: #b7bdc4; font-size: 12px; overflow: elide;
+                    }
                     Ring { id: entry.focus-id; radius: 5px; }
                     recent-area := TouchArea { clicked => { Focus.request(entry.focus-id, Kind.Button); root.recent-activated(entry.id); } }
                 }
@@ -233,15 +240,16 @@ export component Sidebar inherits Rectangle {
         // Bottom: divider, Settings, queue shortcut.
         Rectangle {
             x: 0px;
-            y: parent.height - 1px - 116px;
+            y: bottom-links.y - 6px;
             width: parent.width;
             height: 1px;
             background: Tokens.line;
         }
-        VerticalLayout {
+        bottom-links := VerticalLayout {
             x: 0px;
-            y: parent.height - 116px;
+            y: queue-button.y - self.height - 4px;
             width: parent.width;
+            height: self.preferred-height;
             spacing: 4px;
             for item[i] in root.bottom-nav : NavItem {
                 nav-row: item;
@@ -284,8 +292,8 @@ export component Sidebar inherits Rectangle {
                 y: (parent.height - self.preferred-height) / 2;
                 height: self.preferred-height;
                 spacing: 3px;
-                Text { text: root.queue-title; color: Tokens.text; font-size: 12px; font-weight: 650; overflow: elide; }
-                Text { text: root.queue-detail; color: Tokens.muted; font-size: 10px; overflow: elide; }
+                Text { text: root.queue-title; color: Tokens.text; font-size: 14px; font-weight: 600; overflow: elide; }
+                Text { text: root.queue-detail; color: Tokens.muted; font-size: 11px; overflow: elide; }
                 if root.queue-busy: QueueMeter { height: 13px; entry: root.queue-head; }
             }
             if root.compact && root.queue-busy: ProgressBar {
@@ -565,7 +573,6 @@ export component TopStatus inherits Rectangle {
 
 export component Topbar inherits Rectangle {
     in property <bool> search-loading: false;
-    in property <bool> integrated: false;
     in property <string> query;
     in property <string> placeholder;
     in property <bool> search-open;
@@ -584,8 +591,7 @@ export component Topbar inherits Rectangle {
     callback cleared;
     callback update-clicked;
 
-    background: root.integrated ? transparent : Tokens.topbar;
-    Rectangle { visible: !root.integrated; y: parent.height - 1px; width: parent.width; height: 1px; background: #ffffff14; }
+    background: transparent;
     GlobalSearch {
         x: root.narrow ? 24px : (parent.width - max(240px, min(500px, parent.width * 0.52))) / 2;
         y: (parent.height - Tokens.control-height) / 2;

@@ -45,6 +45,10 @@ export component GameSettingsDialog inherits Rectangle {
     in property <string> runtime-label;
     in property <bool> runtime-scanning;
     in property <string> runtime-hint;
+    in property <string> cloud-saves-label;
+    in property <string> cloud-saves-detail;
+    in property <bool> cloud-saves-disabled;
+    in property <bool> cloud-saves-enabled;
     in property <string> cancel-label;
     in property <string> save-label;
     in property <bool> busy;
@@ -102,6 +106,11 @@ export component GameSettingsDialog inherits Rectangle {
                     enabled: !root.busy && !root.runtime-scanning; focus-id: 5305;
                     keyboard-navigation: true; restore-keyboard-focus: !root.picker-visible && root.last-picker-opener == 5305;
                     opened => { root.last-picker-opener = 5305; root.runtime-opened(); }
+                }
+                CheckField {
+                    label: root.cloud-saves-label; description: root.cloud-saves-detail;
+                    checked: root.cloud-saves-disabled; enabled: root.cloud-saves-enabled && !root.busy; as-switch: true; focus-id: 5306;
+                    toggled(value) => { root.edited("cloud-saves-disabled", value ? "true" : "false"); }
                 }
                 Rectangle { height: 0px; }
                 group := Rectangle {

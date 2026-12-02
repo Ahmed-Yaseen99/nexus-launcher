@@ -309,7 +309,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     match crate::core_managed_backend::versions() {
-        Ok(Some((version,_))) => data["nativeBackendVersion"]=version.into(),
+        Ok(Some((version,_))) => {data["nativeBackendVersion"]=version.into();data["nativeBackendManaged"]=true.into();},
         Ok(None) if !crate::app_paths::APPIMAGE => data["nativeBackendVersion"]=crate::core_account::bundled_version().into(),
         Ok(None) if backend_first.is_some() => (),
         _=>data["nativeBackendUnavailable"]=true.into(),
@@ -400,7 +400,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
     if party_supported {methods.extend(crate::core_party::METHODS.iter().copied());}
     methods.extend([crate::core_game_invite::SEND,crate::core_game_invite::ACCEPT,crate::core_game_invite::CHOOSE,crate::core_game_invite::CANCEL]);
     methods.extend(["check-game-updates","stop-game-update-check","game-update-preview"]);
-    methods.extend([crate::domain::wire::SET_SIGNIN_BROWSER,crate::core_logout::METHOD,crate::core_saved_accounts::READ,crate::core_saved_accounts::USE,crate::core_saved_accounts::FORGET]);
+    methods.extend([crate::domain::wire::RUNTIME_FOLDER,crate::domain::wire::BACKEND_FOLDER,crate::domain::wire::SET_SIGNIN_BROWSER,crate::core_logout::METHOD,crate::core_saved_accounts::READ,crate::core_saved_accounts::USE,crate::core_saved_accounts::FORGET]);
     if crate::core_login::can_offer() { methods.extend(["login", "cancel-login"]); }
     methods.extend(["game-runtime-readiness","game-launch-options","install-game-vc-runtime","launch-game","cancel-game"]);
     send(json!({"v":wire::VERSION,"kind":"ready","protocol":wire::PROTOCOL,
@@ -417,7 +417,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                     components.refresh_review_compatibility();
                     data["runtimeReleaseReviews"]=components.reviews();
                     if let Ok(Some((version,_)))=crate::core_managed_backend::versions() {
-                        data["nativeBackendVersion"]=version.into();
+                        data["nativeBackendVersion"]=version.into();data["nativeBackendManaged"]=true.into();
                     }
                 }
                 Err(error) => {
@@ -1303,6 +1303,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                         components.start_review(id,&fresh,args)?;
                     }
                     "component-updates-plan" if args.is_empty()=>components.start(id,&fresh)?,
+                     "component-updates-plan" if matches!(args.as_slice(),[scope] if scope=="backend")=>components.start_backend_plan(id)?,
                     "component-updates-apply"|"component-updates-retry"=>{
                         if play.is_some()||launching.is_some()||install.is_some()||vc.is_some()||login.is_some()||cancel_download.is_some()
                             ||game_updates.is_some()||update_preview.busy()||runtime_probe.is_some()||vc_probe.busy()||runtime_import.busy()||steam.busy()||content.busy(){
@@ -1472,8 +1473,16 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             }
             continue;
         }
-        if matches!(method,Some("game-folder"|"download-folder")){
+        if matches!(method,Some("game-folder"|"download-folder"|crate::domain::wire::RUNTIME_FOLDER|crate::domain::wire::BACKEND_FOLDER)){
             let outcome=(||->io::Result<Value>{
+                if method==Some(crate::domain::wire::BACKEND_FOLDER){
+                    if !main_request || !args.is_some_and(Vec::is_empty){return Err(invalid("Open only the active backend folder"));}
+                    return crate::core_managed_backend::folder();
+                }
+                if method==Some(crate::domain::wire::RUNTIME_FOLDER){
+                    if !main_request || !args.is_some_and(Vec::is_empty){return Err(invalid("Open only the configured runtime folder"));}
+                    return crate::core_folders::runtime(&snapshot(profile)?);
+                }
                 let target=args.filter(|a|main_request&&a.len()==1).and_then(|a|a[0].as_str()).ok_or_else(||invalid("Choose a saved installation"))?;
                 if method==Some("download-folder"){return crate::core_folders::download(profile,target);}
                 let fresh=snapshot(profile)?;let mut rows=fresh["games"].as_array().ok_or_else(||invalid("Saved library is unavailable"))?.iter().filter(|g|g["id"]==target);

@@ -21,6 +21,12 @@ pub(crate) fn projection(id: &str, path: &Path, dir: &File) -> io::Result<Value>
         json!({"id":id,"folder":path,"device":info.dev().to_string(),"inode":info.ino().to_string()}),
     )
 }
+pub(crate) fn runtime(snapshot: &Value) -> io::Result<Value> {
+    let path=crate::core_runtime::configured_root(snapshot)?;
+    let id=path.to_str().ok_or_else(||invalid("The runtime folder path is not valid"))?;
+    projection(id,&path,&directory(&path)?)
+}
+
 pub(crate) fn game(profile: &Path, game: &Value) -> io::Result<Value> {
     let id = game["id"]
         .as_str()

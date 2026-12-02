@@ -163,6 +163,11 @@ pub(crate) enum CloudContract { Legacy, NotDeclared, MissingBridge, Verified }
 impl Resolved {
     pub(crate) fn supports_game_invites(&self) -> bool {self.supports_xgame_runtime_feature("xgame-invitations-v1")}
     pub(crate) fn supports_offline_identity(&self) -> bool {self.supports_xgame_runtime_feature("xuser-offline-identity-v2")}
+    /// A separately declared capability: `XODUS_SAVE_SYNC=none` only removes
+    /// cloud from both save providers in runtimes that also gate the legacy
+    /// XGameSave provider on it. Older runtimes keep that provider online, so
+    /// they must not be offered a disable that would silently keep syncing.
+    pub(crate) fn supports_cloud_save_disable(&self) -> bool {self.supports_xgame_runtime_feature("cloud-save-disable-v1")}
 
     pub(crate) fn captured_manifest(&self) -> io::Result<Value> {
         let (raw, manifest) = object(&self.root.join("nexus-family.json"), MAX_JSON)?;
@@ -215,30 +220,52 @@ mod invite_tests {
         let root = dir.path().canonicalize().unwrap();
         let paths = ["files/lib/wine/x86_64-windows/xgameruntime.dll", "files/lib/wine/i386-windows/xgameruntime.dll"];
         let patch = "XODUS_NEXUS_PATCH.json";
-        let body = br#"{"features":["xgame-invitations-v1","xuser-offline-identity-v2"]}"#;
-        fs::write(root.join(patch), body).unwrap();
-        let mut files = serde_json::Map::new();
-        files.insert(patch.into(), json!(format!("{:x}", Sha256::digest(body))));
+        // A real capture signs exact bytes, so every trusted fixture rewrite
+        // must recompute both the patch hash in the manifest and the manifest
+        // hash in `Resolved`, then re-read the runtime. A raw overwrite alone
+        // is indistinguishable from tampering and must stay untrusted.
+        let write = |features: &[&str]| {
+            let body = serde_json::to_vec(&json!({"features":features})).unwrap();
+            fs::write(root.join(patch), &body).unwrap();
+            let mut files = serde_json::Map::new();
+            files.insert(patch.into(), json!(format!("{:x}", Sha256::digest(&body))));
+            for path in paths {
+                files.insert(path.into(), json!(format!("{:x}", Sha256::digest(b"fixture dll"))));
+            }
+            let manifest = serde_json::to_vec(&json!({"files":files})).unwrap();
+            fs::write(root.join("nexus-family.json"), &manifest).unwrap();
+            Resolved { family: "nexus".into(), root:root.clone(), wine:root.join("unused"), source_commit:"fixture".into(), build_id:Some("fixture".into()), manifest_sha256:format!("{:x}", Sha256::digest(manifest)), prefix_schema:Some(1), legacy:false }
+        };
+        fs::write(root.join(patch), b"fixture patch").unwrap();
         for path in paths {
             let name = root.join(path);
             fs::create_dir_all(name.parent().unwrap()).unwrap();
             fs::write(name, b"fixture dll").unwrap();
-            files.insert(path.into(), json!(format!("{:x}", Sha256::digest(b"fixture dll"))));
         }
-        let manifest = serde_json::to_vec(&json!({"files":files})).unwrap();
-        fs::write(root.join("nexus-family.json"), &manifest).unwrap();
-        let mut runtime = Resolved { family: "nexus".into(), root:root.clone(), wine:root.join("unused"), source_commit:"fixture".into(), build_id:Some("fixture".into()), manifest_sha256:format!("{:x}", Sha256::digest(manifest)), prefix_schema:Some(1), legacy:false };
+        let mut runtime = write(&["xgame-invitations-v1","xuser-offline-identity-v2"]);
         assert!(runtime.supports_game_invites());
         assert!(runtime.supports_offline_identity());
+        // A disable capability must be declared separately and verified like
+        // the other runtime features; the old cloud flags are not enough.
+        assert!(!runtime.supports_cloud_save_disable());
         assert!(!runtime.supports_xgame_runtime_feature("not-declared"));
+        runtime = write(&["cloud-saves-pr28","xodus-tcp-bridge-v1","cloud-save-disable-v1"]);
+        assert!(runtime.supports_cloud_save_disable());
         runtime.legacy = true;
         assert!(!runtime.supports_game_invites() && !runtime.supports_offline_identity());
+        assert!(!runtime.supports_cloud_save_disable());
         runtime.legacy = false;
+        assert!(runtime.supports_cloud_save_disable());
+        // Tampering without re-signing stays untrusted, so the false claim is
+        // never delivered to a launch plan.
         fs::write(root.join(paths[1]), b"replaced dll").unwrap();
         assert!(!runtime.supports_game_invites() && !runtime.supports_offline_identity());
+        assert!(!runtime.supports_cloud_save_disable());
         fs::write(root.join(paths[1]), b"fixture dll").unwrap();
-        fs::write(root.join(patch), b"{\"features\":[]}").unwrap();
-        assert!(!runtime.supports_game_invites() && !runtime.supports_offline_identity());
+        assert!(runtime.supports_cloud_save_disable());
+        assert!(!write(&[]).supports_game_invites());
+        assert!(!write(&[]).supports_offline_identity());
+        assert!(!write(&[]).supports_cloud_save_disable());
     }
 
     #[test]
@@ -787,6 +814,9 @@ fn inspect_mode(root:&Path,verify_payload:bool)->Value{
                     // This proves the managed runtime feature, not its SDK,
                     // designation or authorization to launch with a lease.
                     row["offlineIdentitySupported"]=value.supports_offline_identity().into();
+                    // Exact key the UI reads before offering the per-game
+                    // cloud-save switch; false means "needs a newer runtime".
+                    row["cloudSaveDisableSupported"]=value.supports_cloud_save_disable().into();
                     managed_rows.push(row);
                 }
                 Err(error) => {

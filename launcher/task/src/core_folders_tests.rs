@@ -10,6 +10,19 @@ fn profile() -> (tempfile::TempDir, std::path::PathBuf) {
     (root, profile)
 }
 #[test]
+fn runtime_folder_uses_only_the_saved_canonical_directory() {
+    let (root,profile)=profile();
+    let settings=json!({"settings":{"runtimeRoot":profile},"games":[]});
+    let opened=runtime(&settings).unwrap();
+    assert_eq!(opened["folder"],json!(profile));
+    assert_eq!(opened["id"],opened["folder"]);
+    assert_eq!(opened["inode"],fs::metadata(&profile).unwrap().ino().to_string());
+    let link=root.path().join("symlink");symlink(&profile,&link).unwrap();
+    assert!(runtime(&json!({"settings":{"runtimeRoot":link}})).is_err());
+    assert!(runtime(&json!({})).is_err());
+}
+
+#[test]
 fn folder_import_keeps_directory_identity_even_when_payload_is_incomplete() {
     let (_root, profile) = profile();
     let path = profile.join("incomplete-game");

@@ -169,3 +169,28 @@ fn backend_check_does_not_replace_an_existing_batch_plan_or_depend_on_runtime_ro
     assert_eq!(result.unwrap()["parts"]["backend-cli"],false);
     assert_eq!(planner.status(&old)["plan"]["id"],"existing-runtime-plan");
 }
+
+#[test]
+fn scoped_backend_review_is_separate_and_expires_before_apply() {
+    let state=json!({"settings":{"runtimeRoot":"/fixture/runtime"}});
+    let cancel=AtomicBool::new(false);
+    let (review,targets)=backend_only_plan(Some("0.2.18"),&cancel,|_,_|Ok(b"[]".to_vec())).unwrap();
+    assert!(targets.is_empty());
+    assert_eq!(review["scope"],"backend");
+    assert_eq!(review["items"].as_array().unwrap().len(),1);
+    assert_eq!(review["items"][0]["id"],"backend");
+    assert_eq!(review["nativeApplySupported"],false);
+    let started=std::time::Instant::now();
+    let mut planner=Planner {last:Some((crate::core_runtime::configured_root(&state).ok(),json!({"id":"all"}))),
+        backend_plan:Some((started,review.clone())),..Planner::default()};
+    assert_eq!(planner.status(&state)["plan"]["id"],"all");
+    assert_eq!(planner.status(&state)["backend"]["plan"],review);
+    let profile=Path::new("/never-used");
+    assert!(planner.start_batch(profile,"wrong",&state,&[json!("other")],false).is_err());
+    assert!(planner.start_batch(profile,"no-release",&state,&[review["id"].clone()],false).is_err());
+    planner.backend_plan.as_mut().unwrap().0=started-Duration::from_secs(301);
+    let error=planner.start_batch(profile,"expired",&state,&[review["id"].clone()],false).unwrap_err();
+    assert!(error.to_string().contains("expired"));
+    assert!(planner.status(&state)["backend"].is_null());
+    assert!(!planner.applying());
+}

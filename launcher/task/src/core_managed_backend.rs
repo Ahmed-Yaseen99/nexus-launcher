@@ -273,6 +273,13 @@ fn selected() -> io::Result<Option<&'static Selected>> {
 pub(crate) fn versions() -> io::Result<Option<(&'static str, &'static str)>> {
     Ok(selected()?.map(|p| (p.receipt.version.as_str(), p.receipt.sdk.as_str())))
 }
+pub(crate) fn folder() -> io::Result<Value> {
+    use std::os::fd::AsRawFd;
+    let package=selected()?.ok_or_else(||invalid("No managed backend is active"))?;
+    let path=fs::read_link(format!("/proc/self/fd/{}",package.dir.as_raw_fd()))?;
+    crate::core_folders::projection("backend",&path,&package.dir)
+}
+
 pub(crate) fn member(name: &str, owner: u32) -> io::Result<Option<File>> {
     let Some(p) = selected()? else {
         return Ok(None);

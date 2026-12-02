@@ -107,9 +107,6 @@ export component SettingsPage inherits Rectangle {
     in property <bool> account-refresh-busy;
     in property <bool> portable-visible;
     in property <bool> native-sdk-check;
-    in property <bool> native-sdk-check-enabled;
-    in property <bool> native-sdk-check-busy;
-    in property <string> native-sdk-check-label;
     in property <string> portable-title;
     in property <string> portable-detail;
     in property <string> backend-title;
@@ -120,6 +117,14 @@ export component SettingsPage inherits Rectangle {
     in property <string> backend-check;
     in property <string> backend-import;
     in property <string> backend-update;
+    // Managed backend header actions (folder + update check). Optional: when
+    // the integration leaves these unset the card keeps its plain layout.
+    in property <string> backend-folder-label;
+    in property <bool> backend-folder-enabled: false;
+    in property <bool> backend-check-enabled: false;
+    in property <bool> backend-check-busy: false;
+    in property <bool> backend-update-visible: false;
+    in property <bool> backend-update-enabled: false;
     in property <string> runtime-title;
     in property <string> runtime-detail;
     in property <string> runtime-scan;
@@ -127,13 +132,10 @@ export component SettingsPage inherits Rectangle {
     in property <bool> runtime-scan-busy;
     in property <string> runtime-location-label;
     in property <bool> runtime-root-enabled;
-    in property <string> runtime-import-standard;
-    in property <string> runtime-import-cachyos;
-    in property <bool> runtime-import-enabled;
-    in property <string> runtime-rollback;
-    callback runtime-rollback-clicked(string);
+    in property <string> runtime-open-label;
+    in property <bool> runtime-open-enabled;
     callback runtime-root-clicked;
-    callback runtime-import-clicked(string);
+    callback runtime-open-clicked;
     in property <string> runtime-check-label;
     in property <bool> runtime-check-enabled;
     in property <bool> runtime-check-visible;
@@ -263,6 +265,7 @@ export component SettingsPage inherits Rectangle {
     callback backend-check-clicked;
     callback backend-import-clicked;
     callback backend-update-clicked;
+    callback backend-folder-clicked;
     callback runtime-scan-clicked;
     callback field-edited(string, string);
     callback browse-field(string);
@@ -371,7 +374,7 @@ export component SettingsPage inherits Rectangle {
 
             // 4. Microsoft account.
             account-card := SettingsCard {
-                height: account-management.y + account-management.height + 24px;
+                height: account-actions.y + account-actions.height + 24px;
                 background: #222529;
                 border-width: 1px;
                 border-color: rgba(255, 255, 255, 0.12);
@@ -387,7 +390,9 @@ export component SettingsPage inherits Rectangle {
                     Text { text: root.account-title; color: Tokens.text; font-size: 16px; font-weight: 650; wrap: word-wrap; }
                     Text { text: root.account-subtitle; color: Tokens.muted; font-size: 12px; wrap: word-wrap; }
                 }
-                StatusLabel { x: parent.width - 140px; y: 26px; label: root.account-status; tone: root.account-status-tone; }
+                // Right-aligned 24px from the card edge, matching the OFF
+                // and other header badges instead of a hardcoded 140px slot.
+                StatusLabel { x: parent.width - self.width - 24px; y: 26px; label: root.account-status; tone: root.account-status-tone; }
                 account-notice := Rectangle {
                     visible: root.account-note != "";
                     x: 24px;
@@ -397,27 +402,40 @@ export component SettingsPage inherits Rectangle {
                     background: #292c30;
                     Text { x: 12px; width: parent.width - 24px; height: parent.height; text: root.account-note; color: #c8cbd0; font-size: 12px; vertical-alignment: center; overflow: elide; }
                 }
-                account-actions := HorizontalLayout {
+                // Sign in/out/refresh plus the advanced "saved accounts" entry.
+                // The entry sits in the same row at normal widths and only wraps
+                // onto its own line (with its note) when the row would overflow.
+                account-actions := VerticalLayout {
                     x: 24px;
                     y: account-notice.y + account-notice.height + (account-notice.visible ? 14px : 0px);
                     width: parent.width - 48px;
                     height: self.preferred-height;
-                    spacing: 10px;
-                    alignment: start;
-                    PrimaryButton { label: root.account-login-label; icon: @image-url("../../../assets/icons/log-in.svg"); has-icon: true; enabled: root.account-login-enabled; busy: root.account-login-busy; focus-id: 6132; clicked => { root.account-login(); } }
-                    if root.account-logout-visible: SecondaryButton { label: root.account-logout-label; enabled: root.account-logout-enabled; busy: root.account-logout-busy; focus-id: 6134; clicked => { root.account-logout(); } }
-                    SecondaryButton { label: root.account-refresh-label; icon: @image-url("../../../assets/icons/refresh-cw.svg"); has-icon: true; enabled: root.account-refresh-enabled; busy: root.account-refresh-busy; focus-id: 6133; clicked => { root.account-refresh(); } }
-                }
-                account-management := VerticalLayout {
-                    x: 24px; y: account-actions.y + account-actions.height + (root.saved-management-visible ? 10px : 0px);
-                    width: parent.width - 48px; height: root.saved-management-visible ? self.preferred-height : 0px;
                     spacing: 6px;
-                    if root.saved-management-visible: HorizontalLayout {
+                    account-row := HorizontalLayout {
+                        // Wrap the saved-accounts entry onto its own line only
+                        // when the three primary actions plus it do not fit.
+                        property <bool> wrapped: root.saved-management-visible
+                            && self.width < 610px;
+                        width: parent.width;
+                        height: self.preferred-height;
+                        spacing: 10px;
                         alignment: start;
-                        SecondaryButton { label: root.saved-management-label; enabled: root.saved-management-enabled; busy: root.saved-management-busy;
-                            focus-id: 6137; clicked => { root.saved-management-clicked(); } }
+                        PrimaryButton { label: root.account-login-label; icon: @image-url("../../../assets/icons/log-in.svg"); has-icon: true; enabled: root.account-login-enabled; busy: root.account-login-busy; focus-id: 6132; clicked => { root.account-login(); } }
+                        if root.account-logout-visible: SecondaryButton { label: root.account-logout-label; enabled: root.account-logout-enabled; busy: root.account-logout-busy; focus-id: 6134; clicked => { root.account-logout(); } }
+                        SecondaryButton { label: root.account-refresh-label; icon: @image-url("../../../assets/icons/refresh-cw.svg"); has-icon: true; enabled: root.account-refresh-enabled; busy: root.account-refresh-busy; focus-id: 6133; clicked => { root.account-refresh(); } }
+                        if root.saved-management-visible && !account-row.wrapped: accounts-management-button := SecondaryButton {
+                            label: root.saved-management-label; enabled: root.saved-management-enabled; busy: root.saved-management-busy;
+                            focus-id: 6137; clicked => { root.saved-management-clicked(); }
+                        }
                     }
-                    if root.saved-management-visible && !root.saved-management-open: Text {
+                    if account-row.wrapped: HorizontalLayout {
+                        alignment: start;
+                        SecondaryButton {
+                            label: root.saved-management-label; enabled: root.saved-management-enabled; busy: root.saved-management-busy;
+                            focus-id: 6137; clicked => { root.saved-management-clicked(); }
+                        }
+                    }
+                    if root.saved-management-visible && root.saved-management-note != "": Text {
                         text: root.saved-management-note; color: Tokens.muted; font-size: 12px; wrap: word-wrap;
                     }
                 }
@@ -432,8 +450,19 @@ export component SettingsPage inherits Rectangle {
                     if root.saved-account-names.length == 0: Text { text: root.saved-empty-note; color: Tokens.muted; font-size: 12px; wrap: word-wrap; }
                     for account[index] in root.saved-account-names: HorizontalLayout {
                         spacing: 12px;
-                        Text { text: account; color: Tokens.text; font-size: 13px; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
-                        if account == root.saved-active-account: StatusLabel { label: root.saved-current-label; tone: "ready"; }
+                        Rectangle {
+                            height: 44px; horizontal-stretch: 1;
+                            account-name := Text {
+                                x: 0px; y: 0px; height: parent.height;
+                                width: max(0px, min(self.preferred-width, parent.width - (active-account.visible ? active-account.width + 8px : 0px)));
+                                text: account; color: Tokens.text; font-size: 13px; overflow: elide; vertical-alignment: center;
+                            }
+                            active-account := StatusLabel {
+                                visible: account == root.saved-active-account;
+                                x: account-name.width + 8px; y: (parent.height - self.height) / 2;
+                                label: root.saved-current-label; tone: "ready"; compact: true;
+                            }
+                        }
                         if account != root.saved-active-account && root.saved-use-allowed: SecondaryButton {
                             label: root.saved-use-label; enabled: root.saved-actions-enabled; focus-id: 18200 + index;
                             clicked => { root.saved-use(account); }
@@ -488,24 +517,53 @@ export component SettingsPage inherits Rectangle {
             }
 
             // The private SDK pins are not the downloadable external backend.
+            // Folder, update check and the conditional update sit next to the
+            // heading on wide cards and drop below it when the card is narrow.
             if root.portable-visible: SettingsCard {
                 height: sdk-body.preferred-height + 48px;
                 sdk-body := VerticalLayout {
                     x: 24px; y: 24px; width: parent.width - 48px; height: self.preferred-height; spacing: 12px;
-                    CardHeading {
-                        icon: @image-url("../../../assets/icons/terminal.svg"); has-icon: true;
-                        title: root.portable-title; detail: root.portable-detail;
-                    }
-                    if root.native-sdk-check: HorizontalLayout {
-                        alignment: end; spacing: 10px;
-                        if root.backend-diagnostics-visible && root.width >= 1000px: SecondaryButton {
-                            label: root.backend-diagnostics-label; icon: @image-url("../../../assets/icons/terminal.svg"); has-icon: true;
-                            enabled: root.backend-diagnostics-enabled; focus-id: 6148; clicked => { root.backend-diagnostics-clicked(); }
+                    sdk-head := Rectangle {
+                        // Keep the two labels plus the controls on one line; below
+                        // this width the actions move under the heading text.
+                        property <bool> stacked: self.width < 690px;
+                        height: self.stacked ? sdk-heading.height + 12px + sdk-head-actions.height : max(48px, sdk-heading.height, sdk-head-actions.height);
+                        sdk-heading := CardHeading {
+                            x: 0px; y: 0px;
+                            width: sdk-head.stacked ? parent.width : parent.width - sdk-head-actions.width - 20px;
+                            icon: @image-url("../../../assets/icons/terminal.svg"); has-icon: true;
+                            title: root.portable-title; detail: root.portable-detail;
                         }
-                        if root.backend-diagnostics-visible && root.width < 1000px: IconButton {
-                            accessible-role: button; accessible-label: root.backend-diagnostics-label;
-                            Image { x: 13px; y: 13px; width: 18px; height: 18px; source: @image-url("../../../assets/icons/terminal.svg"); }
-                            enabled: root.backend-diagnostics-enabled; focus-id: 6148; clicked => { root.backend-diagnostics-clicked(); }
+                        sdk-head-actions := HorizontalLayout {
+                            width: self.preferred-width;
+                            height: self.preferred-height;
+                            x: sdk-head.stacked ? 0px : parent.width - self.width;
+                            y: sdk-head.stacked ? sdk-heading.y + sdk-heading.height + 12px : (parent.height - self.height) / 2;
+                            spacing: 10px;
+                            alignment: end;
+                            if root.backend-folder-label != "": IconButton {
+                                accessible-role: button; accessible-label: root.backend-folder-label;
+                                Image { x: 13px; y: 13px; width: 18px; height: 18px; source: @image-url("../../../assets/icons/folder-open.svg"); }
+                                enabled: root.backend-folder-enabled; focus-id: 6159; clicked => { root.backend-folder-clicked(); }
+                            }
+                            SecondaryButton {
+                                label: root.backend-check; icon: @image-url("../../../assets/icons/refresh-cw.svg"); has-icon: true;
+                                enabled: root.backend-check-enabled; busy: root.backend-check-busy;
+                                focus-id: 6140; clicked => { root.backend-check-clicked(); }
+                            }
+                            if root.backend-update-visible: PrimaryButton {
+                                label: root.backend-update; enabled: root.backend-update-enabled;
+                                focus-id: 6142; clicked => { root.backend-update-clicked(); }
+                            }
+                            if root.backend-diagnostics-visible && !sdk-head.stacked: SecondaryButton {
+                                label: root.backend-diagnostics-label; icon: @image-url("../../../assets/icons/terminal.svg"); has-icon: true;
+                                enabled: root.backend-diagnostics-enabled; focus-id: 6148; clicked => { root.backend-diagnostics-clicked(); }
+                            }
+                            if root.backend-diagnostics-visible && sdk-head.stacked: IconButton {
+                                accessible-role: button; accessible-label: root.backend-diagnostics-label;
+                                Image { x: 13px; y: 13px; width: 18px; height: 18px; source: @image-url("../../../assets/icons/terminal.svg"); }
+                                enabled: root.backend-diagnostics-enabled; focus-id: 6148; clicked => { root.backend-diagnostics-clicked(); }
+                            }
                         }
                     }
                 }
@@ -519,7 +577,7 @@ export component SettingsPage inherits Rectangle {
                 border-color: rgba(255, 255, 255, 0.12);
                 border-radius: 8px;
                 CardHeading { x: 24px; y: 20px; width: parent.width - 220px; icon: @image-url("../../../assets/icons/terminal.svg"); has-icon: true; overline: ""; title: root.backend-title; detail: root.backend-version; }
-                StatusLabel { x: parent.width - 140px; y: 24px; label: root.backend-status; tone: root.backend-status-tone; }
+                StatusLabel { x: parent.width - self.width - 24px; y: 24px; label: root.backend-status; tone: root.backend-status-tone; }
                 Alert { visible: root.backend-block != ""; x: 24px; y: 82px; width: parent.width - 48px; message: root.backend-block; }
                 HorizontalLayout {
                     x: 24px;
@@ -558,6 +616,12 @@ export component SettingsPage inherits Rectangle {
                             }
                             if !root.runtime-check-visible: IconButton { accessible-role: button; accessible-label: root.runtime-scan; enabled: root.runtime-scan-enabled && !root.runtime-scan-busy; focus-id: 6143; if root.runtime-scan-busy: Spinner { x: 13px; y: 13px; spinner-size: 18px; } if !root.runtime-scan-busy: Image { x: 13px; y: 13px; width: 18px; height: 18px; source: @image-url("../../../assets/icons/refresh-cw.svg"); } clicked => { root.runtime-scan-clicked(); } }
                             SecondaryButton { label: root.runtime-location-label; enabled: root.runtime-root-enabled; focus-id: 6144; clicked => { root.runtime-root-clicked(); } }
+                            IconButton {
+                                accessible-role: button; accessible-label: root.runtime-open-label;
+                                enabled: root.runtime-open-enabled; focus-id: 6158;
+                                Image { x: 13px; y: 13px; width: 18px; height: 18px; source: @image-url("../../../assets/icons/folder-open.svg"); }
+                                clicked => { root.runtime-open-clicked(); }
+                            }
                         }
                     }
                     for family in root.runtime-families: Rectangle {
@@ -579,57 +643,54 @@ export component SettingsPage inherits Rectangle {
                                 focus-id: family.id == "nexus" ? 6194 : 6195;
                                 clicked => { root.runtime-install-clicked(family.id); }
                             }
-                             if root.runtime-rollback != "": SecondaryButton {
-                                 label: root.runtime-rollback; enabled: root.runtime-import-enabled; focus-id: family.id == "nexus" ? 6147 : 6148;
-                                 clicked => { root.runtime-rollback-clicked(family.id); }
-                             }
-                            SecondaryButton {
-                                label: family.id == "nexus" ? root.runtime-import-standard : root.runtime-import-cachyos;
-                                enabled: root.runtime-import-enabled; focus-id: family.id == "nexus" ? 6145 : 6146;
-                                clicked => { root.runtime-import-clicked(family.id); }
-                            }
                         }
                     }
                 }
             }
 
-            // Storage group: shader cache, downloads, paths.
+            // Storage group: shader cache, downloads, paths. Each Save sits
+            // immediately right of its own field, and moves under the field
+            // only on cards too narrow to keep both on one line.
             Rectangle {
-                height: 230px;
+                height: shader-fields.y + shader-fields.height + 16px;
                 background: #222529;
                 border-width: 1px;
                 border-color: rgba(255, 255, 255, 0.12);
                 border-radius: 8px;
                 CardHeading { x: 24px; y: 20px; width: parent.width - 48px; icon: @image-url("../../../assets/icons/hard-drive.svg"); has-icon: true; overline: ""; title: root.shader-title; detail: root.shader-detail; }
-                VerticalLayout {
+                shader-fields := VerticalLayout {
                     x: 24px;
                     width: parent.width - 48px;
                     y: 88px;
                     height: self.preferred-height;
                     spacing: 8px;
                     FieldLabel { text: root.shader-label; }
-                    TextField {
-                        text: root.shader-limit;
-                        enabled: root.shader-enabled;
-                        // Slint's numeric input filters out the decimal point.
-                        invalid: root.shader-invalid;
-                        focus-id: 6150;
-                        height: 44px;
-                        edited(text) => { root.field-edited("shaderCacheLimitGiB", text); }
+                    Rectangle {
+                        private property <bool> stacked: self.width < 380px;
+                        height: self.stacked ? 44px + shader-save.height + 8px : max(44px, shader-save.height);
+                        TextField {
+                            x: 0px;
+                            width: parent.stacked ? parent.width : parent.width - shader-save.width - 10px;
+                            y: parent.stacked ? 0px : (parent.height - self.height) / 2;
+                            text: root.shader-limit;
+                            enabled: root.shader-enabled;
+                            // Slint's numeric input filters out the decimal point.
+                            invalid: root.shader-invalid;
+                            focus-id: 6150;
+                            height: 44px;
+                            edited(text) => { root.field-edited("shaderCacheLimitGiB", text); }
+                        }
+                        shader-save := PrimaryButton {
+                            x: parent.stacked ? 0px : parent.width - self.width;
+                            y: parent.stacked ? 44px + 8px : (parent.height - self.height) / 2;
+                            label: root.save-shader-label; enabled: !root.busy && root.shader-enabled && !root.shader-invalid; focus-id: 6151; clicked => { root.save-shader-clicked(); }
+                        }
                     }
                     ErrorText { visible: root.shader-invalid; text: "0.25 – 1024 GiB in steps of 0.25"; }
                 }
-                HorizontalLayout {
-                    x: 24px;
-                    y: parent.height - 58px;
-                    width: parent.width - 48px;
-                    height: self.preferred-height;
-                    alignment: end;
-                    PrimaryButton { label: root.save-shader-label; enabled: !root.busy && root.shader-enabled && !root.shader-invalid; focus-id: 6151; clicked => { root.save-shader-clicked(); } }
-                }
             }
             Rectangle {
-                height: max(265px, bandwidth-fields.y + bandwidth-fields.height + 68px);
+                height: bandwidth-fields.y + bandwidth-fields.height + 16px;
                 background: #222529;
                 border-width: 1px;
                 border-color: rgba(255, 255, 255, 0.12);
@@ -642,25 +703,29 @@ export component SettingsPage inherits Rectangle {
                     height: self.preferred-height;
                     spacing: 8px;
                     FieldLabel { text: root.bandwidth-label; }
-                    TextField {
-                        // Slint's numeric input discards decimal separators.
-                        // Keep the typed text and validate the MiB/s value in Rust.
-                        text: root.bandwidth-limit;
-                        enabled: !root.bandwidth-disabled;
-                        invalid: root.bandwidth-invalid;
-                        focus-id: 6160;
-                        height: 44px;
-                        edited(text) => { root.field-edited("downloadLimitMiB", text); }
+                    Rectangle {
+                        private property <bool> stacked: self.width < 380px;
+                        height: self.stacked ? 44px + bandwidth-save.height + 8px : max(44px, bandwidth-save.height);
+                        TextField {
+                            x: 0px;
+                            width: parent.stacked ? parent.width : parent.width - bandwidth-save.width - 10px;
+                            y: parent.stacked ? 0px : (parent.height - self.height) / 2;
+                            // Slint's numeric input discards decimal separators.
+                            // Keep the typed text and validate the MiB/s value in Rust.
+                            text: root.bandwidth-limit;
+                            enabled: !root.bandwidth-disabled;
+                            invalid: root.bandwidth-invalid;
+                            focus-id: 6160;
+                            height: 44px;
+                            edited(text) => { root.field-edited("downloadLimitMiB", text); }
+                        }
+                        bandwidth-save := PrimaryButton {
+                            x: parent.stacked ? 0px : parent.width - self.width;
+                            y: parent.stacked ? 44px + 8px : (parent.height - self.height) / 2;
+                            label: root.save-bandwidth-label; enabled: !root.busy && root.bandwidth-can-save; busy: root.bandwidth-pending; focus-id: 6161; clicked => { root.save-bandwidth-clicked(); }
+                        }
                     }
                     Text { text: root.bandwidth-help; color: root.bandwidth-invalid ? Tokens.danger : Tokens.muted; font-size: 12px; wrap: word-wrap; }
-                }
-                HorizontalLayout {
-                    x: 24px;
-                    y: parent.height - 58px;
-                    width: parent.width - 48px;
-                    height: self.preferred-height;
-                    alignment: end;
-                    PrimaryButton { label: root.save-bandwidth-label; enabled: !root.busy && root.bandwidth-can-save; busy: root.bandwidth-pending; focus-id: 6161; clicked => { root.save-bandwidth-clicked(); } }
                 }
             }
             if root.libraries-visible: SettingsCard {

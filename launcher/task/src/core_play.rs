@@ -63,6 +63,28 @@ fn unavailable() -> io::Error {
     invalid("The isolated game session is unavailable")
 }
 
+/// The desktop's own current value. Never inherited into the game: Play sets
+/// this one explicitly, so a stale or foreign value cannot decide cloud policy.
+const SAVE_SYNC_ENV: &str = "XODUS_SAVE_SYNC";
+
+/// Whether the captured runtime can really stop cloud saves for every save
+/// provider it ships. `XODUS_SAVE_SYNC=none` removes cloud from the
+/// XGameSaveFiles provider in all current runtimes, but only runtimes that
+/// declare `cloud-save-disable-v1` also gate the legacy XGameSave provider.
+/// Without it, "disabled" would silently keep uploading, so the launch fails
+/// closed instead of offering an unsupported toggle.
+pub(crate) fn cloud_save_policy(game: &Value, runtime: &crate::core_runtime::Resolved) -> io::Result<bool> {
+    if !crate::core_game_settings::cloud_saves_disabled(game) {
+        return Ok(false);
+    }
+    if !runtime.supports_cloud_save_disable() {
+        return Err(invalid(
+            "Cloud saves cannot be disabled safely by this runtime. Turn the setting off for this game, or update the runtime to a build that supports disabling cloud saves.",
+        ));
+    }
+    Ok(true)
+}
+
 #[derive(Clone)]
 pub(crate) struct Runtime {
     path: PathBuf,
@@ -102,6 +124,7 @@ impl Runtime {
 
     pub(crate) fn ready_for(&self, profile: &Path, game: &Value, configured_market: &str) -> bool {
         game["origin"] != "import"
+            && !crate::core_game_settings::cloud_saves_disabled(game)
             && self.verify().is_ok()
             && effective_market(configured_market).is_some()
             && game_path(profile, game).is_ok()
@@ -204,6 +227,58 @@ fn readiness_explains_bad_preferences_and_missing_game_without_starting() {
     let profile = tempfile::tempdir().unwrap();
     assert_eq!(shared_readiness(profile.path(), &json!({"locale":false}), &Value::Null), Err("Review the saved game language and launch options."));
     assert_eq!(shared_readiness(profile.path(), &json!({"id":"missing-game"}), &Value::Null), Err("The game installation folder could not be verified."));
+}
+#[cfg(test)]
+#[test]
+fn cloud_save_policy_fails_closed_on_a_runtime_without_the_disable_capability() {
+    use sha2::{Digest, Sha256};
+    // The policy reads only the runtime's exact captured manifest and patch
+    // metadata; no game, account, prefix, service or network is involved.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let paths = ["files/lib/wine/x86_64-windows/xgameruntime.dll", "files/lib/wine/i386-windows/xgameruntime.dll"];
+    let patch = "XODUS_NEXUS_PATCH.json";
+    let runtime = |features: &[&str]| {
+        let body = serde_json::to_vec(&json!({"features":features})).unwrap();
+        fs::write(root.join(patch), &body).unwrap();
+        let mut files = serde_json::Map::new();
+        files.insert(patch.into(), json!(format!("{:x}", Sha256::digest(&body))));
+        for path in paths {
+            let name = root.join(path);
+            fs::create_dir_all(name.parent().unwrap()).unwrap();
+            fs::write(name, b"inert runtime DLL").unwrap();
+            files.insert(path.into(), json!(format!("{:x}", Sha256::digest(b"inert runtime DLL"))));
+        }
+        let manifest = serde_json::to_vec(&json!({"files":files})).unwrap();
+        fs::write(root.join("nexus-family.json"), &manifest).unwrap();
+        crate::core_runtime::Resolved {
+            family: "nexus".into(), root: root.clone(), wine: root.join("inert"),
+            source_commit: "fixture".into(), build_id: Some("fixture".into()),
+            manifest_sha256: format!("{:x}", Sha256::digest(manifest)),
+            prefix_schema: Some(1), legacy: false,
+        }
+    };
+    let enabled = json!({"id":"one"});
+    let disabled = json!({"id":"one","cloudSavesDisabled":true});
+    let old = runtime(&["cloud-saves-pr28", "xodus-tcp-bridge-v1", "xgame-invitations-v1"]);
+    // Default stays enabled, so a game without the preference launches unchanged.
+    assert!(!cloud_save_policy(&enabled, &old).unwrap());
+    // An explicit disable on a runtime that cannot honour it is refused, never
+    // silently ignored while cloud keeps syncing.
+    let refused = cloud_save_policy(&disabled, &old).unwrap_err();
+    assert_eq!(refused.to_string(), "Cloud saves cannot be disabled safely by this runtime. Turn the setting off for this game, or update the runtime to a build that supports disabling cloud saves.");
+    assert_ne!(refused.kind(), io::ErrorKind::Interrupted);
+    // Only a declared capability, verified against the exact DLLs, enables it.
+    let capable = runtime(&["cloud-saves-pr28", "xodus-tcp-bridge-v1", "cloud-save-disable-v1"]);
+    assert!(cloud_save_policy(&disabled, &capable).unwrap());
+    assert!(!cloud_save_policy(&enabled, &capable).unwrap());
+    // Replacing the bytes without re-signing the manifest must degrade the
+    // claimed capability instead of trusting the stale hashes.
+    fs::write(root.join(paths[0]), b"replaced dll").unwrap();
+    assert!(cloud_save_policy(&disabled, &capable).is_err());
+    // Exact bytes restored, so the recorded hashes match again.
+    fs::write(root.join(paths[0]), b"inert runtime DLL").unwrap();
+    assert!(cloud_save_policy(&disabled, &capable).unwrap());
 }
 
 pub(crate) struct Session {
@@ -369,8 +444,18 @@ impl Session {
         let mut invite_title = None;
         let mut invite_unavailable = if offline {"offline"} else {"unsupported-runtime"};
         let mut runtime_lease=None;
+        // Resolved once from the per-game preference and the captured runtime.
+        // It gates both the cloud service and the runtime's save provider.
+        let mut cloud_saves_disabled = false;
         let (runtime, compat, prepared) = if let Some(runtime) = override_runtime {
             runtime.verify()?;
+            // The isolated runner starts no cloud service at all, so the
+            // preference is already honoured; a dishonest toggle is refused.
+            if crate::core_game_settings::cloud_saves_disabled(game) {
+                return Err(invalid(
+                    "Cloud saves cannot be disabled safely for the isolated runner session. Turn the setting off for this game.",
+                ));
+            }
             access=crate::core_offline_launch::Access::default();
             runner_dir=crate::play_context::create_runner_directory(profile)?;
             let compat = profile.join(format!("play-{id}"));
@@ -382,6 +467,9 @@ impl Session {
             runtime_lease=crate::core_runtime_import::hold_runtime(&root)?;
             let data_root = crate::core_game_settings::prefix_root(game, &root)?;
             let context = crate::core_runtime::capture(&root, Some(&data_root), game)?;
+            // Fail before any prefix preparation: an unavailable disable must
+            // never change the prefix or start a half-configured session.
+            cloud_saves_disabled = cloud_save_policy(game, &context.runtime)?;
             if let Some(transfer)=download.as_ref() {
                 let content=data_root.join("content");
                 transfer.check_paths(&[&path,&context.paths.compatibility,&context.paths.legacy_wine,&root,&content])?;
@@ -522,7 +610,12 @@ impl Session {
                 writeln!(output, "[Nexus] {warning}")?;
             }
         }
-        let cloud = if access.online_services() && prepared.as_ref().is_some_and(|p|p.cloud_enabled) {
+        // The bridge exports XODUS_SAVE_SYNC=auto. A deliberately disabled game
+        // starts no service, so nothing can re-enable cloud after this point.
+        let cloud = if !cloud_saves_disabled
+            && access.online_services()
+            && prepared.as_ref().is_some_and(|p| p.cloud_enabled)
+        {
             Some(crate::core_game_service::GameService::start(
                 profile,
                 runner_dir.path(),
@@ -534,7 +627,8 @@ impl Session {
         };
         let mut diagnostics =
             crate::core_cloud_diagnostics::Log::new(File::open(runner_dir.path().join("sdk.log"))?);
-        if access.online_services() && runtime.shared.is_some() && cloud.is_none() {
+        if access.online_services() && runtime.shared.is_some() && cloud.is_none() && !cloud_saves_disabled
+        {
             diagnostics.diagnostics.unavailable();
         }
         let mut command = portable_command(profile, &backend);
@@ -584,6 +678,12 @@ impl Session {
         }
         access.recheck(profile,&lease)?;
         access.apply(&mut command);
+        if cloud_saves_disabled {
+            // Last write wins over any inherited or service-provided value.
+            // The runtime's save provider reads it in-process, so it reaches
+            // both the legacy and the files provider through the runner.
+            command.env(SAVE_SYNC_ENV, "none");
+        }
         let invitation = invite_title.and_then(|title| {
             let Some(owner) = InviteOwner::from_auth(&auth) else {
                 invite_unavailable = "account-changed";

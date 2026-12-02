@@ -15,7 +15,13 @@ const FIELDS: &[&str] = &[
     "runtimePrefixIdentity",
     "runtimePrefixDataRoot",
     "lastPlayed",
+    "cloudSavesDisabled",
 ];
+/// Per-game cloud-save opt-out. Absence means enabled: the default must not
+/// write anything, and an explicit `false` is stored only when sent.
+pub(crate) fn cloud_saves_disabled(game: &Value) -> bool {
+    game["cloudSavesDisabled"].as_bool() == Some(true)
+}
 fn locale(text: &str) -> io::Result<String> {
     let normalized = crate::game_locale::normalize(text)?;
     if !normalized.is_empty() {
@@ -26,7 +32,7 @@ fn locale(text: &str) -> io::Result<String> {
 fn normalize(patch: &Value) -> io::Result<Value> {
     let fields = patch
         .as_object()
-        .filter(|o| !o.is_empty() && o.len() <= 4)
+        .filter(|o| !o.is_empty() && o.len() <= 5)
         .ok_or_else(|| invalid("Invalid game preferences"))?;
     let mut result = json!({});
     for (key, value) in fields {
@@ -82,6 +88,12 @@ fn normalize(patch: &Value) -> io::Result<Value> {
                 }
                 crate::game_tools::Options::parse(&normalized)?;
                 result[key] = normalized;
+            }
+            "cloudSavesDisabled" => {
+                let disabled = value
+                    .as_bool()
+                    .ok_or_else(|| invalid("Invalid cloud save preference"))?;
+                result[key] = disabled.into();
             }
             _ => return Err(invalid("This game preference is not supported")),
         }
@@ -266,5 +278,28 @@ mod tests {
         assert_eq!(game["path"], "/original/game");
         assert_eq!(game["runtime"], "nexus-cachyos");
         assert_eq!(game["runtimePrefixIdentity"]["layout"], "game");
+    }
+    #[test]
+    fn cloud_saves_are_enabled_by_default_and_only_an_explicit_preference_is_stored() {
+        // Default: no key is accepted or projected, so nothing is written.
+        assert!(!cloud_saves_disabled(&json!({"id":"one"})));
+        assert!(!cloud_saves_disabled(&json!({"cloudSavesDisabled":false})));
+        assert!(cloud_saves_disabled(&json!({"cloudSavesDisabled":true})));
+        assert!(normalize(&json!({"path":"/other/game"})).is_err());
+        assert!(normalize(&json!({"cloudSavesDisabled":"yes"})).is_err());
+        assert!(normalize(&json!({"cloudSavesDisabled":1})).is_err());
+        assert_eq!(
+            normalize(&json!({"cloudSavesDisabled":true})).unwrap(),
+            json!({"cloudSavesDisabled":true})
+        );
+        let mut game = json!({"id":"one","path":"/original/game","executable":"game.exe"});
+        project(&mut game, &json!({"gamePreferences":{"one":{"cloudSavesDisabled":true}}}));
+        assert!(cloud_saves_disabled(&game));
+        // Projection never invents the preference or touches the install.
+        assert_eq!(game["path"], "/original/game");
+        assert_eq!(game["executable"], "game.exe");
+        let mut untouched = json!({"id":"two","path":"/original/game"});
+        project(&mut untouched, &json!({"gamePreferences":{"two":{"title":"Renamed"}}}));
+        assert!(untouched.get("cloudSavesDisabled").is_none());
     }
 }
