@@ -243,7 +243,7 @@ export component HomePage inherits Rectangle {
                              if root.cloud-saves: Text { text: root.cloud-label; color: #c4ccd2; font-size: 12px; overflow: elide; accessible-role: text; }
                             Text { text: root.title; color: Tokens.text; font-size: 24px; font-weight: 700; overflow: elide; }
                             HorizontalLayout { spacing: 12px; alignment: start;
-                                PrimaryButton { label: root.primary-label; focus-id: root.primary-id; has-icon: true; icon: root.primary-mode == "stop" ? @image-url("../../../assets/icons/x.svg") : @image-url("../../../assets/icons/play.svg"); enabled: root.primary-enabled; busy: root.primary-busy; clicked => { root.primary-clicked(); } }
+                                PrimaryButton { label: root.primary-label; focus-id: root.primary-id; has-icon: root.primary-mode == "play" || root.primary-mode == "stop"; icon: root.primary-mode == "stop" ? @image-url("../../../assets/icons/x.svg") : @image-url("../../../assets/icons/play.svg"); enabled: root.primary-enabled; busy: root.primary-busy; clicked => { root.primary-clicked(); } }
 
                             }
                         }

@@ -79,6 +79,7 @@ struct RecentArtwork {
     attempts: u8,
     retry_at: Option<std::time::Instant>,
     hero: Option<String>,
+    product_id: Option<String>,
 }
 
 fn recent_title_id(game: &snapshot::GameVm) -> Option<u32> {
@@ -1640,15 +1641,20 @@ impl Controller {
                 if ok && method == "catalog-search" {
                     let title_id = art.title_id.to_string();
                     if result["xboxTitleId"].as_str() == Some(title_id.as_str()) {
-                        art.hero = result["heroUrl"].as_str()
+                        art.product_id = result["productId"].as_str()
+                            .filter(|id| crate::core_entitlements::product_id(id)).map(str::to_owned);
+                        if let Some(hero) = result["heroUrl"].as_str()
                             .filter(|url| url.len() <= 2048 && crate::images::is_store_art(url))
-                            .map(str::to_owned);
+                        {
+                            art.hero = Some(hero.to_owned());
+                        }
                     }
                 } else if art.attempts == 1 && error.is_some_and(|value|value["code"] == "CATALOG_BUSY") {
                     art.retry_at = Some(std::time::Instant::now() + std::time::Duration::from_millis(400));
                 }
                 self.remember_warm_home();
                 self.paint(ui);
+                self.refresh_home_runtime(ui, wire);
                 self.refresh_recent_art(ui, wire);
             }
             return;
@@ -3192,11 +3198,11 @@ impl Controller {
                 self.search.clear();self.search_open=false;self.social_open=false;
                 self.library.kind="all".into();self.library.play_state="installed".into();self.library.query.clear();self.library.selected=Some(target.into());self.page="library".into();self.open_game_detail(ui,wire,target);
             }
-            "home-primary" => self.home_primary(ui, wire, ready),
-            "home-recent-open" if self.page == "home" && self.home_recent().iter().any(|game|game.id==target) => {
-                if snapshot::xbox_recent_key(target) {
-                    self.intent(ui,wire,_profile,connection,"account-open","","");
-                } else { self.open_game_detail(ui,wire,target); }
+            "home-primary" => self.home_primary(ui, wire),
+            "home-recent-open" if self.page == "home" && !self.detail.open => {
+                if let Some(game) = self.home_recent().into_iter().find(|game| game.id == target) {
+                    self.open_home_recent(ui, wire, &game);
+                }
             }
             "home-gamepass-all"=>{self.recent_collection_open=true;self.page="store".into();self.detail.close();self.search.clear();self.search_open=false;self.gamepass_load(ui,wire,false);self.paint(ui);},
             // Library filter bar and paging. Values arrive as "index|value" so
@@ -4141,14 +4147,14 @@ impl Controller {
         self.paint(ui);
     }
 
-    fn home_primary(&mut self, ui: &App, wire: &Wire, _ready: bool) {
-        if self.page != "home" { return; }
+    fn home_primary(&mut self, ui: &App, wire: &Wire) {
+        if self.page != "home" || self.detail.open { return; }
         let Some(featured) = self.home_recent().into_iter().next() else {
             self.navigate_live(ui, wire, "library");
             return;
         };
         if snapshot::xbox_recent_key(&featured.id) {
-            self.open_own_profile(ui, wire, _ready);
+            self.open_home_recent(ui, wire, &featured);
             return;
         }
         if self.game_busy(&featured.id) {
@@ -4159,6 +4165,29 @@ impl Controller {
             self.dispatch_game_action(ui, wire, &featured.id, self.can_launch_home(&featured.id));
         } else if !self.home_runtime_checking(&featured.id) {
             self.navigate_live(ui, wire, "settings");
+        }
+    }
+
+    fn open_home_recent(&mut self, ui: &App, wire: &Wire, game: &snapshot::GameVm) {
+        if !snapshot::xbox_recent_key(&game.id) {
+            self.open_game_detail(ui, wire, &game.id);
+        } else if let Some(product_id) = game.store_id.as_ref() {
+            // Catalog history can show details and the Store page. It never
+            // populates an installed id or follows the installed Play path.
+            self.detail = DetailState {
+                open: true,
+                kind: "catalog".into(),
+                product_id: product_id.clone(),
+                metadata: Some(Json::from_value(&json!({"title":game.title}))),
+                back_to: "home".into(),
+                ..DetailState::default()
+            };
+            self.detail_load_metadata(ui, wire);
+            self.paint(ui);
+        } else if self.implemented("catalog-search") {
+            self.navigate(ui, "store");
+            let query = &game.title[..game.title.floor_char_boundary(120)];
+            self.store_search(ui, wire, query.trim_end());
         }
     }
 
@@ -4834,7 +4863,10 @@ impl Controller {
 
     pub(crate) fn home_recent(&self) -> Vec<snapshot::GameVm> {
         let history = self.home_history.as_ref().filter(|(owner,_)|Self::home_history_owner(&self.snapshot).as_ref()==Some(owner)).map(|(_,history)|history);
-        snapshot::home_recent(&self.snapshot,history)
+        let market = SettingsVm::from_json(&self.snapshot).market;
+        snapshot::home_recent(&self.snapshot, history, |title_id| self.recent_art.iter()
+            .find(|art| art.title_id == title_id && art.market == market)
+            .and_then(|art| art.product_id.as_deref()))
     }
 
     pub(crate) fn library_art_visible(&self, row: usize) -> bool {
@@ -4858,7 +4890,7 @@ impl Controller {
         if self.home_art.iter().any(|art| art.request.is_some()) { return; }
         let mut products: Vec<String> = match self.page.as_str() {
             "downloads" => snapshot::ordered_downloads(&self.snapshot).into_iter().take(12).filter(|task|task.cover_url.is_none()).map(|task|task.product_id).collect(),
-            "home" => self.home_recent().into_iter().filter(|g| g.hero_url.is_none()).filter_map(|g| g.store_id).collect(),
+            "home" => self.home_recent().into_iter().filter(|g| g.hero_url.is_none() && !snapshot::xbox_recent_key(&g.id)).filter_map(|g| g.store_id).collect(),
             _ => Vec::new(),
         };
         let mut installed = snapshot::games(&self.snapshot);
@@ -4909,7 +4941,10 @@ impl Controller {
         let now = std::time::Instant::now();
         for title_id in self.home_recent().iter().filter_map(recent_title_id) {
             let index = self.recent_art.iter().position(|art| art.title_id == title_id);
-            if index.is_some_and(|index| !self.recent_art[index].retry_at.is_some_and(|at|now>=at)) { continue; }
+            if index.is_some_and(|index| {
+                let art = &self.recent_art[index];
+                art.request.is_some() || (art.attempts > 0 && !art.retry_at.is_some_and(|at| now >= at))
+            }) { continue; }
             let Ok(request) = self.send(ui, wire, "catalog-search", vec![json!({"xboxTitleId":title_id.to_string()})], "recent-art") else { break; };
             if let Some(index) = index {
                 let art = &mut self.recent_art[index];
@@ -4920,7 +4955,7 @@ impl Controller {
                 if self.recent_art.len() >= 24 {
                     if let Some(old) = self.recent_art.iter().position(|art|art.request.is_none()) { self.recent_art.remove(old); }
                 }
-                self.recent_art.push(RecentArtwork { title_id, market: market.clone(), request: Some(request), attempts: 1, retry_at: None, hero: None });
+                self.recent_art.push(RecentArtwork { title_id, market: market.clone(), request: Some(request), attempts: 1, retry_at: None, hero: None, product_id: None });
             }
             slots -= 1;
             if slots == 0 { break; }
@@ -4929,9 +4964,12 @@ impl Controller {
 
     pub(crate) fn recent_hero(&self, game: &snapshot::GameVm, compact: bool) -> Option<String> {
         if let Some(hero) = game.hero_url.as_deref().or_else(||self.home_art(game,true)) { return Some(hero.to_owned()); }
-        let title_id = recent_title_id(game)?;
+        let title_id = recent_title_id(game);
         let market = SettingsVm::from_json(&self.snapshot).market;
-        let hero = self.recent_art.iter().find(|art| art.market == market && art.title_id == title_id)?.hero.as_deref()?;
+        let hero = self.recent_art.iter().find_map(|art| {
+            let matches = title_id.map_or_else(|| art.product_id.as_deref().is_some_and(|id| game.matches_product(id)), |id| art.title_id == id);
+            (art.market == market && matches).then_some(art.hero.as_deref()).flatten()
+        })?;
         // Proportional CDN scaling avoids fetching a full-size background for a side tile.
         Some(if hero.starts_with("https://store-images.s-microsoft.com/image/") && !hero.contains(['?', '#']) {
             let width = if compact { 960 } else { 1280 };

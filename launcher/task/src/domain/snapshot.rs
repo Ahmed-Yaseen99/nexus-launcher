@@ -357,15 +357,16 @@ pub fn xbox_recent_key(key: &str) -> bool {
 }
 
 /// Merge recorded launches with the signed-in player's Xbox title history.
-/// A title-only match can suppress a duplicate display card, but never turns
-/// an Xbox-only history entry into a local launch target.
-pub fn home_recent(snapshot: &Json, xbox: Option<&Json>) -> Vec<GameVm> {
+/// Only an exact catalog identity can promote an Xbox-only history entry to
+/// an installed row. A name match can only hide an older duplicate card.
+pub fn home_recent<'a>(snapshot: &Json, xbox: Option<&Json>, xbox_product: impl Fn(u32) -> Option<&'a str>) -> Vec<GameVm> {
     let parse = |value: &str| chrono::DateTime::parse_from_rfc3339(value).ok();
     let name_key = |name: &str| {
         let name = name.trim().to_lowercase();
         name.strip_suffix(" - windows").or_else(|| name.strip_suffix(" (windows)")).unwrap_or(&name).to_owned()
     };
     let mut entries = recently_played(snapshot).into_iter().filter_map(|g| Some((parse(g.last_played.as_deref()?)?, g))).collect::<Vec<_>>();
+    let installed = games(snapshot);
     use std::collections::{HashMap, HashSet};
     let mut local_by_name = HashMap::new();
     for (i,(_,game)) in entries.iter().enumerate() {
@@ -377,7 +378,7 @@ pub fn home_recent(snapshot: &Json, xbox: Option<&Json>) -> Vec<GameVm> {
         if name.is_empty() || name.len() > 512 || name.chars().any(char::is_control) { return None; }
         let stamp = row.text("lastPlayed")?;
         let date = parse(stamp)?;
-        Some((date, GameVm { id:format!("xbox-recent:{id}"), title:name.to_owned(), last_played:Some(stamp.into()),
+        Some((date, GameVm { id:format!("xbox-recent:{id}"), title:name.to_owned(), store_id:xbox_product(id).map(str::to_owned), last_played:Some(stamp.into()),
             cover_url:row.text("imageUrl").filter(|url|crate::images::is_allowed(url)).map(str::to_owned), ..GameVm::default() }))
     }).collect::<Vec<_>>();
     let mut xbox_count = HashMap::new();
@@ -385,12 +386,27 @@ pub fn home_recent(snapshot: &Json, xbox: Option<&Json>) -> Vec<GameVm> {
     let mut seen = HashSet::new();
     for (date, game) in rows {
         if !seen.insert(game.id.clone()) { continue; }
+        if let Some(product_id) = game.store_id.as_deref() {
+            let mut matches = installed.iter().filter(|local| local.matches_product(product_id));
+            if let Some(local) = matches.next().filter(|local| matches.next().is_none()
+                && !local.id.is_empty() && !xbox_recent_key(&local.id)
+                && installed.iter().filter(|other| other.id == local.id).count() == 1) {
+                if let Some((stamp, local)) = entries.iter_mut().find(|(_, entry)| entry.id == local.id) {
+                    if date > *stamp { *stamp = date; local.last_played = game.last_played; }
+                    if local.art(false).is_none() { local.cover_url = game.cover_url; }
+                } else {
+                    let mut local = local.clone();
+                    local.last_played = game.last_played;
+                    if local.art(false).is_none() { local.cover_url = game.cover_url; }
+                    entries.push((date, local));
+                }
+                continue;
+            }
+        }
         let key = name_key(&game.title);
-        if let Some(Some(index)) = local_by_name.get(&key).filter(|_|xbox_count[&key]==1) {
-            let (stamp, local_game) = &mut entries[*index];
-            if date > *stamp { *stamp = date; local_game.last_played = game.last_played; }
-            if local_game.art(false).is_none() { local_game.cover_url = game.cover_url; }
-        } else {
+        let older_duplicate = game.store_id.is_none() && xbox_count[&key] == 1
+            && local_by_name.get(&key).and_then(|index| *index).is_some_and(|index| entries[index].0 >= date);
+        if !older_duplicate {
             entries.push((date,game));
         }
     }
@@ -799,7 +815,7 @@ mod tests {
             {"id":"older","title":"Earlier","lastPlayedAt":"2026-11-01T10:00:00Z"},
             {"id":"latest","title":"Latest","lastPlayed":"2026-11-22T10:00:00Z"}
         ]}));
-        let ids:Vec<_>=recently_played(&snapshot).into_iter().map(|g|g.id).collect();assert_eq!(ids,vec!["latest","older"]);assert_eq!(home_recent(&snapshot,None)[0].id,"latest");
+        let ids:Vec<_>=recently_played(&snapshot).into_iter().map(|g|g.id).collect();assert_eq!(ids,vec!["latest","older"]);assert_eq!(home_recent(&snapshot,None,|_|None)[0].id,"latest");
     }
     #[test]
     fn size_and_eta_formatting() {

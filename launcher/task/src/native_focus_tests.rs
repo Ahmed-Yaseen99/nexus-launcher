@@ -1504,13 +1504,14 @@ fn fast_surface_recent_titles_and_pixels_restore_before_any_live_reply() {
         assert_eq!(request["method"],"catalog-search");
         let id=request["id"].as_str().unwrap();wire.complete_request(id);
         // Only 123's reply is exact; 124 must keep its portrait fallback.
-        c.response(&ui,&wire,id,true,&json!({"xboxTitleId":"123","heroUrl":hero}),None);
+        c.response(&ui,&wire,id,true,&json!({"xboxTitleId":"123","productId":"AAA000000001","heroUrl":hero}),None);
     }
     drop(c);
     let mut c=Controller::new(crate::i18n::Lang::new("en"));c.set_notification_store(&profile);
     let now=std::time::Instant::now();
     c.apply_snapshot(&ui,&data);
     assert_eq!(c.home_recent().iter().map(|row|row.title.as_str()).collect::<Vec<_>>(),["Fixture game","Other One","Other Two"]);
+    assert_eq!(c.home_recent()[1].store_id.as_deref(), Some("AAA000000001"));
     let fitted=|index|ui.get_recent_games().row_data(index).filter(|row|row.loaded).map(|row|row.fit);
     for _ in 0..100 {
         c.poll_artwork(&ui);
@@ -1548,6 +1549,76 @@ fn fast_surface_play_does_not_wait_for_info_but_respects_known_blocks() {
     let id=reads.iter().find(|r|r["method"]=="game-runtime-readiness").unwrap()["id"].as_str().unwrap();
     wire.complete_request(id);c.response(&ui,&wire,id,true,&json!({"ready":false,"reason":"Fixture runtime missing"}),None);
     assert!(!ui.get_detail_play_enabled());
+}
+
+#[test]
+fn home_recent_primary_plays_only_the_exact_installed_game() {
+    use crate::domain::connection::Connection;
+    use serde_json::{json, Value};
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform { window, clock })).unwrap();
+    let ui = crate::generated::App::new().unwrap();
+    let mut c = Controller::new(crate::i18n::Lang::new("en"));
+    c.implemented.extend(["xbox-social-people", "catalog-search", "game-details", "launch-game"].map(str::to_owned));
+    let wrong = json!({"id":"same-name-but-different","title":"Batman: Arkham Knight","storeId":"AAA000000002",
+        "coverDataUrl":"data:image/png;base64,fixture","path":"/inert","installState":"ready"});
+    let mut data = json!({"portablePlay":true,"settings":{"firstRunCompleted":true,"market":"CZ"},
+        "auth":{"stored":true,"username":"fixture-store","player":"fixture-player"},"games":[wrong.clone()]});
+    c.apply_snapshot(&ui, &data);
+    let (wire, frames) = crate::wire::Wire::capturing_for_tests();
+    let next = || -> Value { serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap() };
+    let answer = |c: &mut Controller, request: &Value, response: &Value| {
+        let id = request["id"].as_str().unwrap();
+        wire.complete_request(id);
+        c.response(&ui, &wire, id, true, response, None);
+    };
+    let activate = |c: &mut Controller, action: &str, target: &str| {
+        c.intent(&ui, &wire, "fixture", &Connection::Ready, action, target, "");
+    };
+    c.initial(&ui, &wire);
+    let history = next();
+    assert_eq!(history["args"], json!(["games", "me"]));
+    answer(&mut c, &history, &json!({"items":[{"titleId":"42","name":"Batman: Arkham Knight","lastPlayed":"2026-11-25T10:00:00Z"}]}));
+    let lookup = next();
+    assert_eq!(lookup["args"], json!([{"xboxTitleId":"42"}]));
+    assert_eq!(ui.get_home_featured_card().key, "xbox-recent:42");
+    assert_eq!(ui.get_spotlight_primary_mode(), "store");
+    assert_eq!(ui.get_spotlight_primary(), "Search Store");
+    activate(&mut c, "home-primary", "");
+    assert_eq!(c.page, "store");
+    let search = next();
+    assert_eq!(search["method"], "catalog-search");
+    assert_eq!(search["args"], json!(["Batman: Arkham Knight"]));
+    answer(&mut c, &search, &json!({"products":[]}));
+    c.navigate_live(&ui, &wire, "home");
+
+    answer(&mut c, &lookup, &json!({"xboxTitleId":"42","productId":"AAA000000001"}));
+    assert_eq!(ui.get_spotlight_primary_mode(), "details");
+    assert_eq!(ui.get_home_featured_card().subtitle, "Played on Xbox");
+    activate(&mut c, "home-primary", "");
+    assert!(c.detail.open && c.detail.id.is_empty() && !ui.get_expanded_profile());
+    let metadata = next();
+    assert_eq!(metadata["method"], "game-details");
+    assert_eq!(metadata["args"], json!([{"productId":"AAA000000001","scope":"public-store"}]));
+    activate(&mut c, "detail-play", "");
+    assert!(frames.try_recv().is_err(), "A history-only detail has no executable target");
+    activate(&mut c, "detail-close", "");
+
+    let installed = json!({"id":"installed-batman","title":"Batman (PC)","storeId":"AAA000000001","path":"/inert","installState":"ready"});
+    let ambiguous = json!({"id":"another-installation","title":"Batman (backup)","offerProductId":"AAA000000001","path":"/inert","installState":"ready"});
+    data["games"] = json!([wrong.clone(), installed.clone(), ambiguous]);
+    c.apply_snapshot(&ui, &data);
+    assert_eq!(ui.get_spotlight_primary_mode(), "details", "An ambiguous installed match is not launchable from history");
+    data["games"] = json!([wrong, installed]);
+    c.apply_snapshot(&ui, &data);
+    assert_eq!(ui.get_home_featured_card().key, "installed-batman");
+    assert_eq!(ui.get_spotlight_primary_mode(), "play");
+    assert!(ui.get_spotlight_primary_enabled());
+    activate(&mut c, "home-primary", "");
+    let launch = next();
+    assert_eq!(launch["method"], "launch-game");
+    assert_eq!(launch["args"], json!(["installed-batman"]));
 }
 
 #[test]

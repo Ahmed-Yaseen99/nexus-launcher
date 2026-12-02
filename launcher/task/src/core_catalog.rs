@@ -62,8 +62,9 @@ fn recent_title_art(catalog: &Value, id: &str) -> Value {
     let Some(game) = matches.next().filter(|_| matches.next().is_none()) else {
         return Value::Null;
     };
+    let mut result = json!({"xboxTitleId":id,"productId":game["ProductId"]});
     let Some(images) = game["LocalizedProperties"][0]["Images"].as_array() else {
-        return Value::Null;
+        return result;
     };
     for purpose in ["TitledHeroArt", "SuperHeroArt", "Hero", "Screenshot"] {
         let best = images.iter().take(200).filter_map(|image| {
@@ -75,10 +76,11 @@ fn recent_title_art(catalog: &Value, id: &str) -> Value {
             crate::images::is_store_art(&url).then_some((w.saturating_mul(h), url))
         }).max_by_key(|(pixels, _)| *pixels);
         if let Some((_, hero)) = best {
-            return json!({"xboxTitleId":id,"heroUrl":hero});
+            result["heroUrl"] = hero.into();
+            break;
         }
     }
-    Value::Null
+    result
 }
 
 fn title_art_id(selector: &Value) -> Option<&str> {
@@ -574,9 +576,13 @@ mod recent_art_tests {
                 {"ImagePurpose":"SuperHeroArt","Width":3840,"Height":2160,"Uri":"//store-images.s-microsoft.com/untitled"}
             ]}]});
         let catalog = json!({"Products":[deluxe,base.clone()]});
-        assert_eq!(recent_title_art(&catalog, SNIPER_TITLE), json!({"xboxTitleId":SNIPER_TITLE,"heroUrl":format!("https:{SNIPER_HERO}")}));
+        assert_eq!(recent_title_art(&catalog, SNIPER_TITLE), json!({"xboxTitleId":SNIPER_TITLE,"productId":"9NV8BWGH15GN","heroUrl":format!("https:{SNIPER_HERO}")}));
         assert_eq!(recent_title_art(&catalog, "42"), Value::Null);
 
+        let mut no_art = base.clone();
+        no_art["LocalizedProperties"] = Value::Null;
+        assert_eq!(recent_title_art(&json!({"Products":[no_art]}), SNIPER_TITLE),
+            json!({"xboxTitleId":SNIPER_TITLE,"productId":"9NV8BWGH15GN"}));
         let mut different = base.clone();
         different["ProductId"] = "AAA000000001".into();
         assert_eq!(recent_title_art(&json!({"Products":[base,different]}), SNIPER_TITLE), Value::Null);

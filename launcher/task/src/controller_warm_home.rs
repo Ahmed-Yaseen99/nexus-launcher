@@ -34,10 +34,14 @@ impl Controller {
         for entry in value["art"].as_array().into_iter().flatten().take(12) {
             // Ignore artwork written by the old name-based lookup; keep its history.
             let Some(title_id)=entry["titleId"].as_u64().and_then(|id|u32::try_from(id).ok()).filter(|id|*id>0) else{continue;};
-            let Some(hero)=entry["hero"].as_str().filter(|s|warm_art_url(s)&&crate::images::is_store_art(s)) else{continue;};
+            let hero=entry["hero"].as_str().filter(|s|warm_art_url(s)&&crate::images::is_store_art(s)).map(str::to_owned);
+            let product_id=entry["productId"].as_str().filter(|id|crate::core_entitlements::product_id(id)).map(str::to_owned);
+            if hero.is_none() && product_id.is_none() {continue;}
             if !self.recent_art.iter().any(|art|art.market==market&&art.title_id==title_id){
                 if self.recent_art.len()>=24 {break;}
-                self.recent_art.push(RecentArtwork{title_id,market:market.clone(),request:None,attempts:0,retry_at:None,hero:Some(hero.into())});
+                // Older cached art has no identity; the existing Home lookup can resolve it.
+                let attempts = u8::from(product_id.is_some());
+                self.recent_art.push(RecentArtwork{title_id,market:market.clone(),request:None,attempts,retry_at:None,hero,product_id});
             }
         }
     }
@@ -50,8 +54,10 @@ impl Controller {
         let key=json!([owner,market]).to_string();
         let rows:Vec<_>=history.items("").iter().take(100).map(|row|json!({"titleId":row.text("titleId"),"name":row.text("name"),
             "lastPlayed":row.text("lastPlayed"),"imageUrl":row.text("imageUrl")})).collect();
-        let art:Vec<_>=self.recent_art.iter().filter(|row|row.market==market&&row.hero.as_deref().is_some_and(|url|warm_art_url(url)&&crate::images::is_store_art(url)))
-            .take(12).map(|row|json!({"titleId":row.title_id,"hero":row.hero})).collect();
+        let art:Vec<_>=self.recent_art.iter().filter(|row|row.market==market).filter_map(|row| {
+            let hero=row.hero.as_deref().filter(|url|warm_art_url(url)&&crate::images::is_store_art(url));
+            (hero.is_some() || row.product_id.is_some()).then(||json!({"titleId":row.title_id,"hero":hero,"productId":row.product_id}))
+        }).take(12).collect();
         let Ok(bytes)=serde_json::to_vec(&json!({"history":project(&json!(rows)),"art":art})) else{return;};
         if bytes.len()<=MAX {let _=crate::surface_cache::write(profile,"recent",&key,8,&bytes);}
     }

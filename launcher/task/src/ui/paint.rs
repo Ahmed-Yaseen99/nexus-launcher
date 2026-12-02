@@ -298,6 +298,7 @@ pub fn paint(ctrl: &mut Controller, ui: &App) {
     let mut title = t.t("ui.your_pc_games_brought_together_354f2fc");
     let mut spotlight_art = None;
     if let Some(game) = featured.as_ref() {
+        let history_only = snapshot::xbox_recent_key(&game.id);
         overline = t.t("ui.continue_playing_86c00e5");
         title = game.title.clone();
         let ready_body = t.t_values("ui.ready_in_your_library_ac8a64f", &[("publisher", game.publisher.as_deref().unwrap_or(&t.t("home.local_installation")))]);
@@ -319,9 +320,18 @@ pub fn paint(ctrl: &mut Controller, ui: &App) {
                 t.t("ui.imported_321f179")
             }
         };
-        primary = if snapshot::xbox_recent_key(&game.id) {
-            primary_mode = "profile";
-            t.t("social.your_xbox_profile_95979b")
+        primary = if history_only {
+            overline = t.text_cs("Played on Xbox", "Hráno na Xboxu");
+            body.clear();
+            state.clear();
+            if game.store_id.is_some() {
+                primary_mode = "details";
+                t.text_cs("Open game details", "Otevřít podrobnosti hry")
+            } else {
+                primary_mode = "store";
+                primary_enabled = ctrl.implemented("catalog-search");
+                t.text_cs("Search Store", "Hledat v Obchodě")
+            }
         } else if ctrl.game_busy(&game.id) {
             primary_mode = "stop";
             primary_enabled = ctrl.can_stop_game(&game.id);
@@ -348,7 +358,7 @@ pub fn paint(ctrl: &mut Controller, ui: &App) {
     ui.set_cloud_label(Default::default());
     let featured_card = featured.map(|game| {
         let (image, contain) = ctrl.recent_image(game, false);
-        card_row(&game.id, &game.title, &t.text("Continue playing"), "", image, contain, "", "", 1020, 0)
+        card_row(&game.id, &game.title, &overline, "", image, contain, "", "", 1020, 0)
     }).unwrap_or_default();
     ui.set_home_featured_card(featured_card);
     ui.set_spotlight_art(spotlight_art.clone().unwrap_or_default());
