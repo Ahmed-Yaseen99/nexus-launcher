@@ -1254,6 +1254,7 @@ fn paint_detail(ctrl: &mut Controller, ui: &App) {
     if let Some(hint) = vc {
         let value = match hint.text("vcStatus") {
             Some("ready") => format!("{} {}", t.text("Ready"), hint.text("vcVersion").unwrap_or("")).trim_end().to_owned(),
+            Some("needs-runtime") if hint.flag("vcAutoInstall") == Some(true) => t.text_cs("Installed as needed on Play", "Doplní se automaticky při spuštění"),
             Some("needs-runtime") if hint.flag("vcBlocksPlay") == Some(true) => t.text("Required before Play"),
             Some("needs-runtime") => t.text("Optional update available"),
             Some("not-required") => t.text("Not required"),

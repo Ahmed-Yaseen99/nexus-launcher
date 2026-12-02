@@ -350,7 +350,9 @@ fn appimage_copies_without_any_runtime_and_activates_only_its_verified_pending_p
     assert!(!live.exists(), "capture only verifies; it never activates");
     assert!(crate::core_vc_runtime::encrypted_prerequisite(game_folder).unwrap());
     assert!(crate::core_vc_runtime::installed(&named).unwrap().is_none());
-    crate::core_vc_runtime::require_ready(game_folder, &launch).unwrap();
+    // A transfer loan cannot install VC++; admitting this exact fixture proves
+    // the staged registry already satisfies the prerequisite without activation.
+    assert!(crate::core_vc_runtime::automatic_prerequisite(game_folder, &launch, true).unwrap());
     assert!(
         !live.exists(),
         "VC readiness reads only the copied registry"

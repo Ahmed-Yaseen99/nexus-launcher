@@ -45,6 +45,7 @@ pub(crate) struct Preparing {
     cancel: Arc<AtomicBool>,
     job: Option<JoinHandle<io::Result<Session>>>,
     account_events: Receiver<AccountEvent>,
+    prerequisite_progress: crate::core_vc_runtime::Progress,
 }
 impl Preparing {
     pub fn start(
@@ -61,6 +62,8 @@ impl Preparing {
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         let (tx, account_events) = mpsc::channel();
+        let prerequisite_progress = crate::core_vc_runtime::Progress::default();
+        let progress = prerequisite_progress.clone();
         let job = std::thread::spawn(move || {
             // The explicit isolated runtime is the existing inert runner path.
             // Normal Play checks reachability before taking the game/profile lease.
@@ -82,13 +85,18 @@ impl Preparing {
                 &flag,
                 Some(&AccountSwitch(tx)),
                 download,
+                &progress,
             )
         });
         Self {
             cancel,
             job: Some(job),
             account_events,
+            prerequisite_progress,
         }
+    }
+    pub(crate) fn prerequisite_phase(&self) -> String {
+        self.prerequisite_progress.lock().map(|value|value.clone()).unwrap_or_default()
     }
     pub(crate) fn account_event(&self) -> Option<AccountEvent> {
         self.account_events.try_recv().ok()

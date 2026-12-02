@@ -622,6 +622,13 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
         }
         let prepared_launch=launching.as_mut().and_then(|(_,_,job)|job.poll());
         if let Some((_,_,job))=&launching {
+            if prepared_launch.is_none() && !job.cancelled() {
+                let phase=job.prerequisite_phase();
+                if data["gameOperation"]["phase"].as_str().unwrap_or("")!=phase {
+                    data["gameOperation"]["phase"]=if phase.is_empty(){Value::Null}else{phase.into()};
+                    seq+=1;send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;
+                }
+            }
             // Poll before draining the messages so a completed job cannot
             // hide a committed account change, even on failure or cancellation.
             while let Some(event)=job.account_event() {

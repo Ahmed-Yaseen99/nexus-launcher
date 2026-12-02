@@ -1,5 +1,5 @@
-//! Explicit Microsoft VC++ prerequisite operation, using the captured game prefix.
-//! No game, SDK login, launch tools, Steam overlay or cloud operation is started.
+//! Microsoft VC++ prerequisite operation for manual install and verified Play preparation.
+//! This installer starts no game, SDK login, launch tools, Steam overlay or cloud operation.
 use crate::{
     core::{beneath, descend, directory, invalid, profile_directory},
     play_context::Shared,
@@ -194,11 +194,24 @@ pub(crate) fn encrypted_prerequisite(game: &Path) -> io::Result<bool> {
     let count = file.read(&mut magic)?;
     Ok(count != 2 || magic != *b"MZ")
 }
-pub(crate) fn require_ready(game: &Path, context: &crate::core_runtime::Context) -> io::Result<()> {
-    if encrypted_prerequisite(game)? && !installed_for_context(context)?.is_some_and(|v| at_least(&v, VERSION)) {
-        return Err(invalid("This game has an encrypted VC++ prerequisite. Choose Install / update VC++ for this game, then press Play. No game was started."));
+fn automatic_install_needed(required: bool, installed: Option<&str>, borrowed_download: bool) -> io::Result<bool> {
+    if !required || installed.is_some_and(|version| at_least(version, VERSION)) {
+        return Ok(false);
     }
-    Ok(())
+    if borrowed_download {
+        return Err(invalid("Finish the active download before installing Microsoft VC++ and starting this game."));
+    }
+    Ok(true)
+}
+
+/// Determine whether this is a game with a known x64 prerequisite. Validate the
+/// existing (possibly staged) prefix before bootstrap, without preparing it.
+pub(crate) fn automatic_prerequisite(game:&Path, context:&crate::core_runtime::Context, borrowed_download:bool) -> io::Result<bool> {
+    let required = encrypted_prerequisite(game)?;
+    if required {
+        automatic_install_needed(true, installed_for_context(context)?.as_deref(), borrowed_download)?;
+    }
+    Ok(required)
 }
 #[path = "core_game_compatibility.rs"]
 mod compatibility;
@@ -216,7 +229,7 @@ pub(crate) fn options(profile: &Path, game: &Value, isolated_runtime:bool) -> Va
             let cloud=if isolated_runtime {"isolated-runtime"}else{cloud_status(&context.runtime,||{
                 fs::metadata("/proc/self").is_ok_and(|m|crate::core_account::game_service(m.uid()).is_ok())
             })};
-            let mut result=runtime_options(&context,&path).unwrap_or_else(unavailable);
+            let mut result=runtime_options(&context,&path,!isolated_runtime).unwrap_or_else(unavailable);
             result["cloudSync"]=cloud.into();
             result
         }
@@ -242,11 +255,11 @@ fn cloud_status(runtime:&crate::core_runtime::Resolved,service:impl FnOnce()->bo
         Err(_)=>"runtime-unverified",
     }
 }
-fn runtime_options(context:&crate::core_runtime::Context, path:&Path) -> io::Result<Value> {
+fn runtime_options(context:&crate::core_runtime::Context, path:&Path, shared_play:bool) -> io::Result<Value> {
     let current=installed_for_context(context)?;
-    let blocked=encrypted_prerequisite(path)?&&!current.as_deref().is_some_and(|v|at_least(v,VERSION));
-    Ok(json!({"vcStatus":if current.as_deref().is_some_and(|v|at_least(v,VERSION)){"ready"}else{"needs-runtime"},"vcInstall":true,"vcVersion":current,"vcRequiredVersion":VERSION,"vcBlocksPlay":blocked,
-         "vcReason":if blocked{Some("The package prerequisite is encrypted. Install / update VC++ in this game's existing Proton prefix before playing.")}else{None},
+    let required=automatic_install_needed(encrypted_prerequisite(path)?,current.as_deref(),false)?;
+    Ok(json!({"vcStatus":if current.as_deref().is_some_and(|v|at_least(v,VERSION)){"ready"}else{"needs-runtime"},"vcInstall":true,"vcVersion":current,"vcRequiredVersion":VERSION,"vcBlocksPlay":required&&!shared_play,"vcAutoInstall":required&&shared_play,
+         "vcReason":if required&&!shared_play{Some("The package prerequisite is encrypted. Install / update VC++ in this game's existing Proton prefix before playing.")}else{None},
          "cloudSaves":false,"cloudReason":"Manual cloud-save preview is not available."}))
 }
 // Reserve the operation before its first asynchronous step. These commands may
@@ -283,7 +296,7 @@ pub(crate) fn blocks_mutation(method: &str) -> bool {
             | "component-updates-retry"
     )
 }
-type Progress = Arc<Mutex<String>>;
+pub(crate) type Progress = Arc<Mutex<String>>;
 fn phase(progress: &Progress, message: impl Into<String>) {
     if let Ok(mut value) = progress.lock() {
         *value = message.into();
@@ -497,6 +510,46 @@ fn execute(
 fn confirm(compat: &Path) -> io::Result<String> {
     installed(compat)?.filter(|v|at_least(v,VERSION)).ok_or_else(||invalid("The installer exited without registering the required Microsoft VC++ version. Installation was not marked complete."))
 }
+fn install_verified(
+    plan: &Shared,
+    cache: &File,
+    file: &File,
+    display: &[(&'static str, std::ffi::OsString)],
+    cancel: &AtomicBool,
+    progress: &Progress,
+) -> io::Result<String> {
+    let staged = tempfile::Builder::new().prefix(".nexus-vc-run-").tempdir_in(beneath(cache))?;
+    // Wine receives an .exe name, backed by the exact verified, open inode.
+    let installer = staged.path().canonicalize()?.join("vc_redist.x64.exe");
+    symlink(format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd()), &installer)?;
+    execute(plan, &installer, display, cancel, progress)?;
+    let current = confirm(&plan.compat)?;
+    check(cancel)?;
+    Ok(current)
+}
+
+/// Continue the same owned Play attempt, using its already-prepared prefix.
+/// No second runtime/profile lookup, no transfer loan writes, no offline fetch.
+pub(crate) fn automatic_after_prepare(
+    required:bool, context:&crate::core_runtime::Context, plan:&Shared,
+    display:&[(&'static str,std::ffi::OsString)],
+    offline:bool, borrowed_download:bool, cancel:&AtomicBool, progress:&Progress,
+) -> io::Result<()> {
+    if !required { return Ok(()); }
+    let installed=installed(&plan.compat)?;
+    if !automatic_install_needed(required,installed.as_deref(),borrowed_download)? { return Ok(()); }
+    check(cancel)?;
+    let cache=cache_directory(&context.data_root)?;
+    let file=if offline {
+        verified(&cache)?.ok_or_else(||invalid("Connect to the internet once to install the Microsoft VC++ runtime required by this game."))?
+    } else {
+        download(&cache,cancel,progress)?
+    };
+    install_verified(plan,&cache,&file,display,cancel,progress)?;
+    phase(progress,"");
+    Ok(())
+}
+
 fn run(
     profile: &Path,
     game: &Value,
@@ -578,18 +631,7 @@ fn run(
         prepared.host_libraries,
         prepared.wine_overrides.clone(),
     )?;
-    let staged = tempfile::Builder::new()
-        .prefix(".nexus-vc-run-")
-        .tempdir_in(beneath(&cache))?;
-    // Wine receives an .exe name, backed by the exact verified, open inode.
-    let installer = staged.path().canonicalize()?.join("vc_redist.x64.exe");
-    symlink(
-        format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd()),
-        &installer,
-    )?;
-    execute(&plan, &installer, &display, cancel, progress)?;
-    let current = confirm(&context.paths.compatibility)?;
-    check(cancel)?;
+    let current = install_verified(&plan, &cache, &file, &display, cancel, progress)?;
     drop(prepared);
     Ok(json!({"status":"complete","changed":true,"version":current}))
 }

@@ -226,6 +226,33 @@ fn only_declared_encrypted_package_prerequisites_block_play() {
     assert!(!encrypted_prerequisite(root.path()).unwrap());
 }
 #[test]
+fn automatic_vc_gate_skips_unproven_and_ready_games_and_refuses_borrowed_download() {
+    assert!(!automatic_install_needed(false,None,false).unwrap());
+    assert!(!automatic_install_needed(false,None,true).unwrap());
+    assert!(!automatic_install_needed(true,Some(VERSION),true).unwrap());
+    assert!(!automatic_install_needed(true,Some("15.0.0.0"),false).unwrap());
+    for version in [None, Some("14.42.34433.0")] {
+        assert!(automatic_install_needed(true,version,false).unwrap());
+        assert!(automatic_install_needed(true,version,true).is_err());
+    }
+}
+
+#[test]
+fn automatic_vc_continues_only_after_quiet_installer_registers_version_in_captured_prefix() {
+    let target=registry(VERSION);
+    let f=Fixture::new(&format!("#!/bin/sh\n[ \"$1\" = run ] && [ \"$3 $4 $5\" = '/install /quiet /norestart' ] || exit 11\n[ \"$(/bin/cat \"$2\")\" = fixture-verified ] || exit 12\n/bin/cat > \"$WINEPREFIX/system.reg\" <<'REGISTRY'\n{target}REGISTRY\n"));
+    let cache=cache_directory(f._root.path()).unwrap();
+    let mut inert=tempfile::NamedTempFile::new_in(beneath(&cache)).unwrap();
+    inert.write_all(b"fixture-verified").unwrap();
+    let cancel=AtomicBool::new(false);
+    let progress=Progress::default();
+    assert!(automatic_install_needed(true,installed(&f.plan.compat).unwrap().as_deref(),false).unwrap());
+    assert_eq!(install_verified(&f.plan,&cache,inert.as_file(),&[],&cancel,&progress).unwrap(),VERSION);
+    assert!(!automatic_install_needed(true,installed(&f.plan.compat).unwrap().as_deref(),false).unwrap());
+    f.preserved();
+}
+
+#[test]
 fn cached_installer_must_match_immutable_pin_and_shared_mutation_guard_stays_scoped() {
     let root = tempfile::Builder::new()
         .prefix("vc-cache-check-")

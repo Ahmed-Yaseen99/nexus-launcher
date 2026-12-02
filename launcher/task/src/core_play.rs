@@ -205,7 +205,7 @@ pub(crate) fn shared_readiness(profile: &Path, game: &Value, settings: &Value) -
             "The selected runtime or its Proton prefix could not be verified. Check Game runtimes and the game’s runtime selection."
         }
     })?;
-    crate::core_vc_runtime::require_ready(&game_root, &context).map_err(|_| "The game’s Microsoft VC++ prerequisite could not be verified. Review the game’s launch settings.")?;
+    crate::core_vc_runtime::automatic_prerequisite(&game_root, &context, false).map_err(|_| "The game’s Microsoft VC++ prerequisite could not be verified. Review the game’s launch settings.")?;
     let home = game["importedRuntimeContext"]["home"]
         .as_str()
         .map(PathBuf::from)
@@ -331,6 +331,7 @@ impl Session {
             &std::sync::atomic::AtomicBool::new(false),
             None,
             None,
+            &Default::default(),
         )
     }
     pub(crate) fn prepare(
@@ -343,6 +344,7 @@ impl Session {
         cancel: &std::sync::atomic::AtomicBool,
         account_switch:Option<&crate::core_launch::AccountSwitch>,
         download:Option<crate::core_install::DownloadPlay>,
+        prerequisite_progress:&crate::core_vc_runtime::Progress,
     ) -> io::Result<Self> {
         let check = || {
             if cancel.load(std::sync::atomic::Ordering::Acquire) {
@@ -475,6 +477,7 @@ impl Session {
                 transfer.check_paths(&[&path,&context.paths.compatibility,&context.paths.legacy_wine,&root,&content])?;
             }
             check()?;
+            let vc_required=crate::core_vc_runtime::automatic_prerequisite(&path,&context,download.is_some())?;
             access=if download.is_some() {crate::core_offline_launch::Access::default()}else{
                 crate::core_offline_launch::Access::prepare(network,context.runtime.supports_offline_identity(),&auth,profile,&lease,&backend,cancel)?
             };
@@ -519,7 +522,6 @@ impl Session {
                     .into_iter()
                     .map(|(key, value)| (key, OsString::from(value))),
             );
-            crate::core_vc_runtime::require_ready(&path, &context)?;
             // Keep Proton's real failure in the per-game diagnostics, not a
             // distribution-specific prescription in the launch error.
             use std::os::unix::fs::OpenOptionsExt;
@@ -544,6 +546,8 @@ impl Session {
                 prepared.host_libraries,
                 prepared.wine_overrides.clone(),
             )?;
+            crate::core_vc_runtime::automatic_after_prepare(vc_required,&context,&plan,&display,offline,download.is_some(),cancel,prerequisite_progress)?;
+            check()?;
             plan.steam = steam;
             plan.tools = Some(tools);
             language_warnings.extend(crate::game_locale::sync_prefix(
