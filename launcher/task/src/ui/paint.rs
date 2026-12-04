@@ -1312,14 +1312,15 @@ fn paint_detail(ctrl: &mut Controller, ui: &App) {
     let images = ctrl.detail_gallery();
     let mut thumbs = Vec::new();
     for (index, url) in images.iter().take(4).enumerate() {
-        let image = ctrl.peek_art(Some(url));
+        let image = ctrl.images().request_gallery(url, false);
         thumbs.push(crate::generated::GalleryThumb { index: index as i32, art: image.clone().unwrap_or_default(), loaded: image.is_some(), focus_id: 7300 + index as i32 });
     }
     ui.set_detail_gallery_count(images.len() as i32);
     ui.set_detail_gallery(sync_model(ui.get_detail_gallery(), thumbs));
     match ctrl.gallery {
         Some(index) if index < images.len() => {
-            let image = ctrl.peek_hero(Some(&images[index]));
+            let image = ctrl.images().request_gallery(&images[index], true)
+                .or_else(|| ctrl.images().request_gallery(&images[index], false));
             ui.set_gallery_open(true);
             ui.set_gallery_title(title.clone().into());
             ui.set_gallery_index(index as i32);

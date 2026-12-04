@@ -140,6 +140,10 @@ impl Artwork {
     pub(crate) fn set_cache_profile(&mut self,profile:&std::path::Path) {self.profile=Some(profile.into());}
     pub(crate) fn request_recent(&mut self,url:&str)->Option<Image> {self.request_inner(url,true,false)}
     pub(crate) fn request_shelf(&mut self,url:&str)->Option<Image> {self.request_inner(url,false,true)}
+    pub(crate) fn request_gallery(&mut self, url: &str, full: bool) -> Option<Image> {
+        let variant = if full { "nexus-gallery-view:" } else { "nexus-gallery-thumb:" };
+        self.request(&format!("{variant}{url}"))
+    }
     pub fn request(&mut self, url: &str) -> Option<Image> {self.request_inner(url,false,false)}
     fn request_inner(&mut self,url:&str,recent:bool,shelf:bool)->Option<Image> {
         match self.entries.get(url) {
@@ -416,13 +420,46 @@ fn scaled_store_thumb_only_changes_untransformed_public_store_images() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn game_detail_gallery_requests_bounded_store_renditions_before_original() {
+    use std::cell::RefCell;
+
+    const SOURCE: &str = "https://store-images.s-microsoft.com/image/8k-screenshot";
+    for (variant, width) in [("nexus-gallery-thumb:", 384), ("nexus-gallery-view:", 1024)] {
+        let expected = format!("{SOURCE}?w={width}");
+        let requests = RefCell::new(Vec::new());
+        let result = load_with(&format!("{variant}{SOURCE}"), &|url| {
+            requests.borrow_mut().push(url.to_owned());
+            assert_eq!(url, expected);
+            // The original would exceed the 4096 limit; the Store rendition fits.
+            Ok(Arc::new((width, 216, vec![255; width as usize * 216 * 4])))
+        }).unwrap();
+        assert_eq!((result.0, result.1), (width, 216));
+        assert_eq!(*requests.borrow(), [expected]);
+    }
+
+    let requests = RefCell::new(Vec::new());
+    load_with(&format!("nexus-gallery-thumb:{SOURCE}"), &|url| {
+        requests.borrow_mut().push(url.to_owned());
+        if url == SOURCE { Ok(Arc::new((2, 1, vec![255; 8]))) } else { Err(()) }
+    }).unwrap();
+    assert_eq!(*requests.borrow(), [format!("{SOURCE}?w=384"), SOURCE.to_owned()]);
+    assert!(scaled_store_image(&format!("{SOURCE}?already=scaled"), 1024).is_none());
+}
+
 /// Ask the Store CDN for a thumbnail instead of decoding the full poster.
 /// Do not rewrite opaque URLs, third-party sources or existing CDN transforms.
 fn scaled_store_thumb(url: &str) -> Option<String> {
-    if url.len() > 2041 || !is_store_art(url) { return None; }
+    scaled_store_image(url, 384)
+}
+
+fn scaled_store_image(url: &str, width: u32) -> Option<String> {
+    let query = format!("w={width}");
+    if url.len() + 1 + query.len() > 2048 || !is_store_art(url) { return None; }
     let mut url = url::Url::parse(url).ok()?;
     if !url.path().starts_with("/image/") || url.query().is_some() || url.fragment().is_some() { return None; }
-    url.set_query(Some("w=384"));
+    url.set_query(Some(&query));
     Some(url.to_string())
 }
 
@@ -455,6 +492,21 @@ fn worker(queue: Arc<Mutex<Receiver<Request>>>, results: Sender<(String, Result<
 #[cfg(test)]
 fn load(url:&str)->Result<Pixels,()> {load_with(url,&|url|load_source(url).map(Arc::new))}
 fn load_with(url: &str, fetch:&impl Fn(&str)->Result<Arc<Pixels>,()>) -> Result<Pixels, ()> {
+    if let Some((source, edge)) = url.strip_prefix("nexus-gallery-thumb:").map(|source| (source, 384))
+        .or_else(|| url.strip_prefix("nexus-gallery-view:").map(|source| (source, TEXTURE_EDGE)))
+    {
+        // Screenshots can be 8K even when posters are not. Fetch the Store's
+        // exact resized screenshot first, without relaxing the decode limits.
+        let resized = scaled_store_image(source, edge).and_then(|url| fetch(&url).ok());
+        let (w, h, pixels) = Arc::unwrap_or_clone(match resized {
+            Some(pixels) => pixels,
+            None => fetch(source)?,
+        });
+        if w <= edge && h <= edge { return Ok((w, h, pixels)); }
+        let image = image::RgbaImage::from_raw(w, h, pixels).ok_or(())?;
+        let image = image::DynamicImage::ImageRgba8(image).resize(edge, edge, image::imageops::FilterType::Triangle).to_rgba8();
+        return Ok((image.width(), image.height(), image.into_raw()));
+    }
     if let Some(source)=url.strip_prefix("nexus-blur:"){
         let (w,h,pixels)=(*fetch(source)?).clone();
         let image=image::RgbaImage::from_raw(w,h,pixels).ok_or(())?;
