@@ -589,7 +589,7 @@ export component LibraryPage inherits Rectangle {
             }
             if root.has-more || root.busy || root.searching: HorizontalLayout {
                 height:60px; alignment:center; spacing:10px;
-                if root.busy || root.searching: Spinner {spinner-size:18px;}
+                 if root.busy || root.searching: Rectangle { width: 18px; height: parent.height; Spinner { y: (parent.height - self.height) / 2; spinner-size: 18px; } }
                 Text {text:root.searching ? root.searching-games : (root.busy ? root.loading-games : ""); color:Tokens.muted; font-size:13px; vertical-alignment:center;}
             }
         }

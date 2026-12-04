@@ -198,9 +198,9 @@ export component StorePage inherits Rectangle {
                 border-radius: Tokens.card-radius;
                 HorizontalLayout {
                     x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-                    width: self.preferred-width; height: max(18px,self.preferred-height);
+                    width: self.preferred-width; height: 24px;
                     alignment: center; spacing: 10px;
-                    Spinner { spinner-size: 18px; }
+                    Rectangle { width: 18px; height: parent.height; Spinner { y: (parent.height - self.height) / 2; spinner-size: 18px; } }
                     Text { text: root.loading-label; color: Tokens.muted; font-size: 12px; vertical-alignment: center; }
                 }
             }
@@ -276,7 +276,7 @@ export component StorePage inherits Rectangle {
             }
             if root.has-more || root.page-loading: HorizontalLayout {
                 height:60px; alignment:center; spacing:10px;
-                if root.page-loading: Spinner {spinner-size:18px;}
+                if root.page-loading: Rectangle { width: 18px; height: parent.height; Spinner { y: (parent.height - self.height) / 2; spinner-size: 18px; } }
                 Text {text:root.page-loading ? root.loading-label : "";color:Tokens.muted;font-size:13px;vertical-alignment:center;}
             }
             if root.stalled: Text { height: 24px; text: root.no-more-pages; color: #9da2a8; font-size: 11px; }

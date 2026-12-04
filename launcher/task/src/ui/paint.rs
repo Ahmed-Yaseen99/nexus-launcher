@@ -643,8 +643,9 @@ fn paint_social(ctrl: &mut Controller, ui: &App) {
     let history=social.profile_games.as_ref().map(|games|games.items("items").iter().take(100).map(|game|{
         let art=ctrl.peek_art(game.text("imageUrl"));
         let mut detail=Vec::new();
-        if let Some(last)=game.text("lastPlayed").filter(|last|chrono::DateTime::parse_from_rfc3339(last).is_ok()) {
-            detail.push(format!("{} {}",t.t("ui.last_played_63abe4e"),crate::domain::json::format_timestamp(last)));
+        if let Some(last)=game.text("lastPlayed").and_then(|last|chrono::DateTime::parse_from_rfc3339(last).ok()) {
+            let pattern = match t.code().split('-').next() { Some("en") => "%-d %b %Y, %H:%M", Some("cs" | "sk" | "de") => "%-d. %-m. %Y, %H:%M", _ => "%-d/%-m/%Y, %H:%M" };
+            detail.push(format!("{}: {}",t.t("ui.last_played_63abe4e"),last.with_timezone(&chrono::Local).format(pattern)));
         }
         for (current, total, label, no_total) in [("achievementsUnlocked","achievementsTotal","achievements","achievements unlocked"),("currentGamerscore","totalGamerscore","Gamerscore","Gamerscore")] {
             let Some(count)=game.number(current).filter(|count|count.is_finite() && *count>=0.0 && count.fract()==0.0) else {continue;};

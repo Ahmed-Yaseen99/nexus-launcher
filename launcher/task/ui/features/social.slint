@@ -769,7 +769,10 @@ export component SocialPanel inherits Rectangle {
                 }
                 if root.people-list-enabled && !root.people-pad: Text { text: root.people-list-label; color: Tokens.text; font-size: 14px; vertical-alignment: center; }
                 Text { text: root.people-list-busy ? "" : root.people-count; color: Tokens.social-muted; font-size: 14px; vertical-alignment: center; }
-                Spinner { visible: root.people-list-empty != "" ? root.people-list-busy : root.loading; spinner-size: 18px; }
+                if (root.people-list-empty != "" ? root.people-list-busy : root.loading): Rectangle {
+                    width: 18px; height: parent.height;
+                    Spinner { y: (parent.height - self.height) / 2; spinner-size: 18px; }
+                }
             }
             list-people-rows := ScrollView {
                 PadScrollHook { layer: PadScrollLayer.people; enabled: root.active-tab == "friends" && (!root.in-detail || root.choosing-chat); advance(delta) => { list-people-rows.content-y = max(min(0px, list-people-rows.visible-height - list-people-rows.content-height), min(0px, list-people-rows.content-y - delta)); } }
@@ -1035,10 +1038,13 @@ export component SocialPanel inherits Rectangle {
                 if root.expanded-profile || root.profile-is-own: Rectangle { height: 1px; background: Tokens.social-divider; }
                 if root.expanded-profile || root.profile-is-own: Text { text: root.profile-games-label; color: Tokens.text; font-size: 18px; }
                 for game in root.profile-games: Rectangle {
-                    height: 105px; background: transparent;
+                    height: max(78px, game-copy.preferred-height) + 10px; background: transparent;
                     GameArt { x: 0px; y: 0px; width: 58px; height: 78px; source: game.art; loaded: game.loaded; }
-                    Text { x: 72px; y: 0px; width: parent.width - 72px; height: 34px; text: game.title; color: Tokens.text; font-size: 15px; font-weight: 650; wrap: word-wrap; overflow: elide; }
-                    Text { x: 72px; y: 35px; width: parent.width - 72px; height: 58px; text: game.detail; color: Tokens.social-muted; font-size: 12px; overflow: elide; }
+                    game-copy := VerticalLayout {
+                        x: 72px; y: 0px; width: parent.width - 72px; height: self.preferred-height; spacing: 4px;
+                        Text { text: game.title; color: Tokens.text; font-size: 15px; font-weight: 650; wrap: word-wrap; }
+                        if game.detail != "": Text { text: game.detail; color: Tokens.social-muted; font-size: 12px; wrap: word-wrap; }
+                    }
                     Rectangle { x: 0px; y: parent.height - 1px; width: parent.width; height: 1px; background: Tokens.social-divider; }
                 }
                 if (root.expanded-profile || root.profile-is-own) && root.profile-games-status != "": Text { text: root.profile-games-status; color: Tokens.social-muted; font-size: 13px; wrap: word-wrap; }

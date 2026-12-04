@@ -14,7 +14,7 @@ component ShelfCard inherits Rectangle {
     property <bool> hovered: hit.has-hover;
     property <string> shown-badge: root.badge != "" ? root.badge : root.card.badge;
     changed hovered => { root.hover(root.hovered); }
-    height: self.width + 80px;
+    height: self.width + 60px;
     background: transparent;
     GameArt {
         y: hit.has-hover ? 0px : 3px;
@@ -30,8 +30,9 @@ component ShelfCard inherits Rectangle {
             badge-text := Text { x: 7px; height: parent.height; text: root.shown-badge; color: #ecf0ed; font-size: 10px; font-weight: 700; vertical-alignment: center; }
         }
     }
-    Text { y: parent.width + 14px; width: parent.width; height: 38px; text: root.card.title; color: Tokens.text; font-size: 14px; font-weight: 650; wrap: word-wrap; vertical-alignment: top; }
-    Text { y: parent.width + 57px; width: parent.width; height: 18px; text: root.card.subtitle; color: #a9aeb5; font-size: 12px; overflow: elide; }
+    // Both shelves use one line; long titles must not reserve a phantom second line.
+    card-title := Text { y: parent.width + 14px; width: parent.width; height: 20px; text: root.card.title; color: Tokens.text; font-size: 14px; font-weight: 650; wrap: no-wrap; vertical-alignment: center; overflow: elide; }
+    if root.card.subtitle != "": Text { y: card-title.y + card-title.height + 4px; width: parent.width; height: 18px; text: root.card.subtitle; color: #a9aeb5; font-size: 12px; overflow: elide; }
     Ring { y: 3px; width: parent.width; height: parent.width; id: root.card.focus-id; enabled: root.focus-eligible; radius: 7px; }
     hit := TouchArea { clicked => { Focus.request(root.card.focus-id, Kind.Card); root.clicked(); } }
 }
@@ -66,7 +67,7 @@ component Shelf inherits Rectangle {
     property <int> hot: -1;
     property <bool> hovered: observer.has-hover || hot >= 0 || left-hit.has-hover || right-hit.has-hover;
     property <length> extent: max(0px, cards.length * stride - 20px);
-    height: cards.length > 0 ? card-width + 84px : 0px;
+    height: cards.length > 0 ? card-width + 64px : 0px;
     background: transparent;
     observer := TouchArea { }
     view := Flickable {
@@ -243,7 +244,14 @@ export component HomePage inherits Rectangle {
                              if root.cloud-saves: Text { text: root.cloud-label; color: #c4ccd2; font-size: 12px; overflow: elide; accessible-role: text; }
                             Text { text: root.title; color: Tokens.text; font-size: 24px; font-weight: 700; overflow: elide; }
                             HorizontalLayout { spacing: 12px; alignment: start;
-                                PrimaryButton { label: root.primary-label; focus-id: root.primary-id; has-icon: root.primary-mode == "play" || root.primary-mode == "stop"; icon: root.primary-mode == "stop" ? @image-url("../../../assets/icons/x.svg") : @image-url("../../../assets/icons/play.svg"); enabled: root.primary-enabled; busy: root.primary-busy; clicked => { root.primary-clicked(); } }
+                                PrimaryButton {
+                                    label: root.primary-label; focus-id: root.primary-id;
+                                    control-height: Tokens.button-min-height;
+                                    button-width-floor: root.primary-mode == "play" ? 112px : 0px;
+                                    play-accent: root.primary-mode == "play";
+                                    has-icon: root.primary-mode == "stop"; icon: @image-url("../../../assets/icons/x.svg");
+                                    enabled: root.primary-enabled; busy: root.primary-busy; clicked => { root.primary-clicked(); }
+                                }
 
                             }
                         }
