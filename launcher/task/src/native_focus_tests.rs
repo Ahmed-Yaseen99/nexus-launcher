@@ -479,9 +479,7 @@ fn compiled_overlay_settings_match_reference_and_route_real_controls() {
     let location=slint::LogicalPosition::new(920.,740.);
     ui.window().dispatch_event(WindowEvent::PointerMoved{position:location});
     ui.window().dispatch_event(WindowEvent::PointerScrolled{position:location,delta_x:0.,delta_y:-3200.});draw();
-    let advanced=positions.borrow()[&6174];click(advanced);draw();
-    ui.window().dispatch_event(WindowEvent::PointerScrolled{position:location,delta_x:0.,delta_y:-3200.});draw();
-    let diag=positions.borrow()[&6193];
+     let diag=positions.borrow()[&6193];
     click(diag);draw();assert!(!ui.get_picker_open());
     key(slint::platform::Key::DownArrow);key(slint::platform::Key::Return);draw();
     assert_eq!(ui.get_settings_diagnostic_game(),"Desktop test game");
@@ -1923,7 +1921,7 @@ fn compiled_settings_saves_parallel_streams_without_resaving_market() {
      c.apply_snapshot(&ui,&json!({"settings":{"firstRunCompleted":true,"market":"CZ","parallelDownloads":4},"editableSettings":["parallelDownloads"]}));}
     let hits=Rc::new(RefCell::new(std::collections::BTreeMap::new()));let observed=hits.clone();
     ui.global::<crate::generated::Focus>().on_publish(move|_,id,_,x,y,w,h,enabled|{
-        if matches!(id,6160|6161|6162|6173|6174|6180) && enabled { observed.borrow_mut().insert(id,(x+w/2.,y+h/2.)); }
+         if matches!(id,6160|6161|6162|6173|6180) && enabled { observed.borrow_mut().insert(id,(x+w/2.,y+h/2.)); }
     });
     let (wire, frames)=crate::wire::Wire::capturing_for_tests();
     let c=ctrl.clone();let weak=ui.as_weak();let w=wire.clone();ui.on_intent(move|action,target,value|{
@@ -1936,18 +1934,14 @@ fn compiled_settings_saves_parallel_streams_without_resaving_market() {
     }};
     ctrl.borrow_mut().paint(&ui);draw();
     assert!(ui.get_settings_market_only());assert!(ui.get_settings_parallel_supported());
-     assert!(!hits.borrow().contains_key(&6173));
-     let (x,y)=hits.borrow()[&6174];
+     let (x,y)=hits.borrow()[&6173];
     let wheel=LogicalPosition::new(x,650.);
     ui.window().dispatch_event(WindowEvent::PointerMoved{position:wheel});
-    ui.window().dispatch_event(WindowEvent::PointerScrolled{position:wheel,delta_x:0.,delta_y:590.-y});draw();
+     ui.window().dispatch_event(WindowEvent::PointerScrolled{position:wheel,delta_x:0.,delta_y:475.-y});draw();
      let click=|(x,y)|{assert!((80.0..1000.0).contains(&y),"control y={y}");let position=LogicalPosition::new(x,y);
         ui.window().dispatch_event(WindowEvent::PointerMoved{position});
         ui.window().dispatch_event(WindowEvent::PointerPressed{position,button:PointerEventButton::Left});
         ui.window().dispatch_event(WindowEvent::PointerReleased{position,button:PointerEventButton::Left});};
-     let advanced=hits.borrow()[&6174];click(advanced);draw();
-     let field=hits.borrow()[&6173];
-     ui.window().dispatch_event(WindowEvent::PointerScrolled{position:wheel,delta_x:0.,delta_y:475.-field.1});draw();
     let type_key=|text:slint::SharedString|{
       ui.window().dispatch_event(WindowEvent::KeyPressed{text:text.clone()});ui.window().dispatch_event(WindowEvent::KeyReleased{text});};
     let keyboard_offer=Rc::new(Cell::new(None));let capture=keyboard_offer.clone();
@@ -2525,7 +2519,7 @@ fn compiled_verbose_logging_toggle_only_saves_on_explicit_click() {
     {let mut c=ctrl.borrow_mut();c.page="settings".into();c.implemented.push("update-settings".into());c.apply_snapshot(&ui,&state);}
     let hits=Rc::new(RefCell::new(std::collections::BTreeMap::new()));let observed=hits.clone();
     ui.global::<crate::generated::Focus>().on_publish(move|_,id,_,x,y,w,h,enabled|{
-         if matches!(id,6174|6190|6192)&&enabled {observed.borrow_mut().insert(id,(x+w/2.,y+h/2.));}
+          if matches!(id,6190|6192)&&enabled {observed.borrow_mut().insert(id,(x+w/2.,y+h/2.));}
     });
     let (wire,frames)=crate::wire::Wire::capturing_for_tests();
     let c=ctrl.clone();let w=wire.clone();let weak=ui.as_weak();ui.on_intent(move|action,target,value|{
@@ -2539,9 +2533,6 @@ fn compiled_verbose_logging_toggle_only_saves_on_explicit_click() {
     ui.window().dispatch_event(WindowEvent::PointerScrolled{position,delta_x:0.,delta_y:-3200.});draw();
      let click=|id|{let (x,y)=hits.borrow()[&id];assert!((80.0..1030.0).contains(&y),"button y={y}");let position=LogicalPosition::new(x,y);
          for event in [WindowEvent::PointerMoved{position},WindowEvent::PointerPressed{position,button:PointerEventButton::Left},WindowEvent::PointerReleased{position,button:PointerEventButton::Left}]{ui.window().dispatch_event(event);}};
-     assert!(!hits.borrow().contains_key(&6190));
-     click(6174);draw();
-     ui.window().dispatch_event(WindowEvent::PointerScrolled{position,delta_x:0.,delta_y:-3200.});draw();
     assert!(!ui.get_settings_diagnostics_can_save());
     click(6190);draw();assert!(ui.get_settings_verbose_logs());assert!(ui.get_settings_diagnostics_can_save());assert!(frames.try_recv().is_err());
     click(6192);draw();let req:Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
@@ -2650,7 +2641,7 @@ fn settings_have_a_scoped_backend_update_and_no_saved_data_import() {
     let mut c=Controller::new(crate::i18n::Lang::new("en"));c.page="settings".into();
     c.implemented.extend(["component-updates-plan", "component-updates-apply", "backend-check-update", "backend-folder", "read-backend-diagnostic-log", "preview-save-import", "update-settings", "update-installed-game", "runtime-family-import", "runtime-folder"].map(str::to_owned));
     let hits=Rc::new(RefCell::new(std::collections::HashMap::new()));let render=hits.clone();
-    ui.global::<crate::generated::Focus>().on_publish(move|_,id,_,_,y,_,_,enabled|{if enabled {render.borrow_mut().insert(id,y);}});
+    ui.global::<crate::generated::Focus>().on_publish(move|_,id,_,x,y,_,_,enabled|{if enabled {render.borrow_mut().insert(id,(x,y));}});
     c.apply_snapshot(&ui,&json!({"settings":{"firstRunCompleted":true,"runtimeRoot":"/private/runtime-fixture","closeToTray":true},"editableSettings":["closeToTray","autoAddGamesToSteam","autoUpdateGames"],"nativeBackendVersion":"0.2.17","nativeBackendManaged":true,"portableBackend":{"baseVersion":"0.2.15"},"games":[]}));
     assert_eq!(ui.get_settings_portable_detail(),"0.2.17");
     assert!(!ui.get_settings_runtime_detail().contains("/private/"));
@@ -2659,11 +2650,12 @@ fn settings_have_a_scoped_backend_update_and_no_saved_data_import() {
     assert_eq!(ui.get_settings_launcher_version(),"0.6.0");
     assert_eq!(ui.get_settings_auto_steam_label(),"Import installed games to Steam");
     let positions=hits.borrow();
-    assert!(positions[&6120] < positions[&6124] && positions[&6124] < positions[&6123] && positions[&6123] < positions[&6110]);
+    assert!(positions[&6120].1 < positions[&6124].1 && positions[&6124].1 < positions[&6123].1 && positions[&6123].1 < positions[&6110].1);
     assert!(positions.contains_key(&6158));
-    assert_eq!(positions[&6140],positions[&6148]);
-    assert_eq!(positions[&6140],positions[&6159]);
-    for id in [6145,6146,6185,6198] {assert!(!positions.contains_key(&id));}
+    assert_eq!(positions[&6140].1,positions[&6148].1);
+    assert_eq!(positions[&6140].1,positions[&6159].1);
+    assert!(positions[&6159].0>positions[&6148].0);
+    for id in [6145,6146,6174,6185,6198] {assert!(!positions.contains_key(&id));}
     drop(positions);
     let (wire,frames)=crate::wire::Wire::capturing_for_tests();
     let ready=&crate::domain::connection::Connection::Ready;

@@ -1677,6 +1677,7 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
     ui.set_settings_libraries_title(t.text("Game libraries").into());
     ui.set_settings_library_add(t.text("Add library").into());
     ui.set_settings_library_default(t.text("Make default").into());
+    ui.set_settings_library_default_badge(t.text_cs("Default", "Výchozí").into());
     ui.set_settings_library_remove(t.text("Remove location").into());
     ui.set_settings_library_restore(t.text_cs("Use built-in library", "Použít vestavěnou knihovnu").into());
     ui.set_settings_libraries_help(t.text("Choose a library for each installation. Removing a location never moves or deletes its games.").into());
@@ -1687,7 +1688,6 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
         let available=row.bool_or("available",false);
         let name=row.text("name").unwrap_or("Game library");
         let name=if row.text("id")==Some("default") {t.text_cs("Built-in library","Vestavěná knihovna")}else{t.text(name)};
-        let name=if is_default {format!("{name} ({})",t.text("Default"))}else{name};
         let capacity=if !available {t.text("Drive or folder unavailable")}else{
             let free=package_bytes(row,"availableBytes").map(snapshot::size_text).unwrap_or_else(||t.text("Unavailable"));
             let total=package_bytes(row,"totalBytes").map(snapshot::size_text).unwrap_or_else(||t.text("Unavailable"));

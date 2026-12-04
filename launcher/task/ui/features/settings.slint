@@ -11,6 +11,7 @@ import { DesktopSelect, PrimaryButton, SecondaryButton, IconButton, Ring, Kind, 
 import { CardHeading, FieldLabel, AccountAvatar } from "../components.slint";
 import { StatusLabel, Alert } from "../primitives.slint";
 import { SettingRow, ButtonRow, FieldRow, ToggleRow, ChoiceRow, FactRow, MenuEntry, RuntimeFamilyRow, LibraryLocationRow } from "../models.slint";
+import { Tooltip } from "overlays.slint";
 
 // `.settings-card`: 24px padding, radius 8, #222529, 16px bottom margin.
 export component SettingsCard inherits Rectangle {
@@ -153,6 +154,7 @@ export component SettingsPage inherits Rectangle {
     in property <string> libraries-title;
     in property <string> library-add;
     in property <string> library-default;
+    in property <string> library-default-badge;
     in property <string> library-remove;
     in property <string> library-restore;
     in property <bool> library-restore-visible;
@@ -248,7 +250,6 @@ export component SettingsPage inherits Rectangle {
     in property <bool> bandwidth-can-toggle: false;
     in property <bool> bandwidth-needs-repair: false;
     private property <bool> bandwidth-expanded: false;
-    private property <bool> advanced-open: false;
     in property <string> bandwidth-help;
     in property <bool> verbose-logs: false;
     in property <bool> busy: false;
@@ -628,11 +629,6 @@ export component SettingsPage inherits Rectangle {
                             y: sdk-head.stacked ? sdk-heading.y + sdk-heading.height + 12px : (parent.height - self.height) / 2;
                             spacing: 10px;
                             alignment: end;
-                            if root.backend-folder-label != "": IconButton {
-                                accessible-role: button; accessible-label: root.backend-folder-label;
-                                Image { x: 13px; y: 13px; width: 18px; height: 18px; source: @image-url("../../../assets/icons/folder-open.svg"); }
-                                enabled: root.backend-folder-enabled; focus-id: 6159; clicked => { root.backend-folder-clicked(); }
-                            }
                             SecondaryButton {
                                 label: root.backend-check; icon: @image-url("../../../assets/icons/refresh-cw.svg"); has-icon: true;
                                 enabled: root.backend-check-enabled; busy: root.backend-check-busy;
@@ -650,6 +646,11 @@ export component SettingsPage inherits Rectangle {
                                 accessible-role: button; accessible-label: root.backend-diagnostics-label;
                                 Image { x: 13px; y: 13px; width: 18px; height: 18px; source: @image-url("../../../assets/icons/terminal.svg"); }
                                 enabled: root.backend-diagnostics-enabled; focus-id: 6148; clicked => { root.backend-diagnostics-clicked(); }
+                            }
+                            if root.backend-folder-label != "": IconButton {
+                                accessible-role: button; accessible-label: root.backend-folder-label;
+                                Image { x: 13px; y: 13px; width: 18px; height: 18px; source: @image-url("../../../assets/icons/folder-open.svg"); }
+                                enabled: root.backend-folder-enabled; focus-id: 6159; clicked => { root.backend-folder-clicked(); }
                             }
                         }
                     }
@@ -748,22 +749,53 @@ export component SettingsPage inherits Rectangle {
                             x: 14px; y: 14px;
                             width: parent.stacked ? parent.width - 28px : parent.width - library-actions.width - 42px;
                             height: self.preferred-height; spacing: 5px;
-                            Text { text: location.name; color: Tokens.text; font-size: 13px; font-weight: 600; overflow: elide; }
+                            Rectangle {
+                                height: 20px;
+                                name-text := Text {
+                                    x: 0px; y: 0px; height: parent.height;
+                                    width: min(self.preferred-width, max(0px, parent.width - (location.is-default ? default-badge.width + 8px : 0px)));
+                                    text: location.name; color: Tokens.text; font-size: 13px; font-weight: 600; overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                                default-badge := Rectangle {
+                                    visible: location.is-default; x: name-text.width + 8px; y: 1px;
+                                    height: 18px; width: badge-text.preferred-width + 12px;
+                                    border-radius: 4px; background: #253128;
+                                    badge-text := Text {
+                                        x: 6px; height: parent.height; vertical-alignment: center;
+                                        text: root.library-default-badge; color: #b9d1af; font-size: 10px; font-weight: 700;
+                                    }
+                                }
+                            }
                             Text { text: location.path; color: Tokens.muted; font-size: 11px; overflow: elide; }
                             Text { text: location.capacity; color: location.available ? Tokens.muted : Tokens.danger; font-size: 11px; }
                         }
                         library-actions := HorizontalLayout {
                             x: parent.width - self.width - 14px; y: parent.stacked ? 86px : (parent.height - self.height) / 2;
                             width: self.preferred-width; height: self.preferred-height; spacing: 8px;
-                            if !location.is-default: SecondaryButton { label: root.library-default; enabled: !root.busy && location.available; focus-id: location.default-focus-id; clicked => { root.library-action("set-default-game-library", location.id); } }
-                            if location.removable: SecondaryButton { label: root.library-remove; enabled: !root.busy; focus-id: location.remove-focus-id; clicked => { root.library-action("remove-game-library", location.id); } }
+                            if !location.is-default: IconButton {
+                                icon-size: Tokens.compact-button-height;
+                                accessible-role: button; accessible-label: root.library-default + ": " + location.name;
+                                Image { x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; width: 18px; height: 18px; source: @image-url("../../../assets/icons/pin.svg"); }
+                                Tooltip { text: parent.hovered ? root.library-default : ""; x: parent.width - self.width; y: -self.height - 4px; }
+                                enabled: !root.busy && location.available; focus-id: location.default-focus-id;
+                                clicked => { root.library-action("set-default-game-library", location.id); }
+                            }
+                            if location.removable: IconButton {
+                                icon-size: Tokens.compact-button-height;
+                                accessible-role: button; accessible-label: root.library-remove + ": " + location.name;
+                                Image { x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; width: 18px; height: 18px; source: @image-url("../../../assets/icons/trash-2.svg"); }
+                                Tooltip { text: parent.hovered ? root.library-remove : ""; x: parent.width - self.width; y: -self.height - 4px; }
+                                enabled: !root.busy; focus-id: location.remove-focus-id;
+                                clicked => { root.library-action("remove-game-library", location.id); }
+                            }
                         }
                     }
                     Text { text: root.libraries-help; color: Tokens.muted; font-size: 11px; wrap: word-wrap; }
                     HorizontalLayout {
                         height: 44px; alignment: end; spacing: 8px;
-                        if root.library-restore-visible: SecondaryButton { label: root.library-restore; enabled: !root.busy; focus-id: 6691; clicked => { root.library-action("set-default-game-library", "default"); } }
-                        PrimaryButton { label: root.library-add; enabled: !root.busy; focus-id: 6690; clicked => { root.library-action("add-game-library", ""); } }
+                        if root.library-restore-visible: SecondaryButton { label: root.library-restore; control-height: Tokens.compact-button-height; enabled: !root.busy; focus-id: 6691; clicked => { root.library-action("set-default-game-library", "default"); } }
+                        PrimaryButton { label: root.library-add; control-height: Tokens.compact-button-height; enabled: !root.busy; focus-id: 6690; clicked => { root.library-action("add-game-library", ""); } }
                     }
                 }
             }
@@ -854,21 +886,15 @@ export component SettingsPage inherits Rectangle {
             }
 
             SettingsCard {
-                height: root.advanced-open ? advanced-fields.y + advanced-fields.height + 16px : 72px;
-                CardHeading { x: 24px; y: 15px; width: parent.width - 120px; title: root.storage-title; }
-                IconButton {
-                    x: parent.width - self.width - 24px; y: 14px; focus-id: 6174;
-                    accessible-role: button; accessible-label: root.storage-title;
-                    Image { x: 13px; y: 13px; width: 18px; height: 18px; source: root.advanced-open ? @image-url("../../../assets/icons/chevron-down.svg") : @image-url("../../../assets/icons/chevron-right.svg"); }
-                    clicked => { root.advanced-open = !root.advanced-open; }
-                }
+                height: advanced-fields.y + advanced-fields.height + 16px;
+                advanced-heading := CardHeading { x: 24px; y: 15px; width: parent.width - 48px; title: root.storage-title; }
                 advanced-fields := VerticalLayout {
                     x: 24px;
                     width: parent.width - 48px;
-                    y: 68px;
+                    y: advanced-heading.y + advanced-heading.height + 8px;
                     height: self.preferred-height;
                     spacing: 12px;
-                    if root.advanced-open: VerticalLayout {
+                    VerticalLayout {
                         spacing: 8px;
                         if !root.libraries-visible: FieldLabel { text: root.install-root-label; }
                         if root.market-only && !root.libraries-visible: Text { text: root.install-root; color: Tokens.text; font-size: 12px; wrap: char-wrap; }
@@ -884,8 +910,8 @@ export component SettingsPage inherits Rectangle {
                             PrimaryButton { label: root.save; enabled: !root.busy && root.parallel-valid && (!root.market-only || root.market-save-enabled); focus-id: 6180; clicked => { root.save-storage(); } }
                         }
                     }
-                    if root.advanced-open: Rectangle { height: 1px; background: Tokens.line; }
-                    if root.advanced-open: VerticalLayout {
+                    Rectangle { height: 1px; background: Tokens.line; }
+                    VerticalLayout {
                         spacing: 8px;
                         Text { text: root.diagnostic-report-heading; color: Tokens.text; font-size: 13px; font-weight: 650; }
                         Text { text: root.diagnostic-report-help; color: Tokens.muted; font-size: 12px; wrap: word-wrap; }
@@ -911,7 +937,7 @@ export component SettingsPage inherits Rectangle {
                             }
                         }
                     }
-                    if root.advanced-open: CheckField {
+                    CheckField {
                         label: root.verbose-label;
                         description: root.verbose-help;
                         checked: root.verbose-logs;
@@ -919,7 +945,7 @@ export component SettingsPage inherits Rectangle {
                         focus-id: 6190;
                         toggled(value) => { root.verbose-toggled(value); }
                     }
-                    if root.advanced-open: HorizontalLayout {
+                    HorizontalLayout {
                         alignment: end;
                         PrimaryButton {
                             label: root.save-diagnostics;

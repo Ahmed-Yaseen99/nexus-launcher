@@ -199,7 +199,7 @@ export component TextAction inherits Rectangle {
     callback clicked;
     width: copy.preferred-width + 32px; height: Tokens.control-height;
     background: area.has-hover && root.enabled ? Tokens.secondary-hover : Tokens.secondary-background;
-    border-radius: Tokens.control-radius; border-width: 1px; border-color: Tokens.control-border;
+    border-radius: Tokens.button-radius;
     opacity: root.enabled || root.busy ? 1 : 0.5;
     copy := HorizontalLayout {
         x: 16px; y: (root.height - self.preferred-height) / 2;
@@ -208,7 +208,7 @@ export component TextAction inherits Rectangle {
         if root.has-icon && !root.busy: Image { source: root.icon; width: Tokens.control-icon-size; height: Tokens.control-icon-size; y: (parent.height - self.height) / 2; colorize: root.text-color; }
         Text { text: root.label; font-size: root.label-size * 1px; color: area.has-hover ? #e1eada : root.text-color; }
     }
-    Ring { id: root.focus-id; enabled: root.visible && (root.enabled && !root.busy); radius: Tokens.control-radius; }
+    Ring { id: root.focus-id; enabled: root.visible && (root.enabled && !root.busy); radius: Tokens.button-radius; }
     area := TouchArea { enabled: root.enabled && !root.busy; clicked => { Focus.request(root.focus-id, Kind.Button); root.clicked(); } }
 }
 
@@ -225,16 +225,17 @@ export component PrimaryButton inherits Rectangle {
     in property <length> label-size: Tokens.control-font-size;
     in property <length> button-width-floor: 0px;
     in property <bool> wide: false;
+    in property <bool> play-accent: false;
     callback clicked;
     callback focus-requested;
 
+    private property <color> base-fill: root.play-accent ? Tokens.play-green : Tokens.action-green;
+    private property <color> hover-fill: root.play-accent ? Tokens.play-green-hover : Tokens.action-green-hover;
     width: max(root.button-width-floor, content.preferred-width);
     horizontal-stretch: wide ? 1.0 : 0.0;
     height: control-height;
-    border-radius: Tokens.control-radius;
-    border-width: 1px;
-    border-color: Tokens.action-green;
-    background: hit.pressed ? (enabled ? Tokens.action-green-hover.darker(0.05) : Tokens.action-green) : (enabled ? (hit.has-hover ? Tokens.action-green-hover : Tokens.action-green) : Tokens.action-green);
+    border-radius: Tokens.button-radius;
+    background: !enabled || busy ? root.base-fill : hit.pressed ? root.base-fill.darker(0.12) : hit.has-hover ? root.hover-fill : root.base-fill;
     opacity: enabled || busy ? 1.0 : 0.45;
     content := HorizontalLayout {
         x: 0px; y: 0px; width: parent.width; height: parent.height;
@@ -258,7 +259,7 @@ export component PrimaryButton inherits Rectangle {
         x: 0px; y: 0px; width: root.width; height: root.height;
         id: focus-id;
         enabled: root.visible && (enabled && !busy);
-        radius: Tokens.control-radius;
+        radius: Tokens.button-radius;
     }
     hit := TouchArea {
         x: 0px; y: 0px; width: root.width; height: root.height;
@@ -284,10 +285,10 @@ export component SecondaryButton inherits Rectangle {
     width: content.preferred-width;
     horizontal-stretch: wide ? 1.0 : 0.0;
     height: control-height;
-    border-radius: Tokens.control-radius;
-    background: hit.has-hover && enabled ? Tokens.secondary-hover : Tokens.secondary-background;
-    border-width: 1px;
-    border-color: danger ? #aa6060 : Tokens.control-border;
+    border-radius: Tokens.button-radius;
+    background: !enabled || busy ? Tokens.secondary-background : hit.pressed ? Tokens.secondary-pressed : hit.has-hover ? Tokens.secondary-hover : Tokens.secondary-background;
+    border-width: danger ? 1px : 0px;
+    border-color: #aa6060;
     opacity: enabled || busy ? 1.0 : 0.45;
     content := HorizontalLayout {
         x: 0px; y: 0px; width: parent.width; height: parent.height;
@@ -309,7 +310,7 @@ export component SecondaryButton inherits Rectangle {
     ring := Ring {
         id: focus-id;
         enabled: root.visible && (enabled && !busy);
-        radius: Tokens.control-radius;
+        radius: Tokens.button-radius;
     }
     hit := TouchArea {
         enabled: enabled && !busy;
@@ -329,10 +330,8 @@ export component CatalogAction inherits Rectangle {
 
     width: content.preferred-width;
     height: 34px;
-    border-radius: Tokens.control-radius;
-    border-width: 1px;
-    border-color: Tokens.control-border;
-    background: hit.has-hover && root.enabled ? Tokens.secondary-hover : Tokens.secondary-background;
+    border-radius: Tokens.button-radius;
+    background: !root.enabled || root.busy ? Tokens.secondary-background : hit.pressed ? Tokens.secondary-pressed : hit.has-hover ? Tokens.secondary-hover : Tokens.secondary-background;
     opacity: root.enabled ? 1.0 : 0.42;
     content := HorizontalLayout {
         x: 0px; y: 0px; width: parent.width; height: parent.height;
@@ -343,7 +342,7 @@ export component CatalogAction inherits Rectangle {
     }
     Ring {
         x: 0px; y: 0px; width: root.width; height: root.height;
-        id: root.focus-id; radius: Tokens.control-radius; enabled: root.visible && (root.enabled && !root.busy);
+        id: root.focus-id; radius: Tokens.button-radius; enabled: root.visible && (root.enabled && !root.busy);
     }
     hit := TouchArea {
         x: 0px; y: 0px; width: root.width; height: root.height;
@@ -358,16 +357,15 @@ export component IconButton inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> active: false;
     in property <length> icon-size: 44px;
+    out property <bool> hovered: hit.has-hover;
     callback clicked;
 
     width: icon-size;
     height: icon-size;
-    border-radius: Tokens.control-radius;
-    background: active || hit.has-hover ? Tokens.secondary-hover : Tokens.secondary-background;
-    border-width: 1px;
-    border-color: Tokens.control-border;
+    border-radius: Tokens.button-radius;
+    background: !enabled ? Tokens.secondary-background : hit.pressed ? Tokens.secondary-pressed : active || hit.has-hover ? Tokens.secondary-hover : Tokens.secondary-background;
     opacity: enabled ? 1.0 : 0.45;
-    ring := Ring { id: focus-id; enabled: root.visible && (enabled); radius: Tokens.control-radius; }
+    ring := Ring { id: focus-id; enabled: root.visible && (enabled); radius: Tokens.button-radius; }
     hit := TouchArea {
         enabled: enabled;
         clicked => { Focus.request(focus-id, Kind.Button); root.clicked(); }
