@@ -1077,6 +1077,8 @@ fn paint_detail(ctrl: &mut Controller, ui: &App) {
     ui.set_achievements_dialog_open(detail.open && detail.achievements_open);
     if !detail.open {
         ui.set_gallery_open(false);
+        ui.set_detail_backdrop_loaded(false);
+        ui.set_detail_backdrop(Default::default());
         return;
     }
     let game = snapshot::game(&snapshot, &detail.id);
@@ -1096,7 +1098,9 @@ fn paint_detail(ctrl: &mut Controller, ui: &App) {
     let hero_url = metadata.text("heroUrl").map(str::to_string)
         .or_else(|| game.as_ref().and_then(|game| game.hero_url.clone()))
         .or_else(|| product.as_ref().and_then(|product| product.text("heroUrl").or_else(||product.text("posterUrl"))).map(str::to_string));
-    let hero = ctrl.peek_hero(hero_url.as_deref());
+    let hero = hero_url.as_deref().filter(|url| !url.is_empty())
+        .and_then(|url|ctrl.images().request_detail_hero(url, ui.get_detail_hero_aspect()));
+    let backdrop = ctrl.peek_blur(hero_url.as_deref());
     ui.set_detail_back_label(match detail.back_to.as_str() {
         "store" => t.t("game.back_to_store"), "home" => t.t("game.back_to_home"),
         "downloads" => t.text("Back to Install Queue"), _ => t.t("ui.my_library_d931dba"),
@@ -1105,6 +1109,8 @@ fn paint_detail(ctrl: &mut Controller, ui: &App) {
     ui.set_detail_publisher(publisher.clone().into());
     ui.set_detail_hero(hero.clone().unwrap_or_default());
     ui.set_detail_hero_loaded(hero.is_some());
+    ui.set_detail_backdrop_loaded(backdrop.is_some());
+    ui.set_detail_backdrop(backdrop.unwrap_or_default());
     ui.set_detail_about_title(t.t("ui.about_the_game_e2a1493").into());
     ui.set_detail_read_more(t.t("ui.read_more_83b7941").into());
     ui.set_detail_show_less(t.t("ui.show_less_94ea9b1").into());
@@ -1203,7 +1209,7 @@ fn paint_detail(ctrl: &mut Controller, ui: &App) {
     let update = if installed && !launch_busy {ctrl.game_update_button(&detail.id)} else {None};
     ui.set_detail_update_enabled(update.as_ref().is_some_and(|item|item.enabled));
     ui.set_detail_update_label(update.map(|item|if item.action=="apply-game-update"&&item.label==t.t("ui.update_game_60a47ea"){t.text_cs("Update","Aktualizovat")}else{item.label}).unwrap_or_default().into());
-    ui.set_detail_manage_visible(installed);
+    ui.set_detail_manage_visible(ctrl.detail_has_manage_menu());
     ui.set_detail_activity_available(ctrl.implemented("game-activity"));
     let (operation_title, operation_phase, operation_tone) = operation
         .map(|op| detail_operation(&t, op))
@@ -1211,7 +1217,7 @@ fn paint_detail(ctrl: &mut Controller, ui: &App) {
     ui.set_detail_operation_title(operation_title.into());
     ui.set_detail_operation_phase(operation_phase.into());
     ui.set_detail_operation_tone(operation_tone.into());
-    ui.set_detail_store_enabled(detail.kind == "catalog" || detail.product_id != "");
+    ui.set_detail_store_enabled(ctrl.detail_has_store_page() && !ctrl.detail_store_page_in_menu());
 
     // Activity: minutes played and the source's note per status.
     let activity = detail.activity.clone().unwrap_or(Json::Null);
@@ -1239,20 +1245,19 @@ fn paint_detail(ctrl: &mut Controller, ui: &App) {
             .is_none_or(|xbox|chrono::DateTime::parse_from_rfc3339(date).is_ok_and(|local|local>xbox))
     });
     let last_played=(if local_is_newer {local_date}else{xbox_date})
-        .and_then(|date|crate::domain::json::format_detail_last_played(date,t.code())).unwrap_or_else(||
+        .and_then(|date|crate::domain::json::format_detail_datetime(date,t.code())).unwrap_or_else(||
             t.t(if detail.activity_loading && detail.activity.is_none() {"ui.loading_ba3bbbe"}else{"ui.unavailable_ca18449"}));
     let note = match activity.text("status") {
         _ if activity.bool_or("cached",false) => t.text_cs("Last verified Xbox activity","Naposledy ověřená aktivita na Xboxu"),
-        _ if detail.activity_loading && detail.activity.is_none() => t.t("ui.reading_xbox_activity_9d52eb6"),
+        _ if detail.activity_loading && detail.activity.is_none() => String::new(),
         Some("signed-out") => t.t("ui.sign_in_to_view_xbox_activity_8f133b5"),
         Some("unsupported") => t.text("Xbox activity is unavailable for this Store product."),
         Some("error") => t.t("ui.xbox_activity_could_not_be_loaded_try_refreshing_4198490"),
         Some("available" | "unavailable") if activity.bool_or("partial", false) => t.t("ui.some_xbox_activity_could_not_be_retrieved_2983ce6"),
         Some("unavailable") => t.t("ui.xbox_has_no_activity_available_for_this_game_1316723"),
-        Some(_) => t.t("ui.from_xbox_b4d7da3"),
-        None => String::new(),
+        _ => String::new(),
     };
-    ui.set_detail_activity_label(t.t("ui.xbox_time_played_1e875b7").into());
+    ui.set_detail_activity_label(t.text_cs("Time played", "Odehraný čas").into());
     ui.set_detail_activity_value(value.into());
     ui.set_detail_last_played_label(if local_is_newer {t.text_cs("Last played on this device","Naposledy hráno na tomto zařízení")}else{t.t("ui.last_played_63abe4e")}.into());
     ui.set_detail_last_played_value(last_played.into());
@@ -1300,13 +1305,6 @@ fn paint_detail(ctrl: &mut Controller, ui: &App) {
     ui.set_detail_installation_title(t.t("ui.installation_details_7ee3b59").into());
     ui.set_detail_installation_key(game.as_ref().map(|game| game.id.as_str()).unwrap_or_default().into());
     ui.set_detail_installation_facts(model(technical));
-    ui.set_detail_tags(model(
-        categories
-            .iter()
-            .take(6)
-            .map(|category| crate::generated::TagRow { label: (*category).into() })
-            .collect(),
-    ));
 
     // Gallery from the applied metadata screenshots.
     let images = ctrl.detail_gallery();
@@ -1387,7 +1385,7 @@ fn paint_detail(ctrl: &mut Controller, ui: &App) {
     ui.set_detail_achievements_refresh_visible(supported);
     ui.set_detail_achievements_loading(detail.achievements_loading);
     ui.set_detail_achievements_view_all(if items.is_empty() { String::new() }
-        else { t.t_values("common.view_all", &[("count", &items.len().to_string())]) }.into());
+        else { t.text_cs("View all", "Zobrazit vše") }.into());
     let mut row = |item: &Json, index: usize, hidden: bool, load_art: bool| {
         let icon = if hidden || !load_art { None } else { ctrl.peek_art(item.text("iconUrl")) };
         crate::generated::AchievementRow {
@@ -1396,7 +1394,8 @@ fn paint_detail(ctrl: &mut Controller, ui: &App) {
             description: if hidden { t.t("ui.reveal_the_details_only_if_you_want_to_see_spoil_bed0858") } else { item.string("description") }.into(),
             points: item.number("gamerscore").map(|score| format!("{} G", score as i64)).unwrap_or_default().into(),
             state: match item.text("state") {
-                Some("unlocked") => item.text("unlockedAt").map(|at| format!("{} {}", t.t("ui.unlocked_531c7b2"), crate::domain::json::format_timestamp(at))).unwrap_or_else(|| t.t("ui.unlocked_531c7b2")),
+                Some("unlocked") => item.text("unlockedAt").and_then(|at|crate::domain::json::format_detail_datetime(at,t.code()))
+                    .map(|at| format!("{} · {at}", t.t("ui.unlocked_531c7b2"))).unwrap_or_else(|| t.t("ui.unlocked_531c7b2")),
                 Some("in-progress") => t.t("ui.in_progress_c1f88e9"),
                 Some("locked") if item.bool_or("revoked", false) => t.t("ui.revoked_f6f738d"),
                 _ => t.t("ui.locked_a424e33"),
@@ -1409,8 +1408,8 @@ fn paint_detail(ctrl: &mut Controller, ui: &App) {
         }
     };
     let secret = |item: &Json| item.bool_or("secret", false) && item.text("state") != Some("unlocked");
-    ui.set_achievements_dialog_reveal(t.t("ui.reveal_details_e929755").into());
-    ui.set_detail_achievements(model(items.iter().take(3).enumerate().map(|(index, item)| row(item, index, secret(item)&&!detail.achievements_revealed.iter().any(|id|Some(id.as_str())==item.text("id")), true)).collect()));
+    ui.set_detail_achievements(model(items.iter().filter(|item| !item.bool_or("secret", false))
+        .take(3).enumerate().map(|(index, item)| row(item, index, false, true)).collect()));
     if detail.achievements_open {
         let rows = items.iter().filter(|item| match detail.achievements_filter.as_str() {
             "unlocked" => item.text("state") == Some("unlocked"),

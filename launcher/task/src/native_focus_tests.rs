@@ -1776,6 +1776,38 @@ fn user_report_home_hero_overlay_is_smooth_in_a_short_window() {
 }
 
 #[test]
+fn detail_hero_art_scrim_has_no_vertical_seam() {
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock=Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform{window:window.clone(),clock:clock.clone()})).unwrap();
+    let ui=crate::generated::App::new().unwrap();
+    ui.set_booting(false);ui.set_page("library".into());ui.set_detail_open(true);ui.set_detail_title("Fixture".into());
+    let (w,h,pixels)=crate::images::feather_detail_hero(&(80,24,[221,207,193,255].repeat(80*24)),14).unwrap();
+    let image=slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&pixels,w,h);
+    ui.set_detail_hero(slint::Image::from_rgba8(image));ui.set_detail_hero_loaded(true);
+    let back=Rc::new(Cell::new((0.0,0.0)));let published=back.clone();
+    ui.global::<crate::generated::Focus>().on_publish(move|_,id,_,x,y,_,_,enabled|{if id==7200 && enabled {published.set((x,y));}});
+    window.set_size(PhysicalSize::new(1365,720));ui.show().unwrap();
+    for (width,height) in [(1280,640),(1365,720),(1498,742),(1691,755)] {
+        window.set_size(PhysicalSize::new(width,height));
+        let mut pixels=vec![Rgb8Pixel::default();(width*height) as usize];
+        for _ in 0..5 {
+            clock.set(clock.get()+Duration::from_millis(35));slint::platform::update_timers_and_animations();
+            window.draw_if_needed(|r|{r.render(&mut pixels,width as usize);});
+        }
+        let (x,y)=back.get();assert!(x>220. && y>65.);
+        let start=x as usize+24;
+        let end=width as usize-95;
+        for dy in [65,106] {
+            let row=y as usize+dy;
+            let red=|column:usize| i32::from(pixels[row*width as usize+column].r);
+            assert!(red(end)-red(start)>120,"fixture must sample the artwork's dark-to-light fade");
+            for col in start..end {assert!((red(col+1)-red(col)).abs()<=4,"visible artwork seam at {width}x{height}, {col},{row}");}
+        }
+    }
+}
+
+#[test]
 fn compiled_home_shows_three_played_games_and_account_opens_expanded_profile() {
     use serde_json::json;
     use slint::{Model, LogicalPosition, platform::{PointerEventButton,WindowEvent}};
@@ -2545,6 +2577,196 @@ fn compiled_verbose_logging_toggle_only_saves_on_explicit_click() {
     let mut reopened=Controller::new(crate::i18n::Lang::new("en"));reopened.page="settings".into();reopened.implemented.push("update-settings".into());reopened.apply_snapshot(&ui,&state);draw();
     assert!(ui.get_settings_verbose_logs());assert!(!ui.get_settings_diagnostics_can_save());
     eprintln!("[verbose-settings] draft-only=true exact-save-frame=true persisted-snapshot-restored=true");
+}
+
+#[test]
+fn soft_solid_play_and_library_actions_keep_their_visuals_and_hits() {
+    use slint::{LogicalPosition, platform::{PointerEventButton, WindowEvent}};
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock=Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform{window:window.clone(),clock:clock.clone()})).unwrap();
+    let ui=crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(1440,1050));ui.show().unwrap();ui.set_booting(false);
+    let hits=Rc::new(RefCell::new(std::collections::BTreeMap::new()));let out=hits.clone();
+    ui.global::<crate::generated::Focus>().on_publish(move|_,id,_,x,y,w,h,enabled|{
+        if enabled && matches!(id,6700|6701|6703|7210|7213|7214) {out.borrow_mut().insert(id,(x,y,w,h));}
+    });
+    let actions=Rc::new(RefCell::new(Vec::new()));let out=actions.clone();
+    ui.on_intent(move|action,target,_|out.borrow_mut().push((action.to_string(),target.to_string())));
+    let render=|pixels:&mut [Rgb8Pixel]|{for _ in 0..6 {
+        clock.set(clock.get()+Duration::from_millis(35));slint::platform::update_timers_and_animations();
+        window.draw_if_needed(|r|{r.render(pixels,1440);});
+    }};
+    let click=|id|{
+        let (x,y,w,h)=hits.borrow()[&id];assert!((62.0..1050.0).contains(&(y+h/2.0)));
+        let position=LogicalPosition::new(x+w/2.0,y+h/2.0);
+        for event in [WindowEvent::PointerMoved{position},WindowEvent::PointerPressed{position,button:PointerEventButton::Left},WindowEvent::PointerReleased{position,button:PointerEventButton::Left}]{ui.window().dispatch_event(event);}
+    };
+    let mut px=vec![Rgb8Pixel::default();1440*1050];
+    ui.set_page("settings".into());ui.set_settings_libraries_visible(true);
+    ui.set_settings_library_default("Make default".into());ui.set_settings_library_remove("Remove location".into());
+    ui.set_settings_library_default_badge("Default".into());
+    let row=|id:&str, is_default:bool, focus_id:i32|crate::generated::LibraryLocationRow {
+        id:id.into(),name:id.into(),path:"/fixture".into(),is_default,available:true,removable:true,
+        default_focus_id:focus_id,remove_focus_id:focus_id+1,..Default::default()
+    };
+    ui.set_settings_library_locations(crate::ui::models::model(vec![row("built-in",false,6700),row("external",true,6702)]));
+    render(&mut px);
+    let pin=hits.borrow()[&6700];let trash=hits.borrow()[&6701];
+    assert_eq!((pin.1,pin.2,pin.3),(trash.1,38.0,38.0));assert_eq!((trash.2,trash.3),(38.0,38.0));
+    let wheel=LogicalPosition::new(950.,720.);ui.window().dispatch_event(WindowEvent::PointerMoved{position:wheel});
+    ui.window().dispatch_event(WindowEvent::PointerScrolled{position:wheel,delta_x:0.,delta_y:550.-pin.1});render(&mut px);
+    click(6700);click(6701);
+    assert_eq!(&*actions.borrow(),&[("set-default-game-library".into(),"built-in".into()),("remove-game-library".into(),"built-in".into())]);
+    actions.borrow_mut().clear();
+    ui.set_page("home".into());ui.set_detail_open(true);ui.set_detail_title("Fixture game".into());
+    ui.set_detail_play_visible(true);ui.set_detail_play_enabled(true);ui.set_detail_play_mode("play".into());ui.set_detail_play_label("Play".into());
+    ui.set_detail_manage_visible(true);ui.set_detail_update_enabled(true);ui.set_detail_update_label("Update".into());
+    render(&mut px);
+    let (x,y,w,h)=hits.borrow()[&7210];assert_eq!((w,h),(224.,52.));
+    let center_y=|id|{let (_,y,_,h)=hits.borrow()[&id];y+h/2.0};
+    assert_eq!((center_y(7213),center_y(7214)),(y+h/2.0,y+h/2.0));
+    let fill=Rgb8Pixel{r:44,g:118,b:72};
+    for row in (y as usize+12)..(y as usize+28) {
+        assert!(px[row*1440+x as usize+12..row*1440+x as usize+35].iter().all(|pixel|*pixel==fill),"Play must have a solid green fill with no icon beside its label");
+    }
+    click(7210);assert_eq!(&*actions.borrow(),&[("detail-play".into(),String::new())]);
+}
+
+#[test]
+fn detail_store_page_moves_into_the_menu_for_installed_games() {
+    use serde_json::json;
+    use slint::Model;
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(ScenePlatform{window,clock:Rc::new(Cell::new(Duration::ZERO))})).unwrap();
+    let ui=crate::generated::App::new().unwrap();
+    let mut c=Controller::new(crate::i18n::Lang::new("en"));c.page="library".into();
+    let product="9NV8BWGH15GN";
+    c.apply_snapshot(&ui,&json!({"settings":{"firstRunCompleted":true},"games":[{"id":"installed","title":"Local fixture","storeId":product,"installState":"ready"}]}));
+    c.detail.open=true;c.detail.kind="game".into();c.detail.id="installed".into();c.detail.product_id=product.into();
+    c.paint(&ui);
+    assert!(ui.get_detail_play_visible());assert!(!ui.get_detail_store_enabled());assert!(ui.get_detail_manage_visible());
+    let (wire,frames)=crate::wire::Wire::capturing_for_tests();
+    c.intent(&ui,&wire,"fixture",&crate::domain::connection::Connection::Ready,"detail-manage","","900,400");
+    let row=ui.get_menu_items().iter().find(|row|row.label=="Store page").unwrap();
+    assert!(row.enabled && row.focus_id>=7500);assert!(frames.try_recv().is_err());
+    c.manage_menu_open=false;c.detail.id.clear();c.detail.kind="catalog".into();c.paint(&ui);
+    assert!(ui.get_detail_store_enabled());assert!(!ui.get_detail_manage_visible());
+}
+
+#[test]
+fn detail_05c_backdrop_fills_page_and_achievement_actions_stay_clickable() {
+    use slint::{LogicalPosition,platform::{PointerEventButton,WindowEvent}};
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock=Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform{window:window.clone(),clock:clock.clone()})).unwrap();
+    let ui=crate::generated::App::new().unwrap();
+    ui.set_booting(false);ui.set_page("library".into());ui.set_detail_open(true);ui.set_detail_title("Fixture".into());
+    ui.set_detail_readiness("Installed".into());ui.set_detail_publisher("Fixture studio".into());
+    ui.set_detail_play_visible(true);ui.set_detail_play_label("Play".into());ui.set_detail_play_mode("play".into());ui.set_detail_play_enabled(true);
+    ui.set_detail_manage_visible(true);ui.set_detail_update_enabled(true);ui.set_detail_update_label("Update".into());
+    ui.set_detail_activity_available(true);ui.set_detail_activity_label("Time played".into());ui.set_detail_activity_value("3 min".into());
+    ui.set_detail_last_played_label("Last played".into());ui.set_detail_last_played_value("Nov 30, 2026, 6:22 PM".into());
+    ui.set_detail_achievements_title("Achievements".into());ui.set_detail_achievements_refresh_visible(true);ui.set_detail_achievements_view_all("View all".into());
+    ui.set_detail_achievements(crate::ui::models::model(vec![crate::generated::AchievementRow{name:"Fixture award".into(),..Default::default()}]));
+    let area=Rc::new(RefCell::new(std::collections::BTreeMap::new()));let out=area.clone();
+    ui.global::<crate::generated::Focus>().on_publish(move|_,id,_,x,y,w,h,on|{
+        if on && matches!(id,7200|7210|7212|7213|7214|7220|7410|7411) {out.borrow_mut().insert(id,(x,y,w,h));}
+    });
+    let render=|w:u32,h:u32|{
+        let mut px=vec![Rgb8Pixel::default();(w*h) as usize];
+        for _ in 0..6 {clock.set(clock.get()+Duration::from_millis(32));slint::platform::update_timers_and_animations();window.draw_if_needed(|r|{r.render(&mut px,w as usize);});}px
+    };
+    window.set_size(PhysicalSize::new(1440,1080));ui.show().unwrap();let flat=render(1440,1080);
+    let (left,back_y,_,_)=area.borrow()[&7200];
+    assert_eq!(flat[(back_y as usize+78)*1440+left as usize+180],flat[1000*1440+1200],"pending artwork must not flash a colored placeholder");
+    assert!(area.borrow().contains_key(&7210) && !area.borrow().contains_key(&7220),"Play remains available, but empty details have no Read more target");
+    let mut buffer=slint::SharedPixelBuffer::<Rgb8Pixel>::new(80,24);
+    buffer.make_mut_slice().fill(Rgb8Pixel{r:135,g:170,b:225});
+    ui.set_detail_backdrop(slint::Image::from_rgb8(buffer));ui.set_detail_backdrop_loaded(true);
+    let art=render(1440,1080);
+    let (left,_,_,_)=area.borrow()[&7200];let (refresh_x,refresh_y,_,_)=area.borrow()[&7410];
+    let below=1000*1440+1200;assert!(art[below].b>flat[below].b+35,"backdrop must reach the bottom of the detail");
+    assert_eq!(art[1000*1440+48],flat[1000*1440+48],"sidebar must keep its own surface");
+    for row in [16,60,61,62,70] {
+        assert_eq!(art[row*1440+250],art[80*1440+250],"detail backdrop crosses the search row without a seam at y={row}");
+    }
+    let card=(refresh_y as usize+59)*1440+left as usize+158;
+    assert!(art[card].b>flat[card].b+15 && art[card].b<art[below].b,"card must darken, not replace, the backdrop");
+    let edge=(refresh_y as usize+20)*1440+refresh_x as usize+4;
+    assert_eq!(art[edge],art[edge-10],"refresh has no always-painted plate");
+    assert!(!area.borrow().contains_key(&7212));
+    let actions=Rc::new(RefCell::new(Vec::new()));let out=actions.clone();ui.on_intent(move|action,_,_|out.borrow_mut().push(action.to_string()));
+    for id in [7410,7411] {
+        let (x,y,w,h)=area.borrow()[&id];let position=LogicalPosition::new(x+w/2.0,y+h/2.0);
+        for event in [WindowEvent::PointerMoved{position},WindowEvent::PointerPressed{position,button:PointerEventButton::Left},WindowEvent::PointerReleased{position,button:PointerEventButton::Left}]{ui.window().dispatch_event(event);}
+    }
+    assert_eq!(&*actions.borrow(),&["detail-achievements-refresh","detail-achievements-open"]);
+    window.set_size(PhysicalSize::new(670,970));ui.set_narrow_page(true);
+    ui.set_detail_update_label("Check for the newest available game update".into());
+    render(670,970);
+    let positions=area.borrow();let play=positions[&7210];let update=positions[&7214];
+    assert!(update.1>=play.1+play.3 && update.0+update.2<670.0,"Update moves below Play instead of clipping: {play:?}, {update:?}");
+}
+
+#[test]
+fn detail_activity_remains_refreshable_from_overflow() {
+    use serde_json::{json,Value};
+    use slint::Model;
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(ScenePlatform{window,clock:Rc::new(Cell::new(Duration::ZERO))})).unwrap();
+    let ui=crate::generated::App::new().unwrap();let mut c=Controller::new(crate::i18n::Lang::new("en"));c.page="library".into();
+    c.implemented.push("game-activity".into());
+    c.apply_snapshot(&ui,&json!({"settings":{"firstRunCompleted":true},"games":[{"id":"fixture-game","title":"Local fixture","installState":"ready"}]}));
+    c.detail.open=true;c.detail.kind="game".into();c.detail.id="fixture-game".into();
+    c.detail.activity=Some(crate::domain::json::Json::from_value(&json!({"status":"available","minutesPlayed":3})));
+    c.paint(&ui);assert_eq!(ui.get_detail_activity_label(),"Time played");assert_eq!(ui.get_detail_activity_note(),"");
+    let (wire,frames)=crate::wire::Wire::capturing_for_tests();let ready=&crate::domain::connection::Connection::Ready;
+    c.intent(&ui,&wire,"fixture",ready,"detail-manage","","900,400");
+    let row=ui.get_menu_items().iter().position(|row|row.enabled && row.label=="Refresh play activity").unwrap();
+    c.intent(&ui,&wire,"fixture",ready,"menu-pick","",&row.to_string());
+    let frame:Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+    assert_eq!(frame["method"],"game-activity");assert_eq!(frame["args"],json!(["fixture-game",true]));
+    assert!(!c.manage_menu_open && ui.get_detail_activity_loading());
+}
+
+#[test]
+fn game_detail_achievement_preview_only_shows_public_entries() {
+    use serde_json::json;
+    use slint::Model;
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(ScenePlatform { window, clock: Rc::new(Cell::new(Duration::ZERO)) })).unwrap();
+    let ui = crate::generated::App::new().unwrap();
+    let mut ctrl = Controller::new(crate::i18n::Lang::new("en"));
+    ctrl.implemented.push("game-achievements".into());
+    ctrl.detail.open = true;
+    let items = json!([
+        {"id":"earned-secret","name":"Earned secret","secret":true,"state":"unlocked","unlockedAt":"2023-05-02T17:43:00Z","gamerscore":10},
+        {"id":"a-secret","name":"A secret","secret":true,"state":"locked","gamerscore":10},
+        {"id":"b-public","name":"B public","state":"locked","gamerscore":10},
+        {"id":"c-public","name":"C public","state":"locked","gamerscore":10},
+        {"id":"d-public","name":"D public","state":"locked","gamerscore":10},
+        {"id":"e-public","name":"E public","state":"locked","gamerscore":10}
+    ]);
+    ctrl.detail.achievements = Some(crate::domain::json::Json::from_value(&json!({"status":"available","items":items})));
+    ctrl.paint(&ui);
+    let preview = || ui.get_detail_achievements().iter().map(|row| row.key.to_string()).collect::<Vec<_>>();
+    assert_eq!(preview(), ["b-public", "c-public", "d-public"]);
+    assert!(ui.get_detail_achievements_summary().contains("10 / 60 G"));
+    assert_eq!(ui.get_detail_achievements_view_all(), "View all");
+
+    ctrl.detail.achievements_open = true;
+    ctrl.paint(&ui);
+    let dialog = ui.get_achievements_dialog_items();
+    assert_eq!(dialog.row_count(), 6);
+    let unlocked=dialog.iter().find(|row|row.key=="earned-secret").unwrap();
+    let date=crate::domain::json::format_detail_datetime("2023-05-02T17:43:00Z","en").unwrap();
+    assert_eq!(unlocked.state,format!("Unlocked · {date}"));
+    assert!(dialog.iter().find(|row| row.key == "a-secret").unwrap().secret);
+    ctrl.detail.achievements_revealed.push("a-secret".into());
+    ctrl.paint(&ui);
+    assert_eq!(preview(), ["b-public", "c-public", "d-public"]);
+    assert_eq!(ui.get_achievements_dialog_items().iter().find(|row| row.key == "a-secret").unwrap().name, "A secret");
 }
 
 #[test]

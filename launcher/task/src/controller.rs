@@ -3303,7 +3303,7 @@ impl Controller {
                 self.content_load(ui, wire, &id);
             }
             "content-install" => self.content_install(ui, wire, target),
-            "detail-manage" => {
+            "detail-manage" if self.detail.open && self.detail_has_manage_menu() => {
                 let cursor=value.split_once(',').and_then(|(x,y)|Some((x.parse::<f32>().ok()?,y.parse::<f32>().ok()?))).filter(|(x,y)|x.is_finite()&&y.is_finite());
                 if let Some(anchor)=cursor.or_else(||self.registry.rect(7213).map(|r|(r.left,r.bottom))){self.manage_menu_anchor=anchor;}
                 self.manage_menu_open = !self.manage_menu_open;
@@ -4567,8 +4567,40 @@ impl Controller {
         items
     }
 
+    pub(crate) fn detail_has_store_page(&self) -> bool {
+        crate::core_entitlements::product_id(&self.detail.product_id)
+    }
+
+    pub(crate) fn detail_store_page_in_menu(&self) -> bool {
+        self.detail_has_store_page() && (snapshot::game(&self.snapshot, &self.detail.id).is_some() || self.detail_install_access())
+    }
+
+    pub(crate) fn detail_has_manage_menu(&self) -> bool {
+        snapshot::game(&self.snapshot, &self.detail.id).is_some() || self.detail_store_page_in_menu() || self.detail_can_offer_activity_refresh()
+    }
+
+    fn detail_can_offer_activity_refresh(&self) -> bool {
+        self.detail.open && self.implemented("game-activity") &&
+            if self.detail.kind == "catalog" { self.detail_has_store_page() }
+            else { snapshot::game(&self.snapshot, &self.detail.id).is_some() }
+    }
+
+    fn detail_menu_specs(&self) -> Vec<MenuItemSpec> {
+        let mut items = if snapshot::game(&self.snapshot, &self.detail.id).is_some() { self.game_menu_items(&self.detail.id) } else { Vec::new() };
+        if self.detail_store_page_in_menu() {
+            let focus_id = 7500 + items.len() as i32;
+            items.push(MenuItemSpec { action: "store-page".into(), label: self.lang.t("ui.store_page_9c667df"), enabled: true, danger: false, focus_id });
+        }
+        if self.detail_can_offer_activity_refresh() {
+            let focus_id = 7500 + items.len() as i32;
+            items.push(MenuItemSpec { action: "refresh-activity".into(), label: self.lang.text_cs("Refresh play activity", "Obnovit herní aktivitu"),
+                enabled: !self.detail.activity_loading, danger: false, focus_id });
+        }
+        items
+    }
+
     pub fn manage_menu_items(&self) -> Vec<crate::generated::MenuItem> {
-        self.game_menu_items(&self.detail.id).into_iter().map(|item| crate::generated::MenuItem {
+        self.detail_menu_specs().into_iter().map(|item| crate::generated::MenuItem {
             label: item.label.into(), enabled: item.enabled, danger: item.danger, focus_id: item.focus_id,
         }).collect()
     }
@@ -5289,7 +5321,7 @@ impl Controller {
     }
 
     fn open_public_store_page(&mut self, ui: &App, wire: &Wire, product_id: &str) {
-        if product_id.len() != 12 || !product_id.bytes().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit()) {
+        if !crate::core_entitlements::product_id(product_id) {
             return;
         }
         let target = format!("https://www.xbox.com/games/store/p/{product_id}");
@@ -5775,14 +5807,16 @@ impl Controller {
         }
         let (game_id, items) = if let Some(menu) = &self.menu {
             (menu.game_id.clone(), menu.items.clone())
-        } else if self.manage_menu_open && self.detail.open && self.detail.kind == "game" {
-            (self.detail.id.clone(), self.game_menu_items(&self.detail.id))
+        } else if self.manage_menu_open && self.detail.open {
+            (self.detail.id.clone(), self.detail_menu_specs())
         } else { return };
         let Some(item) = items.get(index).filter(|item| item.enabled) else { return };
         self.menu = None;
         self.manage_menu_open = false;
         self.paint(ui);
         match item.action.as_str() {
+            "store-page" => self.detail_store_page(ui, wire),
+            "refresh-activity" => self.detail_load_activity(ui, wire, true),
             "check-update" => self.check_game_updates(ui, wire, Some(&game_id)),
             "preview-update" => self.preview_game_update(ui, wire, &game_id),
             "update-downloads" | "apply-game-update" => self.open_game_update(ui,wire,&game_id),

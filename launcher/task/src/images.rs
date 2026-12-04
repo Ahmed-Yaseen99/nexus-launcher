@@ -38,9 +38,10 @@ const MAX_EDGE: u32 = 4096;
 /// at display size because textures are downscaled before upload.
 const MAX_ENTRIES: usize = 256;
 const MAX_TOTAL_PIXELS: u64 = 48 * 1024 * 1024;
-/// Textures are never uploaded larger than this on the long edge (UI posters are
-/// shown at a few hundred px); the full-size decode stays bounded by MAX_EDGE.
+/// Decoded artwork sources are downscaled to this long edge. The hero's
+/// derived texture uses a denser mask but shares the same total pixel budget.
 const TEXTURE_EDGE: u32 = 1024;
+const DETAIL_HERO_MASK_EDGE: u32 = 1792;
 const MAX_PENDING: usize = 24;
 const MAX_FAILURES: usize = 256;
 /// Card slots that may remember the ready source they display.
@@ -143,6 +144,12 @@ impl Artwork {
     pub(crate) fn request_gallery(&mut self, url: &str, full: bool) -> Option<Image> {
         let variant = if full { "nexus-gallery-view:" } else { "nexus-gallery-thumb:" };
         self.request(&format!("{variant}{url}"))
+    }
+    pub(crate) fn request_detail_hero(&mut self, url: &str, aspect: i32) -> Option<Image> {
+        // A resize can reuse the previous crop of this exact image while the
+        // new quarter-step aspect ratio is being rendered in a worker.
+        let key = format!("nexus-detail-hero:{}:{url}", aspect.clamp(4, 28));
+        self.slot_art("detail-hero", url, Some(&key), false)
     }
     pub fn request(&mut self, url: &str) -> Option<Image> {self.request_inner(url,false,false)}
     fn request_inner(&mut self,url:&str,recent:bool,shelf:bool)->Option<Image> {
@@ -448,6 +455,28 @@ fn game_detail_gallery_requests_bounded_store_renditions_before_original() {
     assert!(scaled_store_image(&format!("{SOURCE}?already=scaled"), 1024).is_none());
 }
 
+#[cfg(test)]
+#[test]
+fn detail_hero_feathers_round_corners_and_blends_bottom_without_dimmed_edges() {
+    let source = (24,12,[229,215,201,255].repeat(24*12));
+    for aspect in [4,8,14,25,28] {
+        let (w,h,pixels)=feather_detail_hero(&source,aspect).unwrap();
+        assert!(w*h<=1280*1280,"the denser mask must have a bounded pixel cost");
+        if aspect>=10 {assert!(w>=1460,"the wide mask should not be upscaled on a standard-density display");}
+        let at=|x:u32,y:u32| pixels[((y*w+x)*4) as usize+3];
+        assert_eq!(at(0,0),0);assert_eq!(at(w/2,0),0);assert_eq!(at(w-1,h/2),0);
+        assert_eq!(at(w/2,h/2),255);assert_eq!(at(w/2,h-1),0);
+        assert!((1..255).contains(&at(w/2,h-h/45)),"bottom has a genuine alpha fade");
+        assert_eq!(at(w/2,h-h/16),255,"the fade stays near the very bottom");
+        assert_eq!(at(w/2,h/32),255,"the upper edge becomes solid quickly");
+        let t=(h/60).max(1);
+        assert!(at(t,t)<at(w/2,t),"rounded corner contributes less art than a straight edge");
+    }
+    let panorama = (1,1024,[40,90,120,255].repeat(1024));
+    assert_eq!(feather_detail_hero(&panorama,28).unwrap().0,DETAIL_HERO_MASK_EDGE);
+    assert!(load_with("nexus-detail-hero:99:https://unused.invalid/",&|_|panic!("reject unbounded crop before fetching")).is_err());
+}
+
 /// Ask the Store CDN for a thumbnail instead of decoding the full poster.
 /// Do not rewrite opaque URLs, third-party sources or existing CDN transforms.
 fn scaled_store_thumb(url: &str) -> Option<String> {
@@ -491,7 +520,57 @@ fn worker(queue: Arc<Mutex<Receiver<Request>>>, results: Sender<(String, Result<
 /// Decodes one artwork URL. Errors carry no URL content (no path/query logs).
 #[cfg(test)]
 fn load(url:&str)->Result<Pixels,()> {load_with(url,&|url|load_source(url).map(Arc::new))}
+/// Crop for the banner before feathering. Opacity is baked independently of
+/// the scrims so the art can blend with the real backdrop on every renderer.
+pub(crate) fn feather_detail_hero(source: &Pixels, aspect: u32) -> Result<Pixels, ()> {
+    let aspect = aspect.clamp(4, 28);
+    let width = if aspect >= 10 { DETAIL_HERO_MASK_EDGE } else { 1280 };
+    let height = (width * 4 + aspect / 2) / aspect;
+    let (sw,sh) = (source.0, source.1);
+    if sw==0 || sh==0 {return Err(());}
+    let raw = image::RgbaImage::from_raw(sw, sh, source.2.clone()).ok_or(())?;
+    let (cw,ch) = if u64::from(sw)*u64::from(height)>u64::from(sh)*u64::from(width) {
+        (((u64::from(sh)*u64::from(width)/u64::from(height)) as u32).max(1),sh)
+    } else {
+        (sw,((u64::from(sw)*u64::from(height)/u64::from(width)) as u32).max(1))
+    };
+    // Crop before resizing so very tall source art cannot allocate a giant
+    // intermediate image just to discard almost all of it afterwards.
+    let crop=image::imageops::crop_imm(&raw,(sw-cw)/2,(sh-ch)/2,cw,ch);
+    let mut image=image::imageops::resize(&*crop,width,height,image::imageops::FilterType::CatmullRom);
+    let (w,h) = (width as f32, height as f32);
+    let radius = h * 0.055;
+    let feather = (h * 0.014).clamp(2.5, 6.0);
+    let smooth = |v: f32| { let n = v.clamp(0.0, 1.0); n*n*(3.0-2.0*n) };
+    // Compute the curved distance only at the four corners, not for each pixel
+    // of the denser surface. The source still comes from the same cached decode.
+    let columns: Vec<_> = (0..width).map(|x| {
+        let x=x as f32+0.5;
+        (x.min(w-x), 1.0 - 0.88 * (1.0 - x/(w*0.92)).max(0.0))
+    }).collect();
+    for (y,row) in image.enumerate_rows_mut() {
+        let y = y as f32 + 0.5;
+        let ey = y.min(h-y);
+        let bottom = smooth((h-y-0.8)/(h*0.044));
+        let lower = 0.86 * smooth((y/h-0.32)/0.68);
+        for ((_,_,px), &(ex,horizontal_light)) in row.zip(&columns) {
+            let inside = if ex < radius && ey < radius {radius-(radius-ex).hypot(radius-ey)} else {ex.min(ey)};
+            let edge = smooth((inside-0.8)/feather);
+            let art = horizontal_light * (1.0-lower);
+            for (i,dark) in [17.0,21.0,26.0].into_iter().enumerate() {
+                px.0[i] = (f32::from(px.0[i])*art + dark*(1.0-art)).round() as u8;
+            }
+            px.0[3] = (f32::from(px.0[3])*edge*bottom).round() as u8;
+        }
+    }
+    Ok((width,height,image.into_raw()))
+}
+
 fn load_with(url: &str, fetch:&impl Fn(&str)->Result<Arc<Pixels>,()>) -> Result<Pixels, ()> {
+    if let Some((aspect, source)) = url.strip_prefix("nexus-detail-hero:").and_then(|value|value.split_once(':')) {
+        let aspect:u32 = aspect.parse().ok().filter(|n|(4..=28).contains(n)).ok_or(())?;
+        return feather_detail_hero(fetch(source)?.as_ref(), aspect);
+    }
     if let Some((source, edge)) = url.strip_prefix("nexus-gallery-thumb:").map(|source| (source, 384))
         .or_else(|| url.strip_prefix("nexus-gallery-view:").map(|source| (source, TEXTURE_EDGE)))
     {

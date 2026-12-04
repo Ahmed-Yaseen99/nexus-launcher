@@ -926,6 +926,19 @@ fn wire_host_callbacks(ui: &App, host: &Rc<Host>) {
     {
         let host = host.clone();
         let weak = ui.as_weak();
+        ui.on_detail_hero_layout(move || {
+            // Geometry notifications must not repaint inside a paint borrow.
+            let (host, weak) = (host.clone(), weak.clone());
+            Timer::single_shot(Duration::ZERO, move || {
+                if let Some(ui) = weak.upgrade().filter(|ui| ui.get_detail_open()) {
+                    host.controller.borrow_mut().paint(&ui);
+                }
+            });
+        });
+    }
+    {
+        let host = host.clone();
+        let weak = ui.as_weak();
         ui.on_key_pressed(move |text, control, shift, alt, meta| {
             if let Some(ui) = weak.upgrade() {
                 let effect=host.controller.borrow_mut().key(&ui,&host.wire,&text,control,shift,alt,meta);

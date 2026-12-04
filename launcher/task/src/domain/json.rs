@@ -170,7 +170,7 @@ pub fn format_timestamp(value: &str) -> String {
 }
 
 /// The source uses the desktop time zone, with medium date and short time.
-pub fn format_detail_last_played(value: &str, language: &str) -> Option<String> {
+pub fn format_detail_datetime(value: &str, language: &str) -> Option<String> {
     let parsed = chrono::DateTime::parse_from_rfc3339(value).ok()?;
     let seconds = parsed.timestamp() as nix::libc::time_t;
     let mut local = std::mem::MaybeUninit::<nix::libc::tm>::uninit();

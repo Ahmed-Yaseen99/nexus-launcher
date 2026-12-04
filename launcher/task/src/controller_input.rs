@@ -121,7 +121,7 @@ impl Controller{
   if s.starts_with("picker:"){return id==4099||self.picker.as_ref().is_some_and(|p|id>=4100&&(id-4100)<p.options.len()as i32);}
   if s=="game-settings"{return (5301..=5315).contains(&id);}
   if s.starts_with("dialog:"){return (8800..=8840).contains(&id)||(11898..=12100).contains(&id);}
-  if s.starts_with("menu:"){let items=if let Some(m)=&self.menu{m.items.clone()}else{self.game_menu_items(&self.detail.id)};return items.iter().any(|i|i.focus_id==id&&i.enabled);}
+   if s.starts_with("menu:"){let items=if let Some(m)=&self.menu{m.items.clone()}else{self.detail_menu_specs()};return items.iter().any(|i|i.focus_id==id&&i.enabled);}
   if s=="gallery"{return (7100..=7102).contains(&id)||(7300..7400).contains(&id);}
   if s=="achievements"{return (7420..=7423).contains(&id)||(7700..7900).contains(&id);}
   if s.starts_with("content:"){return (10100..=10191).contains(&id);}
@@ -224,7 +224,7 @@ impl Controller{
   if self.menu.is_some()||self.manage_menu_open{self.menu=None;self.manage_menu_open=false;self.paint(ui);return;}
   if !self.focus_scope.starts_with("page:"){return;}
   if self.picker.is_some()||self.dialog.is_some()||self.content.open||self.gallery.is_some(){return;}
-  if self.detail.open&&self.detail.kind=="game"{if snapshot::game(&self.snapshot,&self.detail.id).is_none(){return;}if let Some(r)=self.registry.rect(7213){self.manage_menu_anchor=(r.right,r.bottom);}self.manage_menu_open=!self.manage_menu_open;self.paint(ui);return;}
+   if self.detail.open{if !self.detail_has_manage_menu(){return;}if let Some(r)=self.registry.rect(7213){self.manage_menu_anchor=(r.right-215.0,r.bottom+6.0);}self.manage_menu_open=!self.manage_menu_open;self.paint(ui);return;}
   let card=ui.get_library_rows().iter().flat_map(|row|row.cards.iter().collect::<Vec<_>>()).find(|c|c.focus_id==self.focused||c.menu_id==self.focused).map(|c|c.key.to_string())
    .or_else(||ui.get_recent_games().iter().find(|c|c.focus_id==self.focused).map(|c|c.key.to_string()))
    .or_else(||ui.get_recents().iter().find(|c|c.focus_id==self.focused).map(|c|c.id.to_string()));

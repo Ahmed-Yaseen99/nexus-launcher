@@ -15,7 +15,7 @@ import { ContextMenu, DialogShell, SelectPicker, Tooltip } from "features/overla
 import { QueuePage } from "features/queue.slint";
 import { GameSettingsDialog, LaunchToolFields } from "features/game-settings.slint";
 import { SettingsPage } from "features/settings.slint";
-import { QueuePreviewRow, DownloadRow, GameUpdateRow, FactRow, TagRow, GalleryThumb, AchievementRow, RuntimeFamilyRow, LibraryLocationRow } from "models.slint";
+import { QueuePreviewRow, DownloadRow, GameUpdateRow, FactRow, GalleryThumb, AchievementRow, RuntimeFamilyRow, LibraryLocationRow } from "models.slint";
 import { GameDetailPage, GalleryLightbox, AchievementsDialog } from "features/detail.slint";
 import { FirstRunWizard } from "features/wizard.slint";
 import { ContentDialog } from "features/content.slint";
@@ -465,6 +465,10 @@ export component App inherits Window {
     in property <string> detail-readiness-tone;
     in property <image> detail-hero;
     in property <bool> detail-hero-loaded;
+    in-out property <int> detail-hero-aspect: 14;
+    callback detail-hero-layout;
+    in property <image> detail-backdrop;
+    in property <bool> detail-backdrop-loaded;
     in property <string> detail-play-label;
     in property <string> detail-play-mode;
     in property <bool> detail-play-visible: false;
@@ -518,7 +522,6 @@ export component App inherits Window {
     in property <string> detail-update-status;
     in property <string> detail-update-tone;
     in property <[GalleryThumb]> detail-gallery;
-    in property <[TagRow]> detail-tags;
     in property <string> detail-achievements-title;
     in property <string> detail-achievements-summary;
     in property <bool> detail-achievements-refresh-visible: false;
@@ -899,6 +902,13 @@ export component App inherits Window {
             background: Tokens.canvas;
             clip: true;
 
+            // Same stacking as Home: the page art continues under the shared
+            // transparent search bar without a horizontal break at y=62.
+            if root.detail-open: Image {
+                x: 0px; y: 0px; width: parent.width; height: parent.height;
+                source: root.detail-backdrop; image-fit: fill; opacity: root.detail-backdrop-loaded ? 0.39 : 0;
+                animate opacity { duration: 160ms; easing: ease-out; }
+            }
             page-area := Rectangle {
                 y: (root.page == "home" && !root.detail-open ? 0px : Tokens.topbar-height);
                 width: parent.width;
@@ -1124,6 +1134,12 @@ export component App inherits Window {
                     readiness-tone: root.detail-readiness-tone;
                     hero: root.detail-hero;
                     hero-loaded: root.detail-hero-loaded;
+                    changed hero-aspect => {
+                        if self.hero-aspect > 0 && self.hero-aspect != root.detail-hero-aspect {
+                            root.detail-hero-aspect = self.hero-aspect;
+                            root.detail-hero-layout();
+                        }
+                    }
                     play-label: root.detail-play-label;
                     play-mode: root.detail-play-mode;
                     play-visible: root.detail-play-visible;
@@ -1145,7 +1161,6 @@ export component App inherits Window {
                     last-played-label: root.detail-last-played-label;
                     last-played-value: root.detail-last-played-value;
                     activity-note: root.detail-activity-note;
-                    activity-loading: root.detail-activity-loading;
                     metadata-loading: root.detail-metadata-loading;
                     about-title: root.detail-about-title;
                     description: root.detail-description;
@@ -1178,10 +1193,7 @@ export component App inherits Window {
                     update-status: root.detail-update-status;
                     update-tone: root.detail-update-tone;
                     gallery: root.detail-gallery;
-                    tags: root.detail-tags;
                     achievements-title: root.detail-achievements-title;
-                    achievements-reveal-label: root.achievements-dialog-reveal;
-                    achievements-reveal(key) => { root.intent("detail-achievements-reveal", key, ""); }
                     achievements-summary: root.detail-achievements-summary;
                     achievements-refresh-visible: root.detail-achievements-refresh-visible;
                     achievements-loading: root.detail-achievements-loading;
@@ -1195,7 +1207,6 @@ export component App inherits Window {
                      copy-launch-log(id) => { root.intent("copy-launch-diagnostics", id, ""); }
                     store-clicked => { root.intent("detail-store-page", "", ""); }
                     manage-clicked(x,y) => { root.intent("detail-manage", "", "\{x / 1px},\{y / 1px}"); }
-                    activity-refresh => { root.intent("detail-activity-refresh", "", ""); }
                     achievements-refresh => { root.intent("detail-achievements-refresh", "", ""); }
                     achievements-view => { root.intent("detail-achievements-open", "", ""); }
                     toggle-about => { root.intent("detail-about", "", ""); }
