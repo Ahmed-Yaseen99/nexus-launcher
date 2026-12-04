@@ -217,6 +217,8 @@ struct Group {
     pattern: String,
     exclude: Option<Vec<String>>,
     optional_windows_registration:bool,
+    flat_delocalized_esm: bool,
+    optional_launch_xvd: bool,
 }
 fn parts(value: &str, optional: bool) -> io::Result<Vec<String>> {
     if (!optional && value.is_empty())
@@ -244,9 +246,18 @@ fn excluded(group: &Group, relative: &[String]) -> bool {
         exclude.len() == relative.len() && exclude.iter().zip(relative).all(|(p, n)| glob(p, n))
     })
 }
-fn payload(dir: &File, owner: u32, groups: &[Group], source: bool) -> io::Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PayloadCoordinate {
+    Source,
+    Destination,
+    Extracted,
+}
+
+fn payload(dir: &File, owner: u32, groups: &[Group], coordinate: PayloadCoordinate) -> io::Result<()> {
+    let extracted = coordinate == PayloadCoordinate::Extracted;
     'groups: for group in groups {
-        let leading = if source {
+        let optional_launch_xvd = extracted && group.optional_launch_xvd;
+        let leading = if coordinate == PayloadCoordinate::Source {
             group
                 .source
                 .as_ref()
@@ -255,8 +266,15 @@ fn payload(dir: &File, owner: u32, groups: &[Group], source: bool) -> io::Result
             &group.destination
         };
         let mut folder = dir.try_clone()?;
-        for part in leading.iter().chain(&group.prefix) {
-            let name=match entry(&folder,part)?{Some(name)=>name,None if group.optional_windows_registration=>continue 'groups,None=>return Err(invalid("A declared content directory is missing"))};
+        for (index, part) in leading.iter().chain(&group.prefix).enumerate() {
+            let name = match entry(&folder, part)? {
+                Some(name) => name,
+                None if group.optional_windows_registration => continue 'groups,
+                // The declared parent is still required. Only the exact, single
+                // DelocalizedESM directory may be absent from an installed tree.
+                None if extracted && group.flat_delocalized_esm && index == leading.len() => break,
+                None => return Err(invalid("A declared content directory is missing")),
+            };
             folder = descend(folder, Path::new(&name), Some(owner))?;
         }
         let mut found = false;
@@ -273,12 +291,15 @@ fn payload(dir: &File, owner: u32, groups: &[Group], source: bool) -> io::Result
                 continue;
             }
             let m = fs::symlink_metadata(row.path())?;
-            if group.optional_windows_registration&&(!m.is_file()||m.uid()!=owner||m.mode()&0o022!=0){return Err(invalid("Unsafe Windows registration resource"));}
-            if m.is_file() && m.uid() == owner && m.mode() & 0o022 == 0 {
+            let safe = m.is_file() && m.uid() == owner && m.mode() & 0o022 == 0;
+            if !safe && (group.optional_windows_registration || optional_launch_xvd) {
+                return Err(invalid("Unsafe Windows package resource"));
+            }
+            if safe {
                 found = true;
             }
         }
-        if !found && !group.optional_windows_registration {
+        if !found && !group.optional_windows_registration && !optional_launch_xvd {
             return Err(invalid("A declared content file group is missing"));
         }
     }
@@ -355,6 +376,7 @@ fn layout(dir: &File, owner: u32, physical: &[String]) -> io::Result<()> {
         } else {
             Some(parts(source, false)?)
         };
+        let explicit_destination = destination.is_some_and(|path| !path.is_empty());
         let destination = parts(destination.unwrap_or(""), true)?;
         let mut include = parts(
             node.attribute("Include")
@@ -381,8 +403,25 @@ fn layout(dir: &File, owner: u32, physical: &[String]) -> io::Result<()> {
         // destinations, host paths or any payload group from validation.
         let registration=node.ancestors().any(|n|n.has_tag_name("Chunk")&&n.attribute("Id")==Some("Registration"));
         let optional_windows_registration=registration&&include.is_empty()&&source.as_ref().is_some_and(|s|same(s,&destination))&&((destination.is_empty()&&pattern.eq_ignore_ascii_case("resources.pri"))||(same(&destination,&["resources".into()])&&pattern=="*.*"));
+        // Some extracted desktop DLC layouts describe build folders and an XVD
+        // container, neither of which is part of their deployed loose payload.
+        // Match only the observed declarations, not game names or store IDs.
+        let root_source = source.as_ref().is_some_and(Vec::is_empty);
+        let simple_group = explicit_destination && root_source
+            && node.attribute("Exclude").is_none() && !node.has_children();
+        let flat_delocalized_esm = simple_group
+            && matches!(destination.as_slice(), [name] if name.eq_ignore_ascii_case("Data"))
+            && matches!(include.as_slice(), [name] if name.eq_ignore_ascii_case("DelocalizedESM"))
+            && pattern.to_ascii_lowercase().ends_with(".esm");
+        let optional_launch_xvd = simple_group && destination.is_empty() && include.is_empty()
+            && pattern.eq_ignore_ascii_case("*.xvd")
+            && node.parent().is_some_and(|chunk| {
+                chunk.has_tag_name("Chunk") && chunk.attribute("Marker") == Some("Launch")
+            });
         groups.push(Group {
             optional_windows_registration,
+            flat_delocalized_esm,
+            optional_launch_xvd,
             source,
             destination,
             prefix: include,
@@ -429,29 +468,38 @@ fn layout(dir: &File, owner: u32, physical: &[String]) -> io::Result<()> {
     let source_coordinate =
         source.as_ref().is_some_and(|source| same(source, physical)) && same(destination, &config);
     let destination_coordinate = same(destination, physical);
-    match (source_coordinate, destination_coordinate) {
+    let strict = match (source_coordinate, destination_coordinate) {
         (true, true) => {
             if groups
                 .iter()
                 .all(|g| g.source.as_ref().is_some_and(|s| same(s, &g.destination)))
             {
-                return payload(dir, owner, &groups, true);
-            }
-            let source = payload(dir, owner, &groups, true);
-            let destination = payload(dir, owner, &groups, false);
-            match (source, destination) {
-                (Ok(()), Ok(())) => {
-                    Err(invalid("Content layout has two distinct valid coordinates"))
+                payload(dir, owner, &groups, PayloadCoordinate::Source)
+            } else {
+                let source = payload(dir, owner, &groups, PayloadCoordinate::Source);
+                let destination = payload(dir, owner, &groups, PayloadCoordinate::Destination);
+                match (source, destination) {
+                    (Ok(()), Ok(())) => {
+                        return Err(invalid("Content layout has two distinct valid coordinates"));
+                    }
+                    (Ok(()), Err(_)) | (Err(_), Ok(())) => Ok(()),
+                    (Err(e), Err(_)) => Err(e),
                 }
-                (Ok(()), Err(_)) | (Err(_), Ok(())) => Ok(()),
-                (Err(e), Err(_)) => Err(e),
             }
         }
-        (true, false) => payload(dir, owner, &groups, true),
-        (false, true) => payload(dir, owner, &groups, false),
+        (true, false) => payload(dir, owner, &groups, PayloadCoordinate::Source),
+        (false, true) => payload(dir, owner, &groups, PayloadCoordinate::Destination),
         _ => Err(invalid(
             "Content metadata is not at a declared layout location",
         )),
+    };
+    // A real declared coordinate outranks the extracted compatibility view.
+    if strict.is_err() && destination_coordinate
+        && groups.iter().any(|g| g.flat_delocalized_esm || g.optional_launch_xvd)
+    {
+        payload(dir, owner, &groups, PayloadCoordinate::Extracted)
+    } else {
+        strict
     }
 }
 fn verify_inner(
@@ -540,4 +588,109 @@ pub(crate) fn verify_legacy(
     addon_id: &str,
 ) -> io::Result<Value> {
     verify_inner(base, addon, owner, base_id, addon_id, None,false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DLC_LAYOUT: &str = r#"<Package>
+      <Chunk Id="1001" Tags="OmitFromDisc">
+        MASTER_GROUPS
+        <FileGroup SourcePath=".\" DestinationPath=".\Data" Include="TITLE - Main*.ba2"/>
+        <FileGroup SourcePath=".\" DestinationPath=".\Data" Include="TITLE - Textures*.ba2"/>
+      </Chunk>
+      <Chunk Id="1030" Languages="fr-CA;fr-FR;fr-BE;fr-CH" Tags="OmitFromDisc">
+        <FileGroup SourcePath=".\" DestinationPath=".\Data" Include="TITLE - Voices_fr*.ba2"/>
+      </Chunk>
+      <Chunk Id="1002" Marker="Launch">
+        <FileGroup SourcePath="." DestinationPath="." Include="*.Config"/>
+        <FileGroup SourcePath=".\Config\Images\" DestinationPath=".\Config\Images\" Include="*.png"/>
+        <FileGroup SourcePath="." DestinationPath="." Include="*.xvd"/>
+      </Chunk>
+    </Package>"#;
+
+    fn extracted_dlc(title: &str, masters: &[&str]) -> (tempfile::TempDir, String) {
+        // Reduced file groups and empty stand-ins for the published #517 package trees.
+        let stage = tempfile::tempdir().unwrap();
+        let root = stage.path();
+        fs::create_dir(root.join("Data")).unwrap();
+        fs::create_dir_all(root.join("Config/Images")).unwrap();
+        let mut groups = String::new();
+        for master in masters {
+            groups.push_str(&format!(
+                r#"<FileGroup SourcePath=".\" DestinationPath=".\Data" Include="DelocalizedESM\{master}*.esm"/>"#
+            ));
+            fs::write(root.join(format!("Data/{master}.esm")), []).unwrap();
+        }
+        for suffix in ["Main01", "Textures", "Voices_fr"] {
+            fs::write(root.join(format!("Data/{title} - {suffix}.ba2")), []).unwrap();
+        }
+        fs::write(root.join("Config/Images/Logo.png"), []).unwrap();
+        fs::write(root.join("MicrosoftGame.config"), []).unwrap();
+        (stage, DLC_LAYOUT.replace("MASTER_GROUPS", &groups).replace("TITLE", title))
+    }
+
+    fn check_dlc(root: &Path, xml: &str) -> io::Result<()> {
+        fs::write(root.join("layout_00000042-1111-2222-3333-444444444444.xml"), xml)?;
+        let dir = crate::core::directory(root)?;
+        layout(&dir, dir.metadata()?.uid(), &["MicrosoftGame.config".into()])
+    }
+
+    #[test]
+    fn deployed_dlc_uses_flat_masters_and_absent_launch_container() {
+        for (title, masters) in [
+            ("ShatteredSpace", &["ShatteredSpace"][..]),
+            ("SFBGS050", &["SFBGS050", "BlueprintShips-SFBGS050"][..]),
+        ] {
+            let (stage, xml) = extracted_dlc(title, masters);
+            let root = stage.path();
+            check_dlc(root, &xml).unwrap();
+            let file = root.join(format!("Data/{}.esm", masters.last().unwrap()));
+            fs::remove_file(&file).unwrap();
+            assert!(check_dlc(root, &xml).is_err());
+            fs::write(file, []).unwrap();
+            fs::remove_file(root.join(format!("Data/{title} - Textures.ba2"))).unwrap();
+            assert!(check_dlc(root, &xml).is_err());
+        }
+    }
+
+    #[test]
+    fn deployed_dlc_fallback_does_not_hide_bad_paths_or_other_groups() {
+        let (stage, xml) = extracted_dlc("ShatteredSpace", &["ShatteredSpace"]);
+        let root = stage.path();
+        assert!(check_dlc(root, &xml.replace("DelocalizedESM", "OtherDirectory")).is_err());
+        assert!(check_dlc(root, &xml.replace("Marker=\"Launch\"", "Marker=\"Other\"")).is_err());
+        assert!(check_dlc(root, &xml.replace("Include=\"*.xvd\"", "Include=\"Missing.xvd\"")).is_err());
+        fs::write(root.join("package.xvd"), []).unwrap();
+        check_dlc(root, &xml).unwrap();
+        fs::remove_file(root.join("package.xvd")).unwrap();
+        std::os::unix::fs::symlink("missing", root.join("package.xvd")).unwrap();
+        assert!(check_dlc(root, &xml).is_err());
+        fs::remove_file(root.join("package.xvd")).unwrap();
+        let nested = root.join("Data/DelocalizedESM");
+        fs::create_dir(&nested).unwrap();
+        assert!(check_dlc(root, &xml).is_err());
+        fs::write(nested.join("ShatteredSpace.esm"), []).unwrap();
+        check_dlc(root, &xml).unwrap();
+        fs::remove_file(nested.join("ShatteredSpace.esm")).unwrap();
+        fs::remove_dir(&nested).unwrap();
+        std::os::unix::fs::symlink(".", nested).unwrap();
+        assert!(check_dlc(root, &xml).is_err());
+    }
+
+    #[test]
+    fn deployed_dlc_compatibility_does_not_override_a_valid_declared_source() {
+        let (stage, xml) = extracted_dlc("ShatteredSpace", &["ShatteredSpace"]);
+        let root = stage.path();
+        fs::create_dir(root.join("DelocalizedESM")).unwrap();
+        fs::write(root.join("DelocalizedESM/ShatteredSpace.esm"), []).unwrap();
+        for suffix in ["Main01", "Textures", "Voices_fr"] {
+            fs::write(root.join(format!("ShatteredSpace - {suffix}.ba2")), []).unwrap();
+        }
+        fs::write(root.join("package.xvd"), []).unwrap();
+        check_dlc(root, &xml).unwrap();
+        fs::rename(root.join("Data"), root.join("Data-not-deployed")).unwrap();
+        check_dlc(root, &xml).unwrap();
+    }
 }
