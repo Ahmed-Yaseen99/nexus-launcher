@@ -158,16 +158,25 @@ impl Resolved {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum CloudContract { Legacy, NotDeclared, MissingBridge, Verified }
 
+const XGAME_DLLS: [&str; 2] = [
+    "files/lib/wine/x86_64-windows/xgameruntime.dll",
+    "files/lib/wine/i386-windows/xgameruntime.dll",
+];
+const CLOUD_SAVE_LOADERS: [&str; 2] = [
+    "files/lib/wine/x86_64-unix/ntdll.so",
+    "files/lib/wine/i386-unix/ntdll.so",
+];
+
 /// Recheck the optional contract against the captured managed manifest,
 /// never against a freshly selected pointer or an unverified capability flag.
 impl Resolved {
     pub(crate) fn supports_game_invites(&self) -> bool {self.supports_xgame_runtime_feature("xgame-invitations-v1")}
     pub(crate) fn supports_offline_identity(&self) -> bool {self.supports_xgame_runtime_feature("xuser-offline-identity-v2")}
-    /// A separately declared capability: `XODUS_SAVE_SYNC=none` only removes
-    /// cloud from both save providers in runtimes that also gate the legacy
-    /// XGameSave provider on it. Older runtimes keep that provider online, so
-    /// they must not be offered a disable that would silently keep syncing.
-    pub(crate) fn supports_cloud_save_disable(&self) -> bool {self.supports_xgame_runtime_feature("cloud-save-disable-v1")}
+    /// Validate both save SDKs and the Wine loaders that prohibit fallback to
+    /// a different SDK when a game opts out of cloud saves.
+    pub(crate) fn supports_cloud_save_disable(&self) -> bool {
+        self.supports_xgame_runtime_feature_with("cloud-save-disable-v1", &CLOUD_SAVE_LOADERS)
+    }
 
     pub(crate) fn captured_manifest(&self) -> io::Result<Value> {
         let (raw, manifest) = object(&self.root.join("nexus-family.json"), MAX_JSON)?;
@@ -184,21 +193,23 @@ impl Resolved {
         if manifest["files"][patch].as_str()!=Some(&format!("{:x}",Sha256::digest(raw))) {return Err(bad());}
         Ok((manifest,metadata))
     }
-    fn verify_xgame_modules(&self,manifest:&Value)->io::Result<()> {
+    fn verify_xgame_modules(&self,manifest:&Value,additional:&[&str])->io::Result<()> {
         let deadline=Instant::now()+Duration::from_secs(4);
-        for arch in ["x86_64","i386"] {
-            let name=format!("files/lib/wine/{arch}-windows/xgameruntime.dll");
-            let path=self.root.join(&name);
+        for name in XGAME_DLLS.into_iter().chain(additional.iter().copied()) {
+            let path=self.root.join(name);
             let m=fs::symlink_metadata(&path)?;
             if !m.is_file() || m.len()>64*1024*1024 || !within(&self.root,&path.canonicalize()?)
-                || manifest["files"][&name].as_str()!=Some(&digest(&path,deadline)?) {return Err(bad());}
+                || manifest["files"][name].as_str()!=Some(&digest(&path,deadline)?) {return Err(bad());}
         }
         Ok(())
     }
     fn supports_xgame_runtime_feature(&self,feature:&str)->bool {
+        self.supports_xgame_runtime_feature_with(feature,&[])
+    }
+    fn supports_xgame_runtime_feature_with(&self,feature:&str,additional:&[&str])->bool {
         if self.legacy {return false;}
         self.xgame_contract_metadata().is_ok_and(|(manifest,metadata)|
-            metadata["features"].as_array().is_some_and(|f|f.iter().any(|v|v==feature))&&self.verify_xgame_modules(&manifest).is_ok())
+            metadata["features"].as_array().is_some_and(|f|f.iter().any(|v|v==feature))&&self.verify_xgame_modules(&manifest,additional).is_ok())
     }
     pub(crate) fn cloud_contract(&self)->io::Result<CloudContract> {
         if self.legacy {return Ok(CloudContract::Legacy);}
@@ -206,7 +217,7 @@ impl Resolved {
         let features=metadata["features"].as_array().ok_or_else(bad)?;
         if !features.iter().any(|v|v=="cloud-saves-pr28") {return Ok(CloudContract::NotDeclared);}
         if !features.iter().any(|v|v=="xodus-tcp-bridge-v1") {return Ok(CloudContract::MissingBridge);}
-        self.verify_xgame_modules(&manifest)?;
+        self.verify_xgame_modules(&manifest,&[])?;
         Ok(CloudContract::Verified)
     }
 }
@@ -218,7 +229,7 @@ mod invite_tests {
     fn game_invite_runtime_requires_the_same_manifest_flag_and_both_dlls() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let paths = ["files/lib/wine/x86_64-windows/xgameruntime.dll", "files/lib/wine/i386-windows/xgameruntime.dll"];
+        let paths = [XGAME_DLLS[0], XGAME_DLLS[1], CLOUD_SAVE_LOADERS[0], CLOUD_SAVE_LOADERS[1]];
         let patch = "XODUS_NEXUS_PATCH.json";
         // A real capture signs exact bytes, so every trusted fixture rewrite
         // must recompute both the patch hash in the manifest and the manifest
@@ -263,6 +274,8 @@ mod invite_tests {
         assert!(!runtime.supports_cloud_save_disable());
         fs::write(root.join(paths[1]), b"fixture dll").unwrap();
         assert!(runtime.supports_cloud_save_disable());
+        fs::write(root.join(CLOUD_SAVE_LOADERS[1]), b"old loader").unwrap();
+        assert!(!runtime.supports_cloud_save_disable());
         assert!(!write(&[]).supports_game_invites());
         assert!(!write(&[]).supports_offline_identity());
         assert!(!write(&[]).supports_cloud_save_disable());

@@ -236,7 +236,10 @@ fn cloud_save_policy_fails_closed_on_a_runtime_without_the_disable_capability() 
     // metadata; no game, account, prefix, service or network is involved.
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    let paths = ["files/lib/wine/x86_64-windows/xgameruntime.dll", "files/lib/wine/i386-windows/xgameruntime.dll"];
+    let paths = [
+        "files/lib/wine/x86_64-windows/xgameruntime.dll", "files/lib/wine/i386-windows/xgameruntime.dll",
+        "files/lib/wine/x86_64-unix/ntdll.so", "files/lib/wine/i386-unix/ntdll.so",
+    ];
     let patch = "XODUS_NEXUS_PATCH.json";
     let runtime = |features: &[&str]| {
         let body = serde_json::to_vec(&json!({"features":features})).unwrap();
@@ -448,8 +451,8 @@ impl Session {
         let mut achievement_title = None;
         let mut invite_unavailable = if offline {"offline"} else {"unsupported-runtime"};
         let mut runtime_lease=None;
-        // Resolved once from the per-game preference and the captured runtime.
-        // It gates both the cloud service and the runtime's save provider.
+        // Resolved once from the preference and the captured runtime. The
+        // account service is independent of the runtime's save provider mode.
         let mut cloud_saves_disabled = false;
         let (runtime, compat, prepared) = if let Some(runtime) = override_runtime {
             runtime.verify()?;
@@ -615,10 +618,9 @@ impl Session {
                 writeln!(output, "[Nexus] {warning}")?;
             }
         }
-        // The bridge exports XODUS_SAVE_SYNC=auto. A deliberately disabled game
-        // starts no service, so nothing can re-enable cloud after this point.
-        let cloud = if !cloud_saves_disabled
-            && access.online_services()
+        // Keep the bridge for sign-in and other online services. Opting out
+        // only changes the save providers in the captured runtime.
+        let cloud = if access.online_services()
             && prepared.as_ref().is_some_and(|p| p.cloud_enabled)
         {
             Some(crate::core_game_service::GameService::start(
@@ -725,7 +727,7 @@ impl Session {
             _runtime_lease: runtime_lease,
             next_exit_check: Instant::now(),
             settled: false,
-            cloud_session: cloud.is_some(),
+            cloud_session: cloud.is_some() && !cloud_saves_disabled,
             cloud,
             display_inhibit:None,
             diagnostics,
@@ -1030,7 +1032,7 @@ impl Session {
         // that owned group also cancels authentication/launch-chain work which
         // has not created a Wine server yet, so it cannot launch a game later.
         if self.child.try_wait()?.is_none() {
-            if self.cloud.is_some() {
+            if self.cloud_session {
                 self.diagnostics.diagnostics.forced_stop();
             }
             let _ = nix::sys::signal::killpg(

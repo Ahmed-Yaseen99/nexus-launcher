@@ -2225,7 +2225,7 @@ fn paint_overlays(ctrl: &mut Controller, ui: &App) {
         ui.set_game_settings_cloud_saves_label(t.text_cs("Disable cloud saves", "Vypnout ukládání do cloudu").into());
         ui.set_game_settings_cloud_saves_enabled(cloud_disable_supported || draft.cloud_saves_disabled);
         ui.set_game_settings_cloud_saves_detail(if cloud_disable_supported {
-            t.text_cs("Applies next time you play.","Platí od příštího spuštění.")
+            t.text_cs("Applies to Xbox Game Saves from the next launch, not to the game's own cloud services.","Od příštího spuštění vypne synchronizaci přes Xbox Game Saves, ne vlastní cloud hry.")
         } else {String::new()}.into());
         ui.set_game_settings_cloud_saves_disabled(draft.cloud_saves_disabled);
         let tools = &draft.launch_tools;
