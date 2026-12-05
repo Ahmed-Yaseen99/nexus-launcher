@@ -292,8 +292,30 @@ pub(crate) fn check_retention_profile(profile: &Path, owner: u32) -> io::Result<
 }
 
 pub(crate) fn prepare_instance(owner: u32) -> io::Result<()> {
-    if APPIMAGE && !cfg!(test) {
+    if cfg!(test) {
+        return Ok(());
+    }
+    if APPIMAGE {
         app_data(selected_data_home(), owner, true)?;
+    } else {
+        prepare_source_instance(Path::new(env!("CARGO_MANIFEST_DIR")), owner)?;
+    }
+    Ok(())
+}
+
+fn prepare_source_instance(package: &Path, owner: u32) -> io::Result<()> {
+    // A public source checkout has no `private` directory. Create just the
+    // IPC parent here; don't create or migrate a profile as a side effect.
+    let package = directory(package)?;
+    let path = beneath(&package).join("private");
+    match fs::DirBuilder::new().mode(0o700).create(&path) {
+        Ok(()) => package.sync_all()?,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e),
+    }
+    let metadata = directory(&path)?.metadata()?;
+    if metadata.uid() != owner || metadata.mode() & 0o022 != 0 {
+        return Err(invalid("Unsafe native data directory"));
     }
     Ok(())
 }
@@ -385,6 +407,30 @@ pub(crate) fn shortcut_data_home() -> Option<&'static Path> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn fresh_source_creates_private_ipc_parent_without_touching_existing_paths() {
+        let package = tempfile::tempdir().unwrap();
+        let owner = fs::metadata(package.path()).unwrap().uid();
+        let private = package.path().join("private");
+        prepare_source_instance(package.path(), owner).unwrap();
+        assert_eq!(fs::metadata(&private).unwrap().mode() & 0o777, 0o700);
+        assert!(!private.join("rust-profiles").exists());
+
+        // Existing checkouts with the earlier mkdir workaround still work.
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).unwrap();
+        prepare_source_instance(package.path(), owner).unwrap();
+        assert_eq!(fs::metadata(&private).unwrap().mode() & 0o777, 0o755);
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(prepare_source_instance(package.path(), owner).is_err());
+        assert_eq!(fs::metadata(&private).unwrap().mode() & 0o777, 0o775);
+
+        let linked = tempfile::tempdir().unwrap();
+        symlink(&private, linked.path().join("private")).unwrap();
+        assert!(prepare_source_instance(linked.path(), owner).is_err());
+    }
+
     #[test]
     fn appimage_paths_follow_xdg_and_reject_traversal() {
         let home = || Some("/home/test".into());
