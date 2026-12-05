@@ -1,7 +1,7 @@
 //! Read-only update preparation. Never streams, renames or rewrites an installation.
 #[path="core_game_update_stage.rs"]
 pub(crate) mod stage;
-use crate::core::{directory, invalid, profile_directory};
+use crate::core::{directory, invalid, profile_directory, windows_package_entry};
 use serde_json::{json, Value};
 use sha2::{Digest,Sha256};
 use std::{fs::{File,OpenOptions},io::{self,Read},os::unix::fs::{MetadataExt,OpenOptionsExt},path::{Path,PathBuf},sync::{Arc,atomic::{AtomicBool,Ordering}},thread::{self,JoinHandle}};
@@ -11,7 +11,7 @@ struct Target { game:Value, identity:Value, manifest:String, version:String, pac
 fn manifest_hash(path:&Path)->io::Result<String>{
  let dir=directory(path)?;let owner=std::fs::metadata("/proc/self")?.uid();let mut hash=Sha256::new();
  for name in ["MicrosoftGame.config","appxmanifest.xml"]{
-  let Some(actual)=crate::core_import::entry(&dir,name)? else{hash.update([0]);continue;};
+  let Some(actual)=windows_package_entry(&dir,name)? else{hash.update([0]);continue;};
   let file=OpenOptions::new().read(true).custom_flags((nix::fcntl::OFlag::O_NOFOLLOW|nix::fcntl::OFlag::O_NONBLOCK).bits()).open(crate::core::beneath(&dir).join(actual));
   let file=match file{Ok(file)=>file,Err(e)if e.kind()==io::ErrorKind::NotFound=>{hash.update([0]);continue;},Err(e)=>return Err(e)};
   let info=file.metadata()?;if !info.is_file()||info.uid()!=owner||info.mode()&0o022!=0||info.nlink()!=1||info.len()>1024*1024{return Err(invalid("The installed manifest is unavailable or unsafe"));}

@@ -210,10 +210,10 @@ fn only_declared_encrypted_package_prerequisites_block_play() {
         .prefix("vc-package-check-")
         .tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("private"))
         .unwrap();
-    fs::create_dir_all(root.path().join("Engine/Extras/Redist/en-us")).unwrap();
+    fs::create_dir_all(root.path().join("engine/Extras/REDIST/en-US")).unwrap();
     let installer = root
         .path()
-        .join("Engine/Extras/Redist/en-us/vc_redist.x64.exe");
+        .join("engine/Extras/REDIST/en-US/VC_redist.x64.exe");
     fs::write(&installer, b"encrypted").unwrap();
     assert!(!encrypted_prerequisite(root.path()).unwrap());
     fs::write(
@@ -221,9 +221,12 @@ fn only_declared_encrypted_package_prerequisites_block_play() {
         "<Game><KnownDependency Name=\"VC14\" /></Game>",
     )
     .unwrap();
+    fs::create_dir(root.path().join("Engine")).unwrap(); // Exact spelling alone does not make a complete path.
     assert!(encrypted_prerequisite(root.path()).unwrap());
     fs::write(&installer, b"MZoriginal plaintext package installer").unwrap();
     assert!(!encrypted_prerequisite(root.path()).unwrap());
+    fs::write(installer.with_file_name("VC_REDIST.X64.EXE"), b"encrypted").unwrap();
+    assert!(encrypted_prerequisite(root.path()).is_err());
 }
 #[test]
 fn automatic_vc_gate_skips_unproven_and_ready_games_and_refuses_borrowed_download() {

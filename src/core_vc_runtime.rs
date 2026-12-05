@@ -1,7 +1,7 @@
 //! Microsoft VC++ prerequisite operation for manual install and verified Play preparation.
 //! This installer starts no game, SDK login, launch tools, Steam overlay or cloud operation.
 use crate::{
-    core::{beneath, descend, directory, invalid, profile_directory},
+    core::{beneath, descend, directory, invalid, open_windows_package_path, profile_directory},
     play_context::Shared,
 };
 use serde_json::{json, Value};
@@ -177,16 +177,11 @@ pub(crate) fn encrypted_prerequisite(game: &Path) -> io::Result<bool> {
     }) {
         return Ok(false);
     }
-    let file = (|| {
-        let dir = descend(
-            root,
-            Path::new("Engine/Extras/Redist/en-us"),
-            Some(fs::metadata("/proc/self")?.uid()),
-        )?;
-        owned_read(&beneath(&dir).join("vc_redist.x64.exe"), MAX_INSTALLER)
-    })();
+    let file = open_windows_package_path(&root, "Engine/Extras/Redist/en-us/vc_redist.x64.exe",
+        fs::metadata("/proc/self")?.uid(), false,
+        |dir, name| owned_read(&beneath(dir).join(name), MAX_INSTALLER));
     let mut file = match file {
-        Ok(f) => f,
+        Ok((_, f)) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };

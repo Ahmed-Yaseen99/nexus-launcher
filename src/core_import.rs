@@ -1,6 +1,6 @@
 //! Register an explicitly chosen existing installation. Never copy or move it.
 //! Manifest data describes a game; fresh SDK admission still owns every launch.
-use crate::core::{beneath, descend, directory, invalid, profile_directory, read_state};
+use crate::core::{beneath, directory, invalid, open_windows_package_path, profile_directory, read_state, windows_package_entry};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -16,28 +16,6 @@ fn text(value: Option<&str>, limit: usize) -> Option<String> {
         .filter(|s| !s.is_empty() && s.len() <= limit && !s.chars().any(char::is_control))
         .map(str::to_owned)
 }
-pub(crate) fn entry(dir: &File, wanted: &str) -> io::Result<Option<String>> {
-    let mut found = None;
-    let mut count = 0;
-    for row in fs::read_dir(beneath(dir))? {
-        count += 1;
-        if count > 16_384 {
-            return Err(invalid("The selected directory has too many entries"));
-        }
-        let row = row?;
-        let name = row.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if name.eq_ignore_ascii_case(wanted) {
-            if found.is_some() {
-                return Err(invalid("The game contains ambiguous Windows filenames"));
-            }
-            found = Some(name.to_owned());
-        }
-    }
-    Ok(found)
-}
 fn regular(dir: &File, name: &str, limit: u64) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
@@ -51,7 +29,7 @@ fn regular(dir: &File, name: &str, limit: u64) -> io::Result<File> {
     Ok(file)
 }
 pub(crate) fn xml(dir: &File, wanted: &str) -> io::Result<Option<String>> {
-    let Some(name) = entry(dir, wanted)? else {
+    let Some(name) = windows_package_entry(dir, wanted)? else {
         return Ok(None);
     };
     let mut raw = String::new();
@@ -79,60 +57,12 @@ fn executable(dir: &File, relative: &str) -> io::Result<Option<String>> {
         return Ok(None);
     }
     let owner = fs::metadata("/proc/self")?.uid();
-    let mut entries_left = 65_536;
-    executable_at(dir, &parts, owner, &mut entries_left)
-}
-
-fn executable_at(
-    dir: &File,
-    parts: &[&str],
-    owner: u32,
-    entries_left: &mut usize,
-) -> io::Result<Option<String>> {
-    let (wanted, rest) = parts.split_first().ok_or_else(|| invalid("Invalid executable path"))?;
-    let mut exact = None;
-    let mut folded = Vec::new();
-    for (index, row) in fs::read_dir(beneath(dir))?.enumerate() {
-        if index >= 16_384 || *entries_left == 0 {
-            return Err(invalid("The selected executable search has too many directory entries"));
-        }
-        *entries_left -= 1;
-        let name = row?.file_name();
-        if let Some(name) = name.to_str() {
-            if name == *wanted {
-                exact = Some(name.to_owned());
-            } else if name.eq_ignore_ascii_case(wanted) {
-                folded.push(name.to_owned());
-            }
-        }
+    match open_windows_package_path(dir, &path, owner, false,
+        |parent, leaf| regular(parent, leaf, 16 * 1024 * 1024 * 1024)) {
+        Ok((path, _)) => Ok(Some(path)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
-    let mut probe = |name: String| -> io::Result<Option<String>> {
-        if rest.is_empty() {
-            regular(dir, &name, 16 * 1024 * 1024 * 1024)?;
-            return Ok(Some(name));
-        }
-        let child = descend(dir.try_clone()?, Path::new(&name), Some(owner))?;
-        Ok(executable_at(&child, rest, owner, entries_left)?.map(|tail| format!("{name}/{tail}")))
-    };
-    // Extraction can produce two directories differing only by case. Try the
-    // exact branch to completion, but don't let an exact directory with no
-    // executable hide a case-folded sibling that does contain it. An unsafe
-    // or ambiguous branch is an error, not an invitation to select another.
-    if let Some(name) = exact {
-        if let Some(path) = probe(name)? {
-            return Ok(Some(path));
-        }
-    }
-    let mut found = None;
-    for name in folded {
-        if let Some(path) = probe(name)? {
-            if found.is_some() {
-                return Err(invalid("The game contains ambiguous Windows filenames"));
-            }
-            found = Some(path);
-        }
-    }
-    Ok(found)
 }
 pub(crate) fn inspect(path: &Path) -> io::Result<Value> {
     if !path.is_absolute() {

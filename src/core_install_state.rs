@@ -8,7 +8,7 @@ use nix::fcntl::OFlag;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::core::{beneath, descend, invalid};
+use crate::core::{beneath, descend, invalid, open_windows_package_path, windows_package_entry};
 use crate::core_entitlements::{market_code, product_id};
 use crate::core_package_plan::content_id;
 
@@ -109,9 +109,22 @@ fn stage(dir: &File, leaf: &str, owner: u32) -> io::Result<File> {
     descend(dir.try_clone()?, &Path::new("Games").join(leaf), Some(owner))
 }
 
+fn regular_manifest(dir: &File, names: &[&str], owner: u32, limit: u64) -> io::Result<File> {
+    // Keep established spellings fast, even in directories too large to scan.
+    for name in names {
+        match regular(dir, name, owner, limit) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            result => return result,
+        }
+    }
+    let name = windows_package_entry(dir, names[0])?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Installed game manifest is missing"))?;
+    regular(dir, &name, owner, limit)
+}
+
 pub(crate) fn verified_game(dir: &File, base: &str, owner: u32) -> io::Result<(String,String)> {
     let mut config = String::new();
-    regular(dir,"MicrosoftGame.config",owner,128*1024)?.take(128*1024+1).read_to_string(&mut config)?;
+    regular_manifest(dir,&["MicrosoftGame.config"],owner,128*1024)?.take(128*1024+1).read_to_string(&mut config)?;
     if config.len() > 128*1024 { return Err(invalid("Game definition is too large")); }
     let parsed = roxmltree::Document::parse(&config).map_err(|_| invalid("Invalid game definition"))?;
     let game = parsed.root_element();
@@ -123,33 +136,28 @@ pub(crate) fn verified_game(dir: &File, base: &str, owner: u32) -> io::Result<(S
         .ok_or_else(|| invalid("Invalid game package name"))?;
     let entries = game.children().filter(|node|node.has_tag_name("ExecutableList"))
         .flat_map(|node| node.children()).filter(|node|node.has_tag_name("Executable"));
-    let mut appx = regular(dir,"appxmanifest.xml",owner,1024*1024).or_else(|_| regular(dir,"AppxManifest.xml",owner,1024*1024))?;
-    let executable = match entries.clone().find(|node|node.attribute("TargetDeviceFamily")==Some("PC")) {
-        Some(node) => node.attribute("Name"),
+    let mut appx = regular_manifest(dir,&["appxmanifest.xml", "AppxManifest.xml"],owner,1024*1024)?;
+    let (executable, require_unique) = match entries.clone().find(|node|node.attribute("TargetDeviceFamily")==Some("PC")) {
+        Some(node) => node.attribute("Name").map(|name| (name, false)),
         // The platform may be implicit in a PC package. Confirm it and the
-        // exact entry point in the desktop manifest; never fall back to files
-        // found on disk or to an explicitly non-PC executable.
+        // same Windows entry point in the desktop manifest; do not infer an
+        // entry point from the filesystem or use an explicit non-PC entry.
         None => desktop_default_executable(&mut appx, name, entries.filter(|node| {
             node.attribute("TargetDeviceFamily").is_none()
                 && matches!(node.attribute("IsDevOnly").map(str::trim), None | Some("false" | "0"))
         }).filter_map(|node| node.attribute("Name")))?,
-    }.filter(|name| name.len() <= 240 && name.is_ascii() && name.to_ascii_lowercase().ends_with(".exe"))
+    }.filter(|(name, _)| name.len() <= 240 && name.is_ascii() && name.to_ascii_lowercase().ends_with(".exe"))
         .ok_or_else(||invalid("Installed PC executable is missing"))?;
-    let path = executable.replace('\\',"/");
-    if path.split('/').any(|part|part.is_empty() || part=="." || part==".." || part.bytes().any(|ch| ch<32 || ch==b':')) {
-        return Err(invalid("Unsafe installed executable path"));
-    }
-    let target = Path::new(&path);
-    let parent = descend(dir.try_clone()?,target.parent().unwrap_or(Path::new("")),Some(owner))?;
+    let (path, mut binary) = open_windows_package_path(dir, executable, owner, require_unique,
+        |parent, leaf| regular(parent, leaf, owner, 16*1024*1024*1024))?;
     let mut header = [0;2];
-    let mut binary = regular(&parent,target.file_name().and_then(|name|name.to_str()).ok_or_else(||invalid("Invalid executable"))?,owner,16*1024*1024*1024)?;
     binary.read_exact(&mut header)?;
     if &header != b"MZ" { verify_encrypted_entry(dir, &mut binary, &path, owner)?; }
     Ok((name.into(),path))
 }
 
 fn desktop_default_executable<'a>(appx: &mut File, identity: &str,
-    entries: impl Iterator<Item = &'a str>) -> io::Result<Option<&'a str>> {
+    entries: impl Iterator<Item = &'a str>) -> io::Result<Option<(&'a str, bool)>> {
     const LIMIT: u64 = 1024 * 1024;
     const NS: &str = "http://schemas.microsoft.com/appx/manifest/foundation/windows10";
     let mut xml = String::new();
@@ -166,9 +174,18 @@ fn desktop_default_executable<'a>(appx: &mut File, identity: &str,
     let apps: std::collections::HashSet<_> = pkg.children().filter(|n| n.has_tag_name((NS, "Applications"))).flat_map(|n| n.children())
         .filter(|n| n.has_tag_name((NS, "Application"))).filter_map(|n| n.attribute("Executable"))
         .filter(|entry| entry.len() <= 240).map(|entry| entry.replace('\\', "/")).collect();
-    let mut matching = entries.filter(|name| name.len() <= 240 && apps.contains(&name.replace('\\', "/")));
-    let selected = matching.next();
-    Ok(selected.filter(|name| matching.all(|other| equivalent_package_path(name, other))))
+    let entries: Vec<_> = entries.filter(|name| name.len() <= 240)
+        .map(|name| (name, name.replace('\\', "/"))).collect();
+    let mut exact = entries.iter().filter(|(_, path)| apps.contains(path));
+    if let Some((selected, path)) = exact.next() {
+        return Ok(exact.all(|(_, other)| other == path).then_some((*selected, false)));
+    }
+    let folded: std::collections::HashSet<_> = apps.iter().map(|name| name.to_ascii_lowercase()).collect();
+    let mut matching = entries.iter().filter(|(_, path)| folded.contains(&path.to_ascii_lowercase()));
+    let Some((selected, path)) = matching.next() else { return Ok(None); };
+    // On Linux, differently cased declarations can name distinct existing
+    // files. Require a unique physical path when accepting their equivalence.
+    Ok(matching.all(|(_, other)| path.eq_ignore_ascii_case(other)).then_some((*selected, true)))
 }
 
 fn equivalent_package_path(left: &str, right: &str) -> bool {
@@ -191,9 +208,8 @@ fn verify_encrypted_entry(dir: &File, binary: &mut File, path: &str, owner: u32)
         if line.len() > 4096 { return Err(invalid_entry()); }
         let row: Value = serde_json::from_slice(line).map_err(|_| invalid_entry())?;
         if row["schema"] != 1 { return Err(invalid_entry()); }
-        // The SDK journal preserves Windows separators; `path` came from
-        // the manifest and was already normalized and validated for opening.
-        // Only normalize separators here, never case or dot/empty components.
+        // The SDK journal describes the extracted file, not the manifest
+        // spelling. Match the opened path exactly except for separators.
         if row["file"].as_str().is_some_and(|name| equivalent_package_path(name, path)) {
             checkpoint = Some(row["checkpoint"].clone());
         }
@@ -639,6 +655,89 @@ mod tests {
     use super::*;
 
     #[test]
+    fn install_finalizes_with_windows_manifest_and_executable_names() {
+        let profile = tempfile::tempdir().unwrap();
+        let lease = File::open(profile.path()).unwrap();
+        let owner = lease.metadata().unwrap().uid();
+        let library = crate::core_game_libraries::selected(profile.path(), &lease, owner, "default", true).unwrap();
+        let base = "AAA000000001";
+        let content = "12345678-1234-abcd-9876-123456789abc";
+        let done = br#"NEXUS_PROGRESS {"schema":1,"event":"progress","sequence":1,"phase":"complete","completedBytes":10,"totalBytes":10}"#;
+        for (leaf, config, appx, declared, actual) in [
+            ("flight", "MicrosoftGame.Config", "APPXMANIFEST.XML", "FlightSimulator.exe", "FlightSimulator.exe"),
+            ("dungeon", "MicrosoftGame.config", "appxmanifest.xml", "blooddungeon.exe", "BloodDungeon.exe"),
+        ] {
+            let path = library.path.join(leaf);
+            fs::create_dir(&path).unwrap();
+            let stage = File::open(&path).unwrap();
+            let receipt = Receipt::begin_named(&lease, owner, leaf, base, base, content, "CZ", "Fixture",
+                &library, leaf, &stage, "store-a@example.invalid", &[]).unwrap();
+            let xml = format!(r#"<Game><Identity Name="Fixture.Game"/><StoreId>{base}</StoreId><ExecutableList><Executable TargetDeviceFamily="PC" Name="{declared}"/></ExecutableList></Game>"#);
+            fs::write(path.join(config), &xml).unwrap();
+            fs::write(path.join(appx), b"<Package/>").unwrap();
+            fs::write(path.join(actual), b"MZ inert fixture").unwrap();
+            assert_eq!(receipt.finish(done).unwrap(), 10, "{leaf}");
+            let (games, downloads) = projection(profile.path(), &lease, owner).unwrap();
+            let game = games.iter().find(|row| row["id"] == leaf).unwrap();
+            assert_eq!(game["installState"], "ready");
+            assert_eq!(game["executable"], actual);
+            assert!(downloads.iter().any(|row| row["id"] == leaf && row["status"] == "completed"));
+            assert_eq!(fs::read_to_string(path.join(config)).unwrap(), xml);
+            assert_eq!(fs::read(path.join(actual)).unwrap(), b"MZ inert fixture");
+        }
+    }
+
+    #[test]
+    fn install_case_fallback_rejects_ambiguous_names_and_unsafe_files() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let dir = File::open(root.path()).unwrap();
+        let owner = dir.metadata().unwrap().uid();
+        let path = root.path();
+        let verify = || verified_game(&dir, "AAA000000001", owner);
+        let xml = br#"<Game><Identity Name="Fixture.Game"/><StoreId>AAA000000001</StoreId><ExecutableList><Executable TargetDeviceFamily="PC" Name="game\blooddungeon.exe"/></ExecutableList></Game>"#;
+        fs::write(path.join("MicrosoftGame.Config"), xml).unwrap();
+        fs::write(path.join("appxmanifest.xml"), b"<Package/>").unwrap();
+        fs::create_dir(path.join("Game")).unwrap();
+        fs::create_dir(path.join("game")).unwrap(); // An exact directory can be a dead end.
+        let actual = path.join("Game/BloodDungeon.exe");
+        fs::write(&actual, b"not an executable").unwrap();
+        assert!(verify().is_err());
+        fs::write(&actual, b"MZ inert fixture").unwrap();
+        assert_eq!(verify().unwrap().1, "Game/BloodDungeon.exe");
+
+        let other_branch = path.join("game/BloodDUNGEON.exe");
+        fs::write(&other_branch, b"MZ other fixture").unwrap();
+        assert!(verify().is_err(), "two full fallback paths are ambiguous");
+        fs::remove_file(other_branch).unwrap();
+        let ambiguous = path.join("Game/BLOODDUNGEON.exe");
+        fs::write(&ambiguous, b"MZ other fixture").unwrap();
+        assert!(verify().is_err());
+        fs::remove_file(ambiguous).unwrap();
+        let exact = path.join("game/blooddungeon.exe");
+        fs::write(&exact, b"MZ exact fixture").unwrap();
+        assert_eq!(verify().unwrap().1, "game/blooddungeon.exe");
+        fs::write(&exact, b"not an executable").unwrap();
+        assert!(verify().is_err(), "an unsafe exact entry must not fall back");
+        fs::remove_file(exact).unwrap();
+        let duplicate_manifest = path.join("MICROSOFTGAME.CONFIG");
+        fs::write(&duplicate_manifest, xml).unwrap();
+        assert!(verify().is_err());
+        fs::remove_file(duplicate_manifest).unwrap();
+        fs::hard_link(&actual, path.join("hardlink.exe")).unwrap();
+        assert!(verify().is_err());
+        fs::remove_file(path.join("hardlink.exe")).unwrap();
+        fs::rename(&actual, path.join("target.exe")).unwrap();
+        symlink("../target.exe", &actual).unwrap();
+        assert!(verify().is_err());
+        fs::remove_file(&actual).unwrap();
+        fs::rename(path.join("target.exe"), &actual).unwrap();
+        fs::rename(path.join("Game"), path.join("target-dir")).unwrap();
+        symlink("target-dir", path.join("GAME")).unwrap();
+        assert!(verify().is_err());
+    }
+
+    #[test]
     fn install_evidence_never_overflows_the_existing_receipt_limit() {
         let mut row=json!({"existing":"x".repeat(RECORD_LIMIT as usize-18)});
         let original=row.clone();
@@ -849,7 +948,11 @@ mod tests {
             write(".nexus-streaming-v1.jsonl", journal(name).as_bytes());
             assert!(verified_game(&dir,"AAA000000001",owner).is_err(),"{name}");
         }
+        write("MicrosoftGame.config", br#"<Game><Identity Name="Fixture.Game"/><StoreId>AAA000000001</StoreId><ExecutableList><Executable TargetDeviceFamily="PC" Name="game\binaries\shipping.exe"/></ExecutableList></Game>"#);
+        write(".nexus-streaming-v1.jsonl", journal(r"game\binaries\shipping.exe").as_bytes());
+        assert!(verified_game(&dir,"AAA000000001",owner).is_err());
         write(".nexus-streaming-v1.jsonl", journal(r"Game\Binaries\Shipping.exe").as_bytes());
+        assert_eq!(verified_game(&dir,"AAA000000001",owner).unwrap().1,"Game/Binaries/Shipping.exe");
         payload[logical-1] ^= 1;
         write("Game/Binaries/Shipping.exe", &payload);
         assert!(verified_game(&dir,"AAA000000001",owner).is_err());
@@ -874,11 +977,21 @@ mod tests {
         assert_eq!(verified_game(&dir,store,owner).unwrap().1,"Game/Release.exe");
         for bad in [manifest("Fixture.Game","Windows.Xbox","Game/Release.exe"),
                     manifest("Fixture.Other","Windows.Desktop","Game/Release.exe"),
-                    manifest("Fixture.Game","Windows.Desktop","Game/Explicit.exe"),
-                    manifest("Fixture.Game","Windows.Desktop","Game/release.exe")] {
+                    manifest("Fixture.Game","Windows.Desktop","Game/Explicit.exe")] {
             set_appx(bad);
             assert!(verified_game(&dir,store,owner).is_err());
         }
+        set_appx(manifest("Fixture.Game","Windows.Desktop",r"GAME\release.exe"));
+        assert_eq!(verified_game(&dir,store,owner).unwrap().1,"Game/Release.exe");
+        let collision = root.path().join("Game/release.exe");
+        fs::write(&collision,b"MZ other fixture").unwrap();
+        assert!(verified_game(&dir,store,owner).is_err(), "mismatched casing must not corroborate two different files");
+        fs::remove_file(collision).unwrap();
+        set_config(&format!(r#"{entries}<Executable Name="Game/Explicit.exe"/>"#));
+        set_appx(manifest("Fixture.Game","Windows.Desktop","Game/Release.exe").replace("</Applications>",
+            r#"<Application Executable="Game/EXPLICIT.EXE"/></Applications>"#));
+        assert_eq!(verified_game(&dir,store,owner).unwrap().1,"Game/Release.exe", "exact manifest agreement takes precedence");
+        set_config(entries);
         set_appx(manifest("Fixture.Game","Windows.Desktop","Game/Release.exe"));
         for attribute in [r#"TargetDeviceFamily="XboxOne""#,r#"TargetDeviceFamily="""#,r#"IsDevOnly="1""#,r#"IsDevOnly=" true ""#] {
             set_config(&format!(r#"<Executable Name="Game/Release.exe" {attribute}/>"#));

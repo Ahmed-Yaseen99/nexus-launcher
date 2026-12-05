@@ -47,6 +47,78 @@ pub(crate) fn descend(mut dir: File, relative: &Path, owner: Option<u32>) -> io:
     Ok(dir)
 }
 
+/// A bounded, unique case match for one Windows package filename. Do not use
+/// for launcher-owned paths or names from an exact extraction checkpoint.
+pub(crate) fn windows_package_entry(dir: &File, wanted: &str) -> io::Result<Option<String>> {
+    Ok(windows_package_matches(dir, wanted, true, &mut 16_384)?.pop())
+}
+
+fn windows_package_matches(dir: &File, wanted: &str, unique: bool, entries_left: &mut usize) -> io::Result<Vec<String>> {
+    let mut found = Vec::new();
+    for (index, row) in std::fs::read_dir(beneath(dir))?.enumerate() {
+        if index >= 16_384 || *entries_left == 0 {
+            return Err(invalid("The selected directory has too many entries"));
+        }
+        *entries_left -= 1;
+        let name = row?.file_name();
+        if let Some(name) = name.to_str().filter(|name| name.eq_ignore_ascii_case(wanted)) {
+            if unique && !found.is_empty() {
+                return Err(invalid("The game contains ambiguous Windows filenames"));
+            }
+            found.push(name.to_owned());
+        }
+    }
+    Ok(found)
+}
+
+fn open_folded_package_path<T>(dir: &File, parts: &[&str], owner: u32, unique: bool,
+    entries_left: &mut usize, open: &impl Fn(&File, &str) -> io::Result<T>) -> io::Result<Option<(String, T)>> {
+    let (wanted, rest) = parts.split_first().ok_or_else(|| invalid("Missing Windows package path"))?;
+    let mut found = None;
+    for name in windows_package_matches(dir, wanted, unique, entries_left)? {
+        let candidate = if rest.is_empty() {
+            open(dir, &name).map(|file| Some((name, file)))
+        } else {
+            descend(dir.try_clone()?, Path::new(&name), Some(owner)).and_then(|child| {
+                open_folded_package_path(&child, rest, owner, unique, entries_left, open)
+                    .map(|result| result.map(|(tail, file)| (format!("{name}/{tail}"), file)))
+            })
+        };
+        match candidate {
+            Ok(Some(_)) if found.is_some() => return Err(invalid("The game contains ambiguous Windows paths")),
+            Ok(Some(result)) => found = Some(result),
+            Ok(None) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(found)
+}
+
+/// Prefer the exact full path. Only an absent path can fall back to a unique
+/// folded path; an unsafe file or directory is an error. When differently
+/// cased declarations must corroborate each other, require a unique match at
+/// every component so neither declaration can name a rival file.
+pub(crate) fn open_windows_package_path<T>(root: &File, relative: &str, owner: u32,
+    require_unique: bool, open: impl Fn(&File, &str) -> io::Result<T>) -> io::Result<(String, T)> {
+    let parts: Vec<_> = relative.split(['/', '\\']).collect();
+    if parts.len() > 128 || parts.iter().any(|part| part.is_empty() || matches!(*part, "." | "..") || part.bytes().any(|ch| ch < 32 || ch == b':')) {
+        return Err(invalid("Unsafe Windows package path"));
+    }
+    if !require_unique {
+        let (leaf, parents) = parts.split_last().ok_or_else(|| invalid("Missing Windows package path"))?;
+        let parent: PathBuf = parents.iter().copied().collect();
+        let exact = descend(root.try_clone()?, &parent, Some(owner)).and_then(|dir| open(&dir, leaf));
+        match exact {
+            Ok(file) => return Ok((parts.join("/"), file)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+    }
+    open_folded_package_path(root, &parts, owner, require_unique, &mut 65_536, &open)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Windows package file is missing"))
+}
+
 pub(crate) fn profile_directory(profile: &Path, owner: u32) -> io::Result<File> {
     if crate::app_paths::APPIMAGE && !cfg!(test) {
         return crate::app_paths::open_profile(profile, owner, false);
