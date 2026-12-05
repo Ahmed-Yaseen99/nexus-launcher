@@ -2,7 +2,7 @@
 #![allow(dead_code)] // The framed Core queue is the next consumer of this supervisor.
 
 use std::io::{self, Read, Write};
-use std::os::{fd::AsRawFd, unix::process::ExitStatusExt};
+use std::os::{fd::AsRawFd, unix::process::{CommandExt, ExitStatusExt}};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 
 use nix::fcntl::{fcntl, FcntlArg, OFlag};
@@ -109,6 +109,14 @@ impl<'a> Job<'a> {
     }
     pub(crate)fn take_update_ready(&mut self)->Option<crate::core_game_update_plan::stage::VerifiedStage<'a>>{self.update_ready.take()}
     fn spawn_owned(command: &mut Command, receipt: Completion<'a>) -> io::Result<Self> {
+        // Finalization rejects group- or world-writable package files. Tighten
+        // the inherited mask without changing the launcher or existing files.
+        // SAFETY: this runs in the forked child and only calls async-signal-safe umask.
+        unsafe { command.pre_exec(|| {
+            let inherited = nix::libc::umask(0o777);
+            nix::libc::umask(inherited | 0o022);
+            Ok(())
+        }) };
         let child = command.arg("--control-stdin").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
         let mut job = Self { child, input:None, output:None, stderr:None, license:Pipe::default(), terminal_license:None,
             stream:Stream::default(), pending_pause:None, receipt:Some(receipt), cancelled:false,update_ready:None };
@@ -246,6 +254,51 @@ pub(crate) fn fixture_download_telemetry(row:&mut Value,frame:&Value,live:bool){
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downloader_tightens_only_its_inherited_umask_before_finalization() {
+        use std::{fs, os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt}};
+
+        const MASK: &str = "NEXUS_TEST_DOWNLOADER_UMASK";
+        let Ok(mask) = std::env::var(MASK) else {
+            // Run with real inherited masks without touching this test process's umask.
+            for mask in ["0002", "0077", "0000"] {
+                let output = Command::new("/bin/sh")
+                    .args(["-ec", "umask \"$1\"; shift; exec \"$@\"", "sh", mask])
+                    .arg(std::env::current_exe().unwrap())
+                    .args(["--exact", "core_install_job::tests::downloader_tightens_only_its_inherited_umask_before_finalization"])
+                    .env(MASK, mask).output().unwrap();
+                assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                    "umask {mask}: {}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            }
+            return;
+        };
+        let inherited = u32::from_str_radix(&mask, 8).unwrap();
+        let profile = tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+        let lease = fs::File::open(profile.path()).unwrap();
+        let owner = lease.metadata().unwrap().uid();
+        let library = crate::core_game_libraries::selected(profile.path(), &lease, owner, "default", true).unwrap();
+        let stage = library.path.join("umask-fixture");
+        fs::DirBuilder::new().mode(0o700).create(&stage).unwrap();
+        let receipt = Receipt::begin(&lease, owner, "umask-fixture", "AAA000000001", "AAA000000001",
+            "12345678-1234-abcd-9876-123456789abc", "CZ", "Fixture").unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.current_dir(&stage).args(["-ec", r#"
+            printf '%s' '<Game><Identity Name="Fixture.Game"/><StoreId>AAA000000001</StoreId><ExecutableList><Executable TargetDeviceFamily="PC" Name="Game.exe"/></ExecutableList></Game>' > MicrosoftGame.config
+            printf '%s' '<Package/>' > appxmanifest.xml
+            printf '%s' 'MZ inert fixture' > Game.exe
+            printf '%s\n' 'NEXUS_PROGRESS {"schema":1,"event":"progress","sequence":1,"phase":"complete","paused":false,"canPause":false,"completedBytes":10,"totalBytes":10,"bytesPerSecond":0}'
+        "#, "downloader"]);
+        let mut job = Job::spawn(&mut command, receipt).unwrap();
+        assert!(job.child.wait().unwrap().success());
+        assert_eq!(job.poll().unwrap(), Progress::Complete(10));
+        for file in ["MicrosoftGame.config", "appxmanifest.xml", "Game.exe"] {
+            assert_eq!(fs::metadata(stage.join(file)).unwrap().mode() & 0o777, 0o666 & !(inherited | 0o022));
+        }
+        let outside = profile.path().join("launcher-created");
+        fs::write(&outside, b"inert").unwrap();
+        assert_eq!(fs::metadata(outside).unwrap().mode() & 0o777, 0o666 & !inherited);
+    }
 
     #[test]
     fn download_telemetry_only_shows_measured_rate_and_fresh_optional_counters() {
