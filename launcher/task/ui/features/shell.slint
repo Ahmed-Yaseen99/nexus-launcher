@@ -464,7 +464,7 @@ export component GlobalSearch inherits Rectangle {
     border-radius: Tokens.control-radius;
     background: Tokens.input-background;
     border-width: 1px;
-    border-color: input.has-focus ? Tokens.focus-ring : Tokens.control-border;
+    border-color: input.has-focus && !Focus.pad ? Tokens.focus-ring : Tokens.control-border;
     changed query => { if input.text != root.query { input.text = root.query; } }
 
     Image { source: @image-url("../../../assets/icons/search.svg"); x: 14px; y: (parent.height - self.height) / 2; width: 18px; height: 18px; }
@@ -707,15 +707,13 @@ export component Toast inherits Rectangle {
 
 export component HintBar inherits Rectangle {
     in property <string> label;
-    height: max(36px, hint-copy.preferred-height + 16px);
-    background: #172015;
-    border-width: 1px;
-    border-color: #697a61;
-    border-radius: 6px;
+    height: max(32px, hint-copy.preferred-height + 12px);
+    background: Tokens.topbar;
+    Rectangle { x: 0px; y: 0px; width: parent.width; height: 1px; background: Tokens.line; }
     hint-copy := Text {
-        x: 12px; y: 8px; width: max(0px, parent.width - 24px);
+        x: 12px; y: (parent.height - self.height) / 2; width: max(0px, parent.width - 24px);
         height: self.preferred-height; wrap: word-wrap;
-        text: root.label; color: #f4faef; font-size: 13px; font-weight: 600;
+        text: root.label; color: #e3ebe1; font-size: 12px; font-weight: 500;
         horizontal-alignment: center;
     }
 }

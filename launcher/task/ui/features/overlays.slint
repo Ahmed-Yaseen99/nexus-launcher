@@ -279,10 +279,10 @@ export component SelectPicker inherits Rectangle {
                     height: option.enabled ? 42px : 27px;
                     border-radius: 3px;
                     background: !option.enabled ? transparent : option.checked ? #344b2c : (row-hit.has-hover ? #424a53 : #32373e);
-                    border-width: self.active-row ? 2px : option.enabled ? 1px : 0px;
-                    border-color: self.active-row ? Tokens.focus-ring : #59616a;
+                    border-width: option.enabled ? 1px : 0px;
+                    border-color: #59616a;
                     Text { x: 12px; width: parent.width - 24px; height: parent.height; text: option.label; color: option.enabled ? Tokens.text : Tokens.muted; font-size: 13px; vertical-alignment: center; overflow: elide; }
-                    if option.enabled: Ring { id: option.focus-id; radius: 3px; }
+                    if option.enabled: Ring { id: option.focus-id; radius: 3px; inset: true; active: row.active-row; }
                     row-hit := TouchArea { enabled: option.enabled; clicked => { Focus.request(option.focus-id, Kind.MenuItem); root.picked(option.key); } }
                 }
             }
@@ -290,11 +290,7 @@ export component SelectPicker inherits Rectangle {
         cancel := SecondaryButton {
             x: 18px; y: parent.height - self.height - 18px;
             label: root.cancel-label; focus-id: root.cancel-id; clicked => { root.cancelled(); }
-        }
-        Rectangle {
-            visible: root.active-id == root.cancel-id;
-            x: cancel.x; y: cancel.y; width: cancel.width; height: cancel.height;
-            border-width: 2px; border-radius: Tokens.control-radius; border-color: Tokens.focus-ring;
+            focus-highlight: root.active-id == root.cancel-id;
         }
     }
 }

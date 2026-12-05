@@ -113,7 +113,7 @@ export component Ring inherits Rectangle {
     in property <bool> inset: false;
     in property <bool> enabled: true;
     in property <length> radius: Tokens.control-radius;
-    out property <bool> active: enabled && (Focus.pad || Focus.keyboard) && Focus.focused == id && id > 0;
+    in property <bool> active: enabled && (Focus.pad || Focus.keyboard) && Focus.focused == id && id > 0;
     // Change trackers evaluate their input during component initialization.
     // Reading absolute-position there can solve a parent repeater's layout
     // before this item has been inserted. Arm geometry tracking on the next
@@ -144,20 +144,16 @@ export component Ring inherits Rectangle {
     }
 
     Rectangle {
-        visible: root.active && Focus.pad; background: transparent;
-        border-color: #141619; border-width: 6px; border-radius: root.radius;
-        x: 0px; y: 0px; width: parent.width; height: parent.height;
-    }
-    Rectangle {
-        border-width: active ? (Focus.pad ? 3px : 2px) : 0px;
-        border-color: Focus.pad ? #ffffff : Tokens.focus-ring;
-        border-radius: inset ? radius : radius + 1px;
+        border-width: active ? (Focus.pad ? 1px : 2px) : 0px;
+        border-color: Focus.pad ? Tokens.pad-focus-ring : Tokens.focus-ring;
+        border-radius: Focus.pad ? max(0px, radius - 1px) : inset ? radius : radius + 1px;
         visible: active;
         background: transparent;
+        // Stay just inside the owning surface's border clip (e.g. cover art).
         x: Focus.pad ? 1px : inset ? 0px : -2px;
-        y: Focus.pad ? 1px : inset ? 0px : -2px;
-        width: parent.width + (Focus.pad ? -2px : inset ? 0px : 4px);
-        height: parent.height + (Focus.pad ? -2px : inset ? 0px : 4px);
+        y: self.x;
+        width: parent.width - 2 * self.x;
+        height: parent.height - 2 * self.y;
     }
 }
 
@@ -276,6 +272,7 @@ export component SecondaryButton inherits Rectangle {
     in property <bool> busy: false;
     in property <bool> danger: false;
     in property <int> focus-id: 0;
+    in property <bool> focus-highlight: (Focus.pad || Focus.keyboard) && Focus.focused == focus-id && focus-id > 0;
     in property <length> control-height: Tokens.control-height;
     in property <length> label-size: Tokens.control-font-size;
     in property <bool> wide: false;
@@ -310,6 +307,7 @@ export component SecondaryButton inherits Rectangle {
     ring := Ring {
         id: focus-id;
         enabled: root.visible && (enabled && !busy);
+        active: self.enabled && root.focus-highlight;
         radius: Tokens.button-radius;
     }
     hit := TouchArea {
@@ -558,7 +556,7 @@ export component TextField inherits Rectangle {
     border-radius: Tokens.control-radius;
     background: Tokens.input-background;
     border-width: 1px;
-    border-color: invalid ? Tokens.danger : (Focus.focused == focus-id && focus-id > 0 ? #eeeeee : Tokens.control-border);
+    border-color: invalid ? Tokens.danger : (!Focus.pad && Focus.focused == focus-id && focus-id > 0 ? #eeeeee : Tokens.control-border);
     opacity: enabled ? 1.0 : 0.5;
 
     init => { if (root.autofocus && root.enabled) { input.focus(); } }
@@ -612,7 +610,7 @@ export component TextArea inherits Rectangle {
     border-radius: flat ? 20px : Tokens.control-radius;
     background: flat ? Tokens.social-button : Tokens.input-background;
     border-width: flat ? 0px : 1px;
-    border-color: Focus.focused == focus-id && focus-id > 0 ? #eeeeee : Tokens.control-border;
+    border-color: !Focus.pad && Focus.focused == focus-id && focus-id > 0 ? #eeeeee : Tokens.control-border;
 
     edit := KeyboardTextInput {
         keyboard-id: root.focus-id; keyboard-mode: 1;
@@ -665,7 +663,7 @@ export component SelectControl inherits Rectangle {
     border-radius: Tokens.control-radius;
     background: Tokens.input-background;
     border-width: 1px;
-    border-color: keys.has-focus ? Tokens.focus-ring : Focus.focused == focus-id && focus-id > 0 ? #eeeeee : Tokens.control-border;
+    border-color: !Focus.pad && keys.has-focus ? Tokens.focus-ring : !Focus.pad && Focus.focused == focus-id && focus-id > 0 ? #eeeeee : Tokens.control-border;
     opacity: enabled ? 1.0 : 0.5;
 
 

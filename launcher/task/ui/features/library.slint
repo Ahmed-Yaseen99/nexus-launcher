@@ -231,7 +231,7 @@ export component LibraryFilters inherits Rectangle {
                 border-radius: Tokens.control-radius;
                 background: Tokens.input-background;
                 border-width: 1px;
-                border-color: Focus.focused == root.search-id ? #eeeeee : Tokens.control-border;
+                border-color: !Focus.pad && Focus.focused == root.search-id ? #eeeeee : Tokens.control-border;
                 Image { x: 14px; y: 13px; width: 18px; height: 18px; source: @image-url("../../../assets/icons/search.svg"); }
                 search-input := KeyboardTextInput {
                     keyboard-id: root.search-id;

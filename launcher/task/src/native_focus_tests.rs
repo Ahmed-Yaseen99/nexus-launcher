@@ -65,17 +65,38 @@ fn gamepad_home_feedback_published_cards_arrows_hints_and_social() {
     let dir=|d|run(PadAction::Direction(d));
     let pad_bar=|| {
         let width=window.size().width as usize;let height=window.size().height as usize;
-        let inset=ui.get_pad_bottom_inset();assert!((50.0..=110.0).contains(&inset),"bar has a bounded wrapped height: {inset}");
+        let edge=if ui.get_narrow_sidebar(){82}else{242};
+        let inset=ui.get_pad_bottom_inset();assert!((32.0..=60.0).contains(&inset),"dock stays compact, including when wrapped: {inset}");
         let mut ink=0;
         let pixels=pixels.borrow();
-        for y in height-inset as usize+10..height-11 {for x in width/2-100..width/2+100 {let p=pixels[y*width+x];if p.r>210&&p.g>210&&p.b>210 {ink+=1;}}}
+        let top=height-inset.round() as usize;
+        let tint=Rgb8Pixel{r:32,g:34,b:40};
+        for x in [edge+4,width-4] {
+            assert_ne!(pixels[(top-1)*width+x],tint,"dock must not start above the viewport boundary");
+            assert_eq!(pixels[(top+2)*width+x],tint,"dock starts at the same line across the content lane");
+            assert_eq!(pixels[(height-1)*width+x],tint,"no gap below or beside the dock");
+        }
+        let center=(width+edge)/2;
+        for y in top+3..height-3 {for x in center-140..center+140 {let p=pixels[y*width+x];if p.r>210&&p.g>210&&p.b>210 {ink+=1;}}}
         assert!(ink>80,"rendered hint text must be visible, not just a frame ({ink} bright pixels)");
     };
+    let assert_quiet_focus=|id|{
+        let rect=ctrl.borrow().registry.rect(id).unwrap();
+        let x=((rect.left+rect.right)/2.).round() as usize;
+        let y=rect.top.round() as usize;
+        let pixels=pixels.borrow();
+        let near=(y-1..=y+4).map(|row|pixels[row*W+x]).collect::<Vec<_>>();
+        assert_eq!(near.iter().filter(|&&p|p==Rgb8Pixel{r:160,g:187,b:152}).count(),1,
+            "target {id} gets a single muted green edge: {near:?}");
+        assert!(!near.iter().any(|p|p.r>240&&p.g>240&&p.b>240),"target {id} must not retain the old white border");
+    };
     assert!(ui.get_pad_hint_label().contains("A: Select")&&ui.get_pad_hint_label().contains("View: Social"));pad_bar();
+    ctrl.borrow_mut().focus_moved(&ui,1010);frame();assert_quiet_focus(1010);
     let home=ui.get_nav().row_data(0).unwrap().focus_id;
     ctrl.borrow_mut().focus_moved(&ui,home);dir(Right);assert_eq!(at(),1021);
+    assert_quiet_focus(1021);
     dir(Right);assert_eq!(at(),1201,"right from lead reaches upper small card");
-    run(PadAction::Accept);assert_eq!(ctrl.borrow().detail.id,"played-1");
+    run(PadAction::Accept);assert_eq!(ctrl.borrow().detail.id,"played-1");pad_bar();
     run(PadAction::Back);assert_eq!(at(),1201);
     dir(Down);assert_eq!(at(),1202,"down reaches lower small card");
     run(PadAction::Accept);assert_eq!(ctrl.borrow().detail.id,"played-2");
@@ -102,6 +123,8 @@ fn gamepad_home_feedback_published_cards_arrows_hints_and_social() {
     pad.buttons[8]=false;assert_eq!(decoder.poll(&pad,start+Duration::from_millis(32),false).0,None);
     pad.buttons[8]=true;run(decoder.poll(&pad,start+Duration::from_millis(48),false).0.unwrap());assert!(!ui.get_social_open());assert_eq!(at(),saved);
     window.set_size(PhysicalSize::new(800,600));frame();pad_bar();
+    ui.set_install_content_open(true);frame();assert_eq!(ui.get_pad_bottom_inset(),0.);
+    ui.set_install_content_open(false);ui.set_pad(false);frame();assert_eq!(ui.get_pad_bottom_inset(),0.);
 }
 
 #[test]
@@ -162,7 +185,10 @@ fn gamepad_parity_compiled_library_store_and_scroll_layers() {
     let focus_rect=ctrl.borrow().registry.rect(same.focus_id).unwrap();
     let x=((focus_rect.left+focus_rect.right)/2.) as usize;
     let y=focus_rect.top as usize;
-    assert!((y..y+7).any(|at|{let p=pixels.borrow()[at*1280+x];p.r>245&&p.g>245&&p.b>245}),"the actual selected card must show a bright gamepad ring");
+    let active_edge=(y..y+7).map(|row|pixels.borrow()[row*1280+x]).collect::<Vec<_>>();
+    assert_eq!(active_edge.iter().filter(|&&p|p==Rgb8Pixel{r:160,g:187,b:152}).count(),1,
+        "the selected Library card must show one muted green edge: {active_edge:?}");
+    assert!(!active_edge.iter().any(|p|p.r>240&&p.g>240&&p.b>240),"the selected card must not retain the old white ring");
     let before=ctrl.borrow().registry.rect(same.focus_id).unwrap().top;
     let mut decoder=PadInput::new();let time=std::time::Instant::now();let mut pad=PadFrame::default();decoder.poll(&pad,time,false);pad.right_y=0.9;
     let decoded=decoder.poll(&pad,time+Duration::from_millis(24),false);assert_eq!(decoded.0,None);assert_eq!(decoded.1,0.9);
