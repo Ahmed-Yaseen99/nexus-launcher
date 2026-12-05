@@ -721,6 +721,7 @@ export component App inherits Window {
     in property <[MenuItemRow]> menu-items;
     in property <bool> install-content-open: false;
     in property <bool> install-location-step: false;
+    in-out property <bool> install-library-dropdown-open: false;
     in property <string> install-location-label;
     in property <string> install-location-name;
     in property <string> install-location-detail;
@@ -2037,6 +2038,7 @@ export component App inherits Window {
                 cancel-label: root.dialog-cancel; next-label: root.dialog-confirm;
                 next-enabled: root.dialog-show-confirm && root.dialog-confirm-enabled;
                 location-step: root.install-location-step;
+                dropdown-open <=> root.install-library-dropdown-open;
                 pad: root.pad;
                 location-label: root.install-location-label;
                 location-name: root.install-location-name;

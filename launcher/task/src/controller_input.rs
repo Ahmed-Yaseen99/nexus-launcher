@@ -146,13 +146,23 @@ impl Controller{
     self.focus_scope=next;
   }
   pub(crate) fn prepare_input_frame(&mut self,ui:&App){
-   let next=self.current_input_scope(ui);
-   let retained=(next==self.focus_scope&&self.focused>0).then(||self.focus_layout.address(self.focused));
+    let next=self.current_input_scope(ui);
+    let entering=next!=self.focus_scope;
+    let retained=(next==self.focus_scope&&self.focused>0).then(||self.focus_layout.address(self.focused));
    self.switch_input_scope(next);
    self.focus_view_ids=self.collect_view_focus(ui);
    self.focus_front_ids=self.collect_foreground_focus(ui);
    self.focus_layout=self.collect_pad_layout(ui);
-   if let Some(address)=self.focus_restore.take().or(retained){self.focused=self.focus_layout.resolve(&address);}
+    if let Some(address)=self.focus_restore.take().or(retained){self.focused=self.focus_layout.resolve(&address);}
+    else if entering && self.pad_mode {
+        // The layout publishes buttons and repeater rows separately. Make
+        // the intended landing target logical before any rect can settle focus.
+        if self.focus_scope.starts_with("dialog:package-location:"){self.focused=8821;}
+        else if self.focus_scope.starts_with("dialog:package-content:") {
+            self.focused=ui.get_install_content_items().iter().take(201).position(|row|row.enabled)
+                .map_or(if ui.get_dialog_show_confirm() {11899} else {11898},|index|11900+index as i32);
+        }
+    }
    self.paint_generation=self.paint_generation%1_000_000_000+1;self.geometry.set_route(&self.focus_scope);
    self.registry.invalidate(self.paint_generation,&self.focus_scope);
   }
@@ -185,7 +195,7 @@ impl Controller{
    let candidates=self.input_candidates();
    let preferred=if self.pad_mode && self.focus_scope.starts_with("page:") {
        if self.detail.open && candidates.iter().any(|(id,_)|*id==7210) {7210} else if self.detail.open {7200} else {self.focus_layout.active_sidebar}
-   }else{0};
+    }else if self.pad_mode && self.focus_scope.starts_with("dialog:package-location:"){8821}else{0};
    if preferred!=0&&candidates.iter().any(|(id,_)|*id==preferred){self.focused=preferred;}
    else if let Some((id,_))=candidates.first(){self.focused=*id;}
  }

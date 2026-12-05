@@ -3448,7 +3448,13 @@ impl Controller {
                 self.import_path = target.chars().take(4097).collect();
                 self.paint(ui);
             }
-            "install-library-select" if ready => {self.select_install_library(target);self.paint(ui);}
+            "install-library-select" if ready => {
+                if self.select_install_library(target) {
+                    ui.set_install_library_dropdown_open(false);
+                    self.paint(ui);
+                    self.focus_moved(ui,8821);
+                }
+            }
             "install-addon-toggle" if ready => {self.toggle_install_addon(target);self.paint(ui);}
             "dialog-delete-check" if ready && self.cancel_delete_review.is_some() && self.dialog.as_ref().is_some_and(|d|d.kind=="cancel-download"&&!d.busy&&d.danger.is_some()) => {
                 self.cancel_delete_checked=value=="true";
@@ -6071,10 +6077,11 @@ impl Controller {
     pub(crate) fn install_library_selection(&self)->Option<(&Json,&str)>{
         let scope=self.package_scope.as_ref()?;Some((scope.plan.child("gameLibraries")?,&scope.library))
     }
-    fn select_install_library(&mut self,key:&str){
-        if !self.dialog.as_ref().is_some_and(|d|d.kind=="package-location"&&!d.busy){return;}
-        if !self.install_library_selection().is_some_and(|(data,_)|data.items("locations").iter().any(|r|r.text("id")==Some(key)&&r.bool_or("available",false))){return;}
+    fn select_install_library(&mut self,key:&str)->bool{
+        if !self.dialog.as_ref().is_some_and(|d|d.kind=="package-location"&&!d.busy){return false;}
+        if !self.install_library_selection().is_some_and(|(data,_)|data.items("locations").iter().any(|r|r.text("id")==Some(key)&&r.bool_or("available",false))){return false;}
         self.show_install_location(key);
+        true
     }
 
     pub(crate) fn game_delays_installs(&self)->bool {
@@ -6901,6 +6908,11 @@ impl Controller {
     /// B: topmost layer first (picker → menu → dialog → detail/search → page).
     fn back(&mut self,ui:&App,_wire:&Wire){
         if self.picker.is_some(){self.picker=None;}
+        else if ui.get_install_content_open() && ui.get_install_location_step() && ui.get_install_library_dropdown_open(){
+            ui.set_install_library_dropdown_open(false);
+            self.focus_moved(ui,8821);
+            return;
+        }
         else if self.dialog.is_some(){self.cancel_dialog(ui);return;}
         else if self.menu.is_some()||self.manage_menu_open{self.menu=None;self.manage_menu_open=false;}
         else if self.gallery.is_some(){self.gallery=None;}
@@ -6972,7 +6984,7 @@ impl Controller {
         }
         self.artwork_ready = before_count;
         if changed {
-            self.paint(ui);
+            self.paint_artwork(ui);
         }
     }
 
@@ -6980,7 +6992,7 @@ impl Controller {
     pub fn repaint_if_artwork_changed(&mut self, ui: &App) {
         if self.images.ready_count() != self.artwork_ready {
             self.artwork_ready = self.images.ready_count();
-            self.paint(ui);
+            self.paint_artwork(ui);
         }
     }
 
@@ -7013,6 +7025,21 @@ impl Controller {
     // ----------------------------------------------------------------- paint
 
     pub fn paint(&mut self, ui: &App) {
+        self.paint_with_focus(ui, true);
+    }
+
+    pub(crate) fn paint_artwork(&mut self, ui: &App) {
+        // Artwork completions arrive just before the host flushes focus
+        // geometry and polls the pad. Don't invalidate the install modal's
+        // unchanged targets every frame while background textures stream in.
+        let install_dialog = self.dialog.as_ref().is_some_and(|d|
+            matches!(d.kind.as_str(), "package-checking" | "package-content" | "package-location"));
+        let refresh_focus = !(install_dialog && self.focus_scope.starts_with("dialog:package-")
+            && self.current_input_scope(ui)==self.focus_scope);
+        self.paint_with_focus(ui, refresh_focus);
+    }
+
+    fn paint_with_focus(&mut self, ui: &App, refresh_focus: bool) {
         self.sync_people_scope();
         self.sync_party_recipients();
         self.sync_social_menu_items(ui);
@@ -7021,8 +7048,10 @@ impl Controller {
         self.notifications.sync(&self.snapshot);
         use slint::ComponentHandle;
         crate::ui::paint::paint(self, ui);
-        self.prepare_input_frame(ui);
-        self.finish_input_frame(ui);
+        if refresh_focus {
+            self.prepare_input_frame(ui);
+            self.finish_input_frame(ui);
+        }
     }
 }
 

@@ -2293,6 +2293,8 @@ fn paint_overlays(ctrl: &mut Controller, ui: &App) {
     ui.set_dialog_save_import_path(if save_preview {ctrl.save_import_path.as_str().into()}else{Default::default()});
     ui.set_dialog_save_import_destination(t.text_cs("DESTINATION IN NEXUS","CÍLOVÁ SLOŽKA V NEXUSU").into());
     ui.set_dialog_save_import_note(t.text_cs("Close the previous launcher and any games before importing. Linked folders outside the prefix stay in place.", "Před importem zavři předchozí launcher a všechny spuštěné hry. Odkazované složky mimo prefix zůstanou na svém místě.").into());
+    let location_step=ctrl.dialog.as_ref().is_some_and(|d|d.kind=="package-location");
+    let content_open=ctrl.dialog.as_ref().is_some_and(|d|matches!(d.kind.as_str(),"package-content"|"package-location"))&&ctrl.install_content_selection().is_some();
     match &ctrl.dialog {
         Some(dialog) => {
             ui.set_dialog_title(dialog.title.clone().into());
@@ -2329,14 +2331,13 @@ fn paint_overlays(ctrl: &mut Controller, ui: &App) {
                 && ctrl.game_settings.as_ref().is_none_or(|draft| !draft.title.trim().is_empty() && ctrl.companion_note.is_empty()));
             // A VC++ operation can be cancelled, not dismissed while its prefix is owned.
             ui.set_dialog_busy(if dialog.kind=="vc-running"{!ctrl.can_cancel_vc()}else if matches!(dialog.kind.as_str(),"steam-preparing"|"steam-running"){!ctrl.can_cancel_steam()}else if dialog.kind=="runtime-import-running"{!ctrl.can_cancel_runtime_import()}else if dialog.kind=="save-import-running"{!ctrl.can_cancel_save_import()}else{dialog.busy});
-            ui.set_dialog_open(true);
+            ui.set_dialog_open(!content_open);
         }
         None => { ui.set_dialog_open(false); ui.set_dialog_import_path(false); }
     }
-    let location_step=ctrl.dialog.as_ref().is_some_and(|d|d.kind=="package-location");
-    let content_open=ctrl.dialog.as_ref().is_some_and(|d|matches!(d.kind.as_str(),"package-content"|"package-location"))&&ctrl.install_content_selection().is_some();
     ui.set_install_content_open(content_open);
     ui.set_install_location_step(location_step);
+    if !content_open || !location_step { ui.set_install_library_dropdown_open(false); }
     if content_open && !location_step {
         let (plan,content,selected)=ctrl.install_content_selection().unwrap();
         let mut rows=Vec::new();
@@ -2367,7 +2368,8 @@ fn paint_overlays(ctrl: &mut Controller, ui: &App) {
         summary.push_str(&format!("\n{}: {}",t.text("Selected add-ons"),selected.len()));
         let mut detail=t.text("The base game is required. Only add-ons with current Store access and a matching PC package can be selected.");
         if let Some(note)=plan.text("addonsUnavailable"){detail.push_str(&format!("\n{}",t.text(note)));}
-        ui.set_dialog_detail(detail.into());ui.set_install_content_summary(summary.into());ui.set_install_content_items(model(rows));ui.set_dialog_open(false);
+        ui.set_dialog_detail(detail.into());ui.set_install_content_summary(summary.into());
+        ui.set_install_content_items(sync_model(ui.get_install_content_items(),rows));
     }
     if content_open && location_step {
         let mut rows=Vec::new();
@@ -2385,14 +2387,13 @@ fn paint_overlays(ctrl: &mut Controller, ui: &App) {
                 rows.push(crate::generated::InstallContentRow{content_id:id.into(),title:title.into(),detail:detail.into(),checked:id==selected,enabled:available});
             }
         }
-        ui.set_install_content_items(model(rows));
+        ui.set_install_content_items(sync_model(ui.get_install_content_items(),rows));
         ui.set_install_location_label(t.text("Game library").into());
         ui.set_install_location_name(location_name.into());
         ui.set_install_location_detail(location_detail.into());
         if !ui.get_dialog_show_confirm() {ui.set_dialog_confirm(t.t("ui.install_569ca49").into());}
         ui.set_install_content_summary(ctrl.dialog.as_ref().map(|d|d.detail.clone()).unwrap_or_default().into());
         ui.set_dialog_detail(t.text("Select a game library. Existing games and saves stay where they are.").into());
-        ui.set_dialog_open(false);
     }
     match &ctrl.picker {
         Some(picker) => {

@@ -17,11 +17,11 @@ export component InstallContentDialog inherits Rectangle {
     in property <string> location-label;
     in property <string> location-name;
     in property <string> location-detail;
-    private property <bool> dropdown-open: false;
-    changed location-step => { root.dropdown-open = false; }
+    in-out property <bool> dropdown-open: false;
     public function dismiss-dropdown() -> bool {
         if !root.dropdown-open { return false; }
         root.dropdown-open = false;
+        Focus.request(8821, Kind.Button);
         return true;
     }
     in property <[InstallContentRow]> items;
@@ -71,10 +71,15 @@ export component InstallContentDialog inherits Rectangle {
                                     Text { text: item.title; font-size: 13px; font-weight: 600; color: Tokens.text; overflow: elide; }
                                     Text { text: item.detail; font-size: 12px; color: Tokens.muted; overflow: elide; }
                                 }
-                                Ring { id: 11900 + i; enabled: item.enabled; radius: 5px; }
+                                Ring { id: 11900 + i; enabled: item.enabled; radius: 5px; inset: true; }
                                 pick-hit := TouchArea {
                                     enabled: item.enabled;
-                                    clicked => { root.dismiss-dropdown(); Focus.request(8821, Kind.Button); root.toggled(item.content-id); }
+                                    clicked => {
+                                        // Acknowledge the real target before emitting its intent.
+                                        Focus.request(11900 + i, Kind.Button);
+                                        root.toggled(item.content-id);
+                                        root.dismiss-dropdown();
+                                    }
                                 }
                             }
                         }
@@ -91,14 +96,15 @@ export component InstallContentDialog inherits Rectangle {
                     width: results.visible-width - 8px; height: self.preferred-height; spacing: 8px;
                     for item[i] in root.items: Rectangle {
                         height: max(68px, item-copy.height + 20px);
-                        background: #1b1e21; border-width: 1px; border-color: #40444a; border-radius: 6px;
+                        background: row-focus.active && Focus.pad ? #242d27 : row-hit.has-hover && item.enabled ? #25292d : #1b1e21;
+                        border-width: 1px; border-color: #40444a; border-radius: 6px;
                         item-copy := CheckField {
                             x: 12px; y: 10px; width: parent.width - 24px;
                             label: item.title; description: item.detail;
-                            checked: item.checked; enabled: item.enabled;
-                            focus-id: 11900 + i;
-                            toggled(value) => { root.toggled(item.content-id); }
+                            checked: item.checked; enabled: false;
                         }
+                        row-focus := Ring { id: 11900 + i; enabled: item.enabled; radius: 6px; inset: true; }
+                        row-hit := TouchArea { enabled: item.enabled; clicked => { Focus.request(11900 + i, Kind.Toggle); root.toggled(item.content-id); } }
                     }
                 }
             }

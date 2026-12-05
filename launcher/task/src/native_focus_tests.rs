@@ -3188,7 +3188,9 @@ fn compiled_cancel_dialog_clicks_checkbox_and_delete_in_place() {
 }
 
 #[test]
-fn library_install_pointer_actions_open_feedback_before_async_result() {
+fn library_install_pointer_and_pad_work_through_both_steps_and_pending_plan() {
+    use crate::controller::UiInput;
+    use crate::input::{Direction,PadAction};
     use serde_json::{json, Value};
     use slint::Model;
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
@@ -3229,7 +3231,17 @@ fn library_install_pointer_actions_open_feedback_before_async_result() {
         let rect = { let mut c=ctrl.borrow_mut(); c.focus_moved(&ui,id); c.activation_rect(id,c.paint_generation,&ui).unwrap() };
         crate::app::activate_scene_control(&ui,id,rect);
     };
-    let invoke = |action:&str| ctrl.borrow_mut().intent(&ui,&wire,"fixture",&crate::domain::connection::Connection::Ready,action,"", "");
+    let press = |action, target| {
+        let effect=ctrl.borrow_mut().pad_action(&ui,&wire,action);
+        if action==PadAction::Accept {
+            let Some(UiInput::Activate(id,generation))=effect else {panic!("no target for pad Accept, expected {target}")};
+            assert_eq!(id,target);
+            let rect=ctrl.borrow().activation_rect(id,generation,&ui).unwrap();
+            crate::app::activate_scene_control(&ui,id,rect);
+        } else {
+            assert_eq!(ctrl.borrow().focused,target);
+        }
+    };
     let take = || serde_json::from_slice::<Value>(&frames.try_recv().unwrap()[4..]).unwrap();
     let answer = |request:&Value, result:Value| {
         let id=request["id"].as_str().unwrap(); wire.complete_request(id); ctrl.borrow_mut().response(&ui,&wire,id,true,&result,None);
@@ -3250,14 +3262,62 @@ fn library_install_pointer_actions_open_feedback_before_async_result() {
     assert!(ui.get_dialog_open() && !ui.get_dialog_show_confirm());
     assert_eq!(ui.get_dialog_title(),"Preparing installation");
     let from_card=take(); assert_eq!(from_card["method"],"install-plan"); assert_eq!(from_card["args"],json!([ID]));
-    let plan=json!({"rootProductId":ID,"market":"US","choices":[{"contentId":"12345678-1234-abcd-9876-123456789abc","title":"Fixture PC game"}]});
-    invoke("dialog-cancel"); answer(&from_card,plan.clone());
+    const CONTENT:&str="12345678-1234-abcd-9876-123456789abc";
+    const ADDON:&str="22345678-1234-abcd-9876-123456789abc";
+    let plan=json!({"rootProductId":ID,"market":"US","choices":[
+        {"contentId":CONTENT,"title":"Fixture PC game","downloadBytes":100,"installBytes":200,"addons":[
+            {"contentId":ADDON,"productId":"9BBBBBBBBBBB","title":"Fixture add-on","installable":true,"downloadBytes":10,"installBytes":20}
+        ]}],"gameLibraries":{"defaultId":"hdd","locations":[
+            {"id":"default","name":"Built-in library","path":"/home/fixture/.local/share/nexus/Games","available":true,"availableBytes":50},
+            {"id":"hdd","name":"HDD_DATA","path":"/fixture/HDD_DATA/Games","available":true,"availableBytes":1000}
+        ]}});
+    ui.set_pad(true);ui.global::<crate::generated::Focus>().set_pad(true);
+    ctrl.borrow_mut().pad_mode=true;
+    frame();
+    for _ in 0..3 {
+        // Host flushes publications after these repaints, before it samples A.
+        let mut c=ctrl.borrow_mut();c.paint_artwork(&ui);c.flush_geometry();
+        assert!(c.activation_rect(8800,c.paint_generation,&ui).is_some(),"Cancel must remain actionable while install-plan is pending");
+    }
+    press(PadAction::Accept,8800);answer(&from_card,plan.clone());
     assert!(!ui.get_dialog_open() && !ui.get_install_content_open());
     frame(); click(card.focus_id); frame(); assert!(ui.get_detail_open() && ui.get_detail_play_enabled());
     click(7210); assert_eq!(ui.get_dialog_title(),"Preparing installation");
     let from_detail=take(); assert_eq!(from_detail["method"],"install-plan"); assert_eq!(from_detail["args"],json!([ID]));
     answer(&from_detail,plan); assert!(ui.get_install_content_open());
+    frame();
+    let row={let c=ctrl.borrow();c.activation_rect(11901,c.paint_generation,&ui)
+        .unwrap_or_else(||panic!("first selectable row: focused={}, rows={}",c.focused,ui.get_install_content_items().row_count()))};
+    assert!(row.bottom-row.top>=68.,"focus and hit target span the outer add-on card");
+    press(PadAction::Accept,11901);
+    assert!(ui.get_install_content_items().row_data(1).unwrap().checked);
+    frame();press(PadAction::Direction(Direction::Down),11898);
+    press(PadAction::Direction(Direction::Right),11899);press(PadAction::Accept,11899);frame();
+    assert!(ui.get_install_location_step());
+    assert_eq!(ui.get_install_location_name(),"HDD_DATA");
+    press(PadAction::Accept,8821);frame();
+    press(PadAction::Direction(Direction::Down),11900);press(PadAction::Accept,11900);frame();
+    assert_eq!(ui.get_install_location_name(),"Built-in library");
+    assert!(ui.get_install_location_detail().contains("/.local/share/"));
+    assert!(!ui.get_dialog_show_confirm(),"not enough space in the built-in library");
+    assert!(!ui.get_install_library_dropdown_open());
+    press(PadAction::Accept,8821);frame();
+    press(PadAction::Direction(Direction::Down),11900);
+    press(PadAction::Back,8821);frame();
+    assert!(ui.get_install_location_step() && !ui.get_install_library_dropdown_open());
+    press(PadAction::Accept,8821);frame();
+    press(PadAction::Direction(Direction::Down),11900);press(PadAction::Direction(Direction::Down),11901);
+    press(PadAction::Accept,11901);frame();
+    assert_eq!(ui.get_install_location_name(),"HDD_DATA");
+    assert!(ui.get_dialog_show_confirm());
     assert!(frames.try_recv().is_err(),"Opening the preview is not consent to download");
+    for i in 0..crate::wire::MAX_INFLIGHT { assert!(wire.complete_request(&format!("art-{i}"))); }
+    // Explicit pointer activation of the final button checks the selected
+    // stable library ID without any real download or library writes.
+    click(11899);
+    let request=take();assert_eq!(request["method"],"start-install");
+    assert_eq!(request["args"][0]["libraryId"],"hdd");
+    assert_eq!(request["args"][0]["selectedAddons"],json!([{"productId":"9BBBBBBBBBBB","contentId":ADDON}]));
 }
 
 #[test]
