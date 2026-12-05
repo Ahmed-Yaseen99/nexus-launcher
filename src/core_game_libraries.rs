@@ -64,7 +64,7 @@ fn safe_external(p: &Path, profile: &Path) -> io::Result<()> {
 }
 const FOLDER_LOCATION: &str = "Choose an existing game folder without symlinks.";
 const FOLDER_OWNER: &str = "Choose a game folder owned by your user account.";
-const FOLDER_MODE: &str = "The game folder must not be writable by the group or other users. Remove group and other write permissions or choose another folder.";
+const FOLDER_MODE: &str = "The game folder must not be writable by everyone. Remove write access for others or choose another folder.";
 
 fn open(p: &Path, owner: u32) -> io::Result<File> {
     let mut dir = directory(Path::new("/"))?;
@@ -83,7 +83,9 @@ fn open(p: &Path, owner: u32) -> io::Result<File> {
     }
     let m = dir.metadata()?;
     if m.uid() != owner { return Err(invalid(FOLDER_OWNER)); }
-    if m.mode() & 0o022 != 0 { return Err(invalid(FOLDER_MODE)); }
+    // User-selected libraries may inherit group write (e.g. mkdir with
+    // umask 0002). The built-in library and private data keep their own rules.
+    if m.mode() & 0o002 != 0 { return Err(invalid(FOLDER_MODE)); }
     let actual = fs::metadata(p)?;
     if (actual.dev(), actual.ino()) != (m.dev(), m.ino()) {
         return Err(invalid("The library folder changed"));
@@ -454,23 +456,59 @@ fn change_locked(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{symlink, PermissionsExt};
 
     #[test]
-    fn setup_and_settings_explain_group_writable_library_without_changing_it() {
+    fn setup_and_settings_accept_group_writable_owned_library_without_changing_it() {
         let profile = tempfile::tempdir().unwrap();
+        let settings_profile = tempfile::tempdir().unwrap();
         let library = tempfile::tempdir().unwrap();
         let lease = File::open(profile.path()).unwrap();
         let owner = lease.metadata().unwrap().uid();
         let path = library.path().to_str().unwrap();
+        let key = id(library.path());
         fs::set_permissions(library.path(), fs::Permissions::from_mode(0o775)).unwrap();
+
+        let folder = check_setup_folder(profile.path(), path, owner).unwrap();
+        finish_setup(profile.path(), &lease, owner, folder).unwrap();
+        let view = projection(profile.path(), Some(&lease), owner).unwrap();
+        assert_eq!(view["defaultId"], key);
+        assert_eq!(default_path(&view), Some(path));
+
+        let settings_lease = File::open(settings_profile.path()).unwrap();
+        let view = change_locked(settings_profile.path(), &settings_lease, owner, "add-game-library", path).unwrap();
+        assert!(view["locations"].as_array().unwrap().iter().any(|row| row["id"] == key && row["available"] == true));
+        let choice = selected_for_install(settings_profile.path(), &settings_lease, owner, &key).unwrap();
+        let receipt = choice.binding().unwrap();
+        assert_eq!(recorded(settings_profile.path(), &settings_lease, owner, &receipt).unwrap().path, library.path());
+        assert_eq!(fs::metadata(library.path()).unwrap().mode() & 0o777, 0o775);
+
+        fs::set_permissions(library.path(), fs::Permissions::from_mode(0o777)).unwrap();
         let setup = check_setup_folder(profile.path(), path, owner).err().unwrap();
-        let settings = change_locked(profile.path(), &lease, owner, "add-game-library", path).unwrap_err();
+        let settings = change_locked(settings_profile.path(), &settings_lease, owner, "add-game-library", path).unwrap_err();
         assert_eq!(setup.to_string(), FOLDER_MODE);
         assert_eq!(settings.to_string(), FOLDER_MODE);
-        assert_eq!(fs::metadata(library.path()).unwrap().mode() & 0o777, 0o775);
-        fs::set_permissions(library.path(), fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(check_setup_folder(profile.path(), path, owner).is_ok());
+        assert!(selected_for_install(settings_profile.path(), &settings_lease, owner, &key).is_err());
+        assert!(recorded(settings_profile.path(), &settings_lease, owner, &receipt).is_err());
+        assert_eq!(fs::metadata(library.path()).unwrap().mode() & 0o777, 0o777);
+    }
+
+    #[test]
+    fn external_library_policy_still_rejects_foreign_owners_and_symlinks() {
+        let profile = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let alias = tempfile::tempdir().unwrap();
+        let lease = File::open(profile.path()).unwrap();
+        let owner = lease.metadata().unwrap().uid();
+        fs::set_permissions(library.path(), fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(open(library.path(), owner ^ 1).unwrap_err().to_string(), FOLDER_OWNER);
+        let link = alias.path().join("linked-library");
+        symlink(library.path(), &link).unwrap();
+        assert_eq!(open(&link, owner).unwrap_err().to_string(), FOLDER_LOCATION);
+
+        let built_in = selected_for_install(profile.path(), &lease, owner, "default").unwrap();
+        fs::set_permissions(&built_in.path, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(selected_for_install(profile.path(), &lease, owner, "default").is_err());
     }
 
     #[test]
