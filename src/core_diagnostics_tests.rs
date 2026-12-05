@@ -6,7 +6,7 @@ fn state() -> Value {
 fn profile() -> (tempfile::TempDir, std::path::PathBuf) {
     let root = tempfile::Builder::new()
         .prefix("diagnostics-check-")
-        .tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("private/rust-profiles"))
+        .tempdir_in(crate::core::profiles_root())
         .unwrap();
     let profile = root.path().join("service");
     fs::DirBuilder::new().mode(0o700).create(&profile).unwrap();

@@ -2,7 +2,7 @@
 //! foreign, unverifiable, or mounted generation. This runs after publication,
 //! not during discovery. Prefix contents are read-only during cleanup.
 use super::{Dir, owner, rename_new, runtime_lock, stamp};
-use crate::core::{beneath, invalid, profile_directory, profiles_root, read_state};
+use crate::core::{beneath, invalid, profile_directory, read_state};
 use serde_json::Value;
 use std::{
     collections::{BTreeSet, HashSet},
@@ -327,29 +327,34 @@ fn prefix_roots(runtime: &Dir, profile: &Path) -> io::Result<(BTreeSet<PathBuf>,
         configured_roots(&read_state(&opened, uid)?, &mut roots)?;
         return Ok((roots, vec![opened]));
     }
-    let dir = Dir::capture(&profiles_root())?;
     let mut leases = Vec::new();
-    for (count, entry) in fs::read_dir(dir.base())?.enumerate() {
-        if count >= 512 {
-            return Err(deferred());
-        }
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let slot = dir.path.join(entry.file_name());
-        let service = slot.join("service");
-        let opened = match profile_directory(&service, uid) {
-            Ok(fd) => fd,
+    let mut entries_left = 512;
+    let mut found_root = false;
+    for root in crate::app_paths::source_profile_roots() {
+        match fs::symlink_metadata(&root) {
+            Ok(info) if info.is_dir() => (),
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        if service != profile {
-            opened.try_lock().map_err(|_| deferred())?;
+            _ => return Err(deferred()),
         }
-        configured_roots(&read_state(&opened, uid)?, &mut roots)?;
-        leases.push(opened);
+        let dir = Dir::capture(&root)?;
+        found_root = true;
+        for entry in fs::read_dir(dir.base())? {
+            if entries_left == 0 { return Err(deferred()); }
+            entries_left -= 1;
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() { continue; }
+            let service = dir.path.join(entry.file_name()).join("service");
+            let opened = match profile_directory(&service, uid) {
+                Ok(fd) => fd,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if service != profile { opened.try_lock().map_err(|_| deferred())?; }
+            configured_roots(&read_state(&opened, uid)?, &mut roots)?;
+            leases.push(opened);
+        }
     }
+    if !found_root { return Err(deferred()); }
     Ok((roots, leases))
 }
 fn active_processes(runtime: &Path) -> io::Result<()> {

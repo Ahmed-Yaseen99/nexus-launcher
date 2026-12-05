@@ -123,14 +123,10 @@ pub(crate) fn profile_directory(profile: &Path, owner: u32) -> io::Result<File> 
     if crate::app_paths::APPIMAGE && !cfg!(test) {
         return crate::app_paths::open_profile(profile, owner, false);
     }
-    let root = profiles_root();
-    let suffix = profile.strip_prefix(&root).map_err(|_| invalid("A Rust Core profile must be under the isolated Rust profile root"))?;
-    if suffix.components().count() < 2 || !suffix.components().all(|item| matches!(item, Component::Normal(_))) {
-        return Err(invalid("A Rust Core profile needs its own isolated directory"));
-    }
-    let private = root.parent().ok_or_else(|| invalid("Missing private root"))?;
+    let source = crate::app_paths::source_profile(profile)?;
+    let private = crate::app_paths::source_private_root();
     let parent = descend(directory(Path::new("/"))?, private.strip_prefix("/").map_err(|_| invalid("Missing private root"))?, None)?;
-    descend(parent, &Path::new("rust-profiles").join(suffix), Some(owner))
+    descend(parent, &Path::new(source.directory).join(source.suffix), Some(owner))
 }
 
 const SETUP_MARKER: &str = ".nexus-setup-v1";
@@ -151,14 +147,14 @@ pub(crate) fn ensure_profile_directory(profile: &Path, owner: u32) -> io::Result
         return crate::app_paths::open_profile(profile, owner, true);
     }
     use std::os::unix::fs::DirBuilderExt;
-    let root = profiles_root();
-    let suffix = profile.strip_prefix(&root).map_err(|_| invalid("Invalid setup profile"))?;
-    let mut parts = suffix.components();
+    let source = crate::app_paths::source_profile(profile)?;
+    let mut parts = source.suffix.components();
     let (Some(Component::Normal(slot)), Some(Component::Normal(service)), None) = (parts.next(), parts.next(), parts.next()) else { return Err(invalid("Invalid setup profile")); };
     if service != "service" { return Err(invalid("Invalid setup profile")); }
-    let private = root.parent().unwrap();
+    if source.existing_only { return profile_directory(profile, owner); }
+    let private = crate::app_paths::source_private_root();
     let mut current = descend(directory(Path::new("/"))?, private.strip_prefix("/").unwrap(), None)?;
-    for leaf in [std::ffi::OsStr::new("rust-profiles"), slot, service] {
+    for leaf in [std::ffi::OsStr::new(source.directory), slot, service] {
         let parent = current.metadata()?;
         if parent.uid() != owner || parent.mode() & 0o022 != 0 { return Err(invalid("Unsafe setup directory")); }
         match std::fs::DirBuilder::new().mode(0o700).create(beneath(&current).join(leaf)) {

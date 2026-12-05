@@ -151,7 +151,7 @@ fn installed_fixture() -> (tempfile::TempDir, PathBuf, Value) {
     use std::os::unix::fs::DirBuilderExt;
     let root = tempfile::Builder::new()
         .prefix("auto-game-update-test-")
-        .tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("private/rust-profiles"))
+        .tempdir_in(crate::core::profiles_root())
         .unwrap();
     let profile = root.path().join("service");
     let path = root.path().join("game");

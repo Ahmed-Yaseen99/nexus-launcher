@@ -228,11 +228,7 @@ fn download_notice_private_client() {
         _ => return,
     };
     let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
-    assert!(address.starts_with(concat!(
-        "unix:path=",
-        env!("CARGO_MANIFEST_DIR"),
-        "/private/rust-profiles/download-notice-bus-"
-    )));
+    assert!(address.starts_with(&format!("unix:path={}/download-notice-bus-", crate::core::profiles_root().display())));
     let worker = crate::platform::notifications::Notifications::start();
     let mut ids = HashSet::new();
     let mut desktop = Desktop::default();

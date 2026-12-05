@@ -30,7 +30,7 @@ impl Fixture {
     fn with_receipt(imported:bool, pending:bool)->Self {
         let root = tempfile::Builder::new()
             .prefix("installed-update-test-")
-            .tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("private/rust-profiles"))
+            .tempdir_in(crate::core::profiles_root())
             .unwrap();
         let profile = root.path().join("service");
         let prefix = root.path().join("prefix");

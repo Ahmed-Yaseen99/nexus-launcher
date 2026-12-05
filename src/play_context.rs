@@ -374,7 +374,8 @@ fn private_parent(path: &Path, owner: u32) -> io::Result<()> {
         crate::app_paths::open_profile(&profile, owner, false)?;
         (profile, 1)
     } else {
-        (crate::core::profiles_root(), 3)
+        let source = crate::app_paths::source_profile(path)?;
+        (crate::app_paths::source_private_root().join(source.directory), 3)
     };
     let relative = path.strip_prefix(&private).map_err(|_| bad())?;
     if relative.components().count() < depth {

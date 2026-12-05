@@ -1,4 +1,4 @@
-//! Relocatable package paths. The development launcher keeps its original profile.
+//! Relocatable package paths and isolated profiles for source builds.
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -10,6 +10,8 @@ use std::sync::OnceLock;
 use crate::core::{beneath, directory, invalid};
 
 pub(crate) const APPIMAGE: bool = cfg!(feature = "appimage");
+const SOURCE_PROFILES: &str = "profiles";
+const PREVIOUS_PROFILES: &str = "rust-profiles";
 const RUNNER_DATA_HOME: &str = "NEXUS_RUNNER_DATA_HOME";
 const RUNNER_LAYOUT: &str = "NEXUS_RUNNER_PROFILE_LAYOUT";
 static APP_PATHS: OnceLock<AppPaths> = OnceLock::new();
@@ -28,7 +30,7 @@ impl ProfileLayout {
     fn directories(self) -> &'static [&'static str] {
         match self {
             Self::Standard => &["profile"],
-            Self::InitialAppImage => &["rust-profiles", "default", "service"],
+            Self::InitialAppImage => &[PREVIOUS_PROFILES, "default", "service"],
         }
     }
     fn path(self, root: &Path) -> PathBuf {
@@ -180,25 +182,66 @@ pub(crate) fn source_private_root() -> PathBuf {
 }
 
 pub(crate) fn profiles_root() -> PathBuf {
-    source_private_root().join("rust-profiles")
+    source_private_root().join(SOURCE_PROFILES)
+}
+
+pub(crate) fn source_profile_roots() -> [PathBuf; 2] {
+    [profiles_root(), source_private_root().join(PREVIOUS_PROFILES)]
+}
+
+pub(crate) struct SourceProfile<'a> {
+    pub directory: &'static str,
+    pub suffix: &'a Path,
+    pub existing_only: bool,
+}
+
+/// Keep explicit paths to existing local profiles valid without migrating
+/// their absolute library and save bindings or creating new profiles there.
+pub(crate) fn source_profile(profile: &Path) -> io::Result<SourceProfile<'_>> {
+    for (directory, existing_only) in [(SOURCE_PROFILES, false), (PREVIOUS_PROFILES, true)] {
+        if let Ok(suffix) = profile.strip_prefix(source_private_root().join(directory)) {
+            if suffix.components().count() < 2 || !suffix.components().all(|c| matches!(c, Component::Normal(_))) {
+                return Err(invalid("Nexus needs its own isolated profile directory"));
+            }
+            return Ok(SourceProfile { directory, suffix, existing_only });
+        }
+    }
+    Err(invalid("The profile must be under the isolated Nexus profile root"))
 }
 
 pub(crate) fn instance_data_directory() -> io::Result<PathBuf> {
     if APPIMAGE && !cfg!(test) {
         return Ok(selected_data_home().join("nexus"));
     }
-    profiles_root()
-        .parent()
-        .map(Path::to_path_buf)
-        .ok_or_else(|| invalid("Missing native data directory"))
+    Ok(source_private_root())
 }
 
 pub(crate) fn default_profile() -> PathBuf {
     if APPIMAGE && !cfg!(test) {
         app_paths().layout.path(&selected_data_home().join("nexus"))
-    } else {
+    } else if cfg!(test) {
         profiles_root().join("default/service")
+    } else {
+        source_default_profile(&source_private_root())
     }
+}
+
+fn source_default_profile(private: &Path) -> PathBuf {
+    let previous_root = private.join(PREVIOUS_PROFILES);
+    let slot = previous_root.join("default");
+    let previous = slot.join("service");
+    for path in [private, &previous_root, &slot, &previous] {
+        match path.symlink_metadata() {
+            Ok(info) if info.is_dir() => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return private.join(SOURCE_PROFILES).join("default/service");
+            }
+            // Preserve the old selection so the guarded open rejects unsafe
+            // ancestry instead of silently showing an empty profile.
+            _ => break,
+        }
+    }
+    previous
 }
 
 pub(crate) fn admit_profile(profile: &Path) -> io::Result<()> {
@@ -428,6 +471,39 @@ mod tests {
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     #[test]
+    fn source_profiles_use_new_root_and_only_reopen_previous_paths() {
+        let [current, previous] = source_profile_roots();
+        assert_eq!(current, source_private_root().join("profiles"));
+        for (root, existing_only) in [(&current, false), (&previous, true)] {
+            let path = root.join("inert-source-profile/service");
+            let source = source_profile(&path).unwrap();
+            assert_eq!(source.existing_only, existing_only);
+            assert_eq!(source.suffix, Path::new("inert-source-profile/service"));
+            assert!(source_profile(&root.join("slot/../other/service")).is_err());
+        }
+        let unused = previous.join(format!("missing-test-profile-{}/service", std::process::id()));
+        assert!(!unused.parent().unwrap().exists());
+        let owner = fs::metadata("/proc/self").unwrap().uid();
+        assert_eq!(crate::core::ensure_profile_directory(&unused, owner).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!unused.parent().unwrap().exists());
+        assert_eq!(ProfileLayout::Standard.path(Path::new("/fixture/nexus")), Path::new("/fixture/nexus/profile"));
+    }
+
+    #[test]
+    fn source_default_does_not_hide_unsafe_previous_ancestors() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let private = sandbox.path();
+        let previous = private.join(PREVIOUS_PROFILES);
+        assert_eq!(source_default_profile(private), private.join("profiles/default/service"));
+        symlink("missing", &previous).unwrap();
+        assert_eq!(source_default_profile(private), previous.join("default/service"));
+        fs::remove_file(&previous).unwrap();
+        fs::create_dir(&previous).unwrap();
+        symlink("missing", previous.join("default")).unwrap();
+        assert_eq!(source_default_profile(private), previous.join("default/service"));
+    }
+
+    #[test]
     fn reorganized_source_keeps_existing_private_data_in_place() {
         let repo = tempfile::tempdir().unwrap();
         assert_eq!(source_private_at(repo.path()), repo.path().join("private"));
@@ -448,7 +524,9 @@ mod tests {
         let private = package.path().join("private");
         prepare_source_instance(package.path(), owner).unwrap();
         assert_eq!(fs::metadata(&private).unwrap().mode() & 0o777, 0o700);
-        assert!(!private.join("rust-profiles").exists());
+        for directory in [SOURCE_PROFILES, PREVIOUS_PROFILES] {
+            assert!(!private.join(directory).exists());
+        }
 
         // Existing checkouts with the earlier mkdir workaround still work.
         fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).unwrap();

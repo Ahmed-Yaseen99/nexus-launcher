@@ -81,7 +81,7 @@ impl Runner {
         let owned_profile = if crate::app_paths::APPIMAGE && !cfg!(test) {
             crate::app_paths::open_profile(profile, uid, false).is_ok()
         } else {
-            profile.starts_with(crate::core::profiles_root())
+            crate::app_paths::source_profile(profile).is_ok()
         };
         if !owned_profile
             || home != compat.join("home")
