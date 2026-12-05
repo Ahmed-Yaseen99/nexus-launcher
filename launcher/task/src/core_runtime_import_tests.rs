@@ -1,5 +1,20 @@
 use super::*;
 use std::process::{Command, Stdio};
+
+#[test]
+fn runtime_staging_is_private_with_a_group_writable_umask() {
+    let parent = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir().unwrap();
+    let root = Dir::capture(parent.path()).unwrap();
+    for prefix in [".nexus-import-", ".nexus-published-stage-"] {
+        let stage = Stage::with_prefix(&root, prefix).unwrap();
+        assert_eq!(stage.dir.fd.metadata().unwrap().mode() & 0o777, 0o700);
+    }
+    fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(matches!(Dir::capture(parent.path()), Err(e) if e.to_string() == "Runtime directory permissions are unsafe"));
+}
+
 fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
     fixture_marker("first")
 }

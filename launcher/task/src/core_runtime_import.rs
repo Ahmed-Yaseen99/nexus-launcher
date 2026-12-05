@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256, Sha512};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -151,6 +151,7 @@ impl Stage {
         parent.check()?;
         let temp = tempfile::Builder::new()
             .prefix(prefix)
+            .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(parent.base())?;
         let dir = Dir::capture(&temp.path().canonicalize()?)?;
         Ok(Self {
