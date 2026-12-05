@@ -1,0 +1,1074 @@
+// Shared primitives. Every component takes its labels from the view model, so
+// nothing here hardcodes user-facing text. Geometry and colors follow the
+// effective CSS in Tokens.
+//
+// Controller/focus: each interactive primitive asks the focus model through
+// `Focus.request(id, kind)` and draws the source ring only when it owns focus:
+//   * pointer/keyboard mode: 2px #a9d792 outline, offset 3 (controls.css)
+//   * pad mode (DOM [data-gamepad-navigation]): 3px #fff, offset 4
+//     (styles.css) or the 2px inset ring of controls.css. Both source rule sets
+//     exist; the effect is a visible ring on the whole control.
+
+import { Tokens } from "tokens.slint";
+import { ComboBox } from "std-widgets.slint";
+
+export global Metrics {
+    // Shared geometry that source components repeat.
+    out property <length> button-padding-x: 16px;
+    out property <length> page-padding-x: 38px;
+    out property <length> page-padding-top: 28px;
+    out property <length> card-gap: 13px;
+    out property <length> row-gap: 10px;
+}
+
+// ---------------------------------------------------------------- focus model
+
+export enum Kind {
+    None,
+    Button,
+    Field,
+    Select,
+    Card,
+    Toggle,
+    Tab,
+    MenuItem,
+}
+
+export struct FocusInfo {
+    id: int,
+    layer: int,
+    kind: Kind,
+    disabled: bool,
+}
+
+// Written by the Rust controller from its single focus state. `id` 0 means no
+// control is focused. `ring` is true whenever a ring must be drawn.
+export struct FocusRect {
+    id: int,
+    layer: int,
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+    enabled: bool,
+}
+
+export global Focus {
+    in-out property <int> focused: 0;
+    in-out property <int> layer: 0;
+    in-out property <bool> pad: false;
+    in-out property <bool> keyboard: false;
+    in-out property <bool> text-entry: false;
+    // Geometry of every interactive control in the current frame. The Rust
+    // controller replaces this wholesale each frame; navigation never guesses.
+    in-out property <[FocusRect]> rects;
+    // Scroll offset of the page scroller, needed for reveal/scroll reveal.
+    in-out property <length> scroll-y: 0px;
+    in-out property <length> scroll-height: 0px;
+    in-out property <length> viewport-height: 0px;
+    callback request(int, Kind);
+    // Only an explicit host gesture advances this token. Focus alone cannot
+    // activate the external keyboard (e.g. mouse clicks or Tab traversal).
+    in-out property <int> keyboard-probe: 0;
+    callback keyboard-offer(int,int,length,length,length,length,int);
+    callback keyboard-left(int);
+    callback scroll(int);
+    // Batched geometry publication: queued by controls on layout change and
+    // flushed by the host after paint (never a per-frame Rust round-trip).
+    in-out property <int> generation:0;
+    callback publish(int,int,int,length,length,length,length,bool);
+    callback hovered(int, bool);
+    callback edited(int, string);
+    callback committed(int);
+    // Selects and menus open their own native layer through the controller.
+    callback activate(int, Kind);
+}
+
+// One exact scroll owner; no simulated wheel and no fall-through to a page
+// behind a dialog. Scroll widgets still handle mouse/touch normally.
+export enum PadScrollLayer { page, dialog, picker, content, achievements, notifications, game-settings, install, people, inbox, chat, profile, party }
+export global PadScroll {
+    in-out property <PadScrollLayer> layer: PadScrollLayer.page;
+    in-out property <length> distance: 0px;
+    in-out property <int> sequence: 0;
+}
+export component PadScrollHook inherits Rectangle {
+    width: 0px; height: 0px;
+    in property <PadScrollLayer> layer: PadScrollLayer.page;
+    in property <bool> enabled: true;
+    callback advance(length);
+    private property <int> tick: PadScroll.sequence;
+    changed tick => {
+        if root.enabled && root.layer == PadScroll.layer && PadScroll.distance != 0px {
+            root.advance(PadScroll.distance);
+        }
+    }
+}
+
+// Visual focus ring only. It never catches input: the owning control has
+// exactly one hit area and reports its own focus through Focus.request.
+export component Ring inherits Rectangle {
+    in property <int> id: 0;
+    in property <int> layer: 0;
+    in property <bool> inset: false;
+    in property <bool> enabled: true;
+    in property <length> radius: Tokens.control-radius;
+    in property <bool> active: enabled && (Focus.pad || Focus.keyboard) && Focus.focused == id && id > 0;
+    // Change trackers evaluate their input during component initialization.
+    // Reading absolute-position there can solve a parent repeater's layout
+    // before this item has been inserted. Arm geometry tracking on the next
+    // event-loop turn; afterwards publication remains layout-change gated.
+    private property <bool> geometry-ready: false;
+    private property <bool> geometry-pending:true;
+    private property <int> geometry-generation:Focus.generation;
+    changed geometry-generation=>{root.geometry-pending=true;}
+    private property <length> geometry-x: geometry-ready ? self.absolute-position.x : 0px;
+    private property <length> geometry-y: geometry-ready ? self.absolute-position.y : 0px;
+    private property <length> geometry-width: geometry-ready ? self.width : 0px;
+    private property <length> geometry-height: geometry-ready ? self.height : 0px;
+    Timer {
+        interval: 1ms;
+        running: root.geometry-pending;
+        triggered => {root.geometry-pending=false;root.geometry-ready=true;root.publish-now();}
+    }
+    changed geometry-x => { publish-now(); }
+    changed geometry-y => { publish-now(); }
+    changed geometry-width => { publish-now(); }
+    changed geometry-height => { publish-now(); }
+    changed enabled => { publish-now(); }
+    changed visible => {publish-now();}
+    public function publish-now() {
+        if (self.geometry-ready && self.id > 0) {
+            Focus.publish(Focus.generation,self.id,self.layer,self.geometry-x,self.geometry-y,self.geometry-width,self.geometry-height,self.enabled&&self.visible);
+        }
+    }
+
+    Rectangle {
+        border-width: active ? (Focus.pad ? 1px : 2px) : 0px;
+        border-color: Focus.pad ? Tokens.pad-focus-ring : Tokens.focus-ring;
+        border-radius: Focus.pad ? max(0px, radius - 1px) : inset ? radius : radius + 1px;
+        visible: active;
+        background: transparent;
+        // Stay just inside the owning surface's border clip (e.g. cover art).
+        x: Focus.pad ? 1px : inset ? 0px : -2px;
+        y: self.x;
+        width: parent.width - 2 * self.x;
+        height: parent.height - 2 * self.y;
+    }
+}
+
+export component Spinner inherits Rectangle {
+    in property <length> spinner-size: 18px;
+    in property <color> spinner-color: Tokens.green;
+    width: spinner-size;
+    height: spinner-size;
+    background: transparent;
+    clip: true;
+    // SoftwareRenderer::rotate is a no-op in pinned Slint 1.18.1.
+    // Animate arc coordinates instead, as Slint's own SpinnerBase does.
+    private property <angle> phase: 360deg * Math.mod(animation-tick(), 1s) / 1s;
+    Path {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        fill: transparent; stroke: root.spinner-color;
+        stroke-width: root.spinner-size * 0.075;
+        MoveTo { x: 12 + 9 * Math.cos(root.phase); y: 12 + 9 * Math.sin(root.phase); }
+        ArcTo {
+            radius-x: 9; radius-y: 9;
+            x: 12 + 9 * Math.cos(root.phase + 270deg);
+            y: 12 + 9 * Math.sin(root.phase + 270deg);
+            large-arc: true; sweep: true;
+        }
+    }
+}
+
+// Electron .gd-text-button: a quiet inline action, not a filled button.
+export component TextAction inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    in property <bool> busy: false;
+    in property <bool> enabled: true;
+    in property <int> focus-id;
+    in property <color> text-color: Tokens.text;
+    in property <float> label-size: 14;
+    callback clicked;
+    width: copy.preferred-width + 32px; height: Tokens.control-height;
+    background: area.has-hover && root.enabled ? Tokens.secondary-hover : Tokens.secondary-background;
+    border-radius: Tokens.button-radius;
+    opacity: root.enabled || root.busy ? 1 : 0.5;
+    copy := HorizontalLayout {
+        x: 16px; y: (root.height - self.preferred-height) / 2;
+        width: self.preferred-width; height: self.preferred-height; spacing: 8px; alignment: start;
+        if root.busy: Spinner { spinner-size: Tokens.control-icon-size; spinner-color: root.text-color; y: (parent.height - self.height) / 2; }
+        if root.has-icon && !root.busy: Image { source: root.icon; width: Tokens.control-icon-size; height: Tokens.control-icon-size; y: (parent.height - self.height) / 2; colorize: root.text-color; }
+        Text { text: root.label; font-size: root.label-size * 1px; color: area.has-hover ? #e1eada : root.text-color; }
+    }
+    Ring { id: root.focus-id; enabled: root.visible && (root.enabled && !root.busy); radius: Tokens.button-radius; }
+    area := TouchArea { enabled: root.enabled && !root.busy; clicked => { Focus.request(root.focus-id, Kind.Button); root.clicked(); } }
+}
+
+// ------------------------------------------------------------------- button
+
+export component PrimaryButton inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    in property <bool> enabled: true;
+    in property <bool> busy: false;
+    in property <int> focus-id: 0;
+    in property <length> control-height: Tokens.control-height;
+    in property <length> label-size: Tokens.control-font-size;
+    in property <length> button-width-floor: 0px;
+    in property <bool> wide: false;
+    in property <bool> play-accent: false;
+    callback clicked;
+    callback focus-requested;
+
+    private property <color> base-fill: root.play-accent ? Tokens.play-green : Tokens.action-green;
+    private property <color> hover-fill: root.play-accent ? Tokens.play-green-hover : Tokens.action-green-hover;
+    width: max(root.button-width-floor, content.preferred-width);
+    horizontal-stretch: wide ? 1.0 : 0.0;
+    height: control-height;
+    border-radius: Tokens.button-radius;
+    background: !enabled || busy ? root.base-fill : hit.pressed ? root.base-fill.darker(0.12) : hit.has-hover ? root.hover-fill : root.base-fill;
+    opacity: enabled || busy ? 1.0 : 0.45;
+    content := HorizontalLayout {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        padding-left: Metrics.button-padding-x;
+        padding-right: Metrics.button-padding-x;
+        alignment: center;
+        spacing: 8px;
+        if root.busy : Spinner { spinner-size: Tokens.control-icon-size; spinner-color: Tokens.primary-text; y: (parent.height - self.height) / 2; }
+        if root.has-icon && !root.busy : Image { source: root.icon; width: Tokens.control-icon-size; height: Tokens.control-icon-size; y: (parent.height - self.height) / 2; }
+        Text {
+            text: label;
+            color: Tokens.primary-text;
+            font-size: root.label-size;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            wrap: no-wrap;
+        }
+    }
+    ring := Ring {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        id: focus-id;
+        enabled: root.visible && (enabled && !busy);
+        radius: Tokens.button-radius;
+    }
+    hit := TouchArea {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        enabled: enabled && !busy;
+        clicked => { Focus.request(focus-id, Kind.Button); root.clicked(); }
+    }
+}
+
+export component SecondaryButton inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    in property <bool> enabled: true;
+    in property <bool> busy: false;
+    in property <bool> danger: false;
+    in property <int> focus-id: 0;
+    in property <bool> focus-highlight: (Focus.pad || Focus.keyboard) && Focus.focused == focus-id && focus-id > 0;
+    in property <length> control-height: Tokens.control-height;
+    in property <length> label-size: Tokens.control-font-size;
+    in property <bool> wide: false;
+    callback clicked;
+    callback focus-requested;
+
+    width: content.preferred-width;
+    horizontal-stretch: wide ? 1.0 : 0.0;
+    height: control-height;
+    border-radius: Tokens.button-radius;
+    background: !enabled || busy ? Tokens.secondary-background : hit.pressed ? Tokens.secondary-pressed : hit.has-hover ? Tokens.secondary-hover : Tokens.secondary-background;
+    border-width: danger ? 1px : 0px;
+    border-color: #aa6060;
+    opacity: enabled || busy ? 1.0 : 0.45;
+    content := HorizontalLayout {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        padding-left: Metrics.button-padding-x;
+        padding-right: Metrics.button-padding-x;
+        alignment: center;
+        spacing: 8px;
+        if root.busy : Spinner { spinner-size: Tokens.control-icon-size; spinner-color: Tokens.text; y: (parent.height - self.height) / 2; }
+        if root.has-icon && !root.busy : Image { source: root.icon; width: Tokens.control-icon-size; height: Tokens.control-icon-size; y: (parent.height - self.height) / 2; }
+        Text {
+            text: label;
+            color: danger ? (enabled ? #ffb0b0 : Tokens.danger) : Tokens.text;
+            font-size: root.label-size;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+    ring := Ring {
+        id: focus-id;
+        enabled: root.visible && (enabled && !busy);
+        active: self.enabled && root.focus-highlight;
+        radius: Tokens.button-radius;
+    }
+    hit := TouchArea {
+        enabled: enabled && !busy;
+        clicked => { Focus.request(focus-id, Kind.Button); root.clicked(); }
+    }
+}
+
+// Compact catalog action: shared between Store and Library (styles.css).
+export component CatalogAction inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    in property <bool> enabled: false;
+    in property <bool> busy: false;
+    in property <int> focus-id;
+    callback clicked;
+
+    width: content.preferred-width;
+    height: 34px;
+    border-radius: Tokens.button-radius;
+    background: !root.enabled || root.busy ? Tokens.secondary-background : hit.pressed ? Tokens.secondary-pressed : hit.has-hover ? Tokens.secondary-hover : Tokens.secondary-background;
+    opacity: root.enabled ? 1.0 : 0.42;
+    content := HorizontalLayout {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        alignment: center; spacing: 6px; padding-left: 10px; padding-right: 10px;
+        if root.busy : Spinner { spinner-size: 18px; y: (parent.height - self.height) / 2; }
+        if root.has-icon && !root.busy : Image { source: root.icon; width: 18px; height: 18px; y: (parent.height - self.height) / 2; }
+        Text { text: root.label; color: Tokens.text; font-size: Tokens.control-font-size; font-weight: 600; vertical-alignment: center; }
+    }
+    Ring {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        id: root.focus-id; radius: Tokens.button-radius; enabled: root.visible && (root.enabled && !root.busy);
+    }
+    hit := TouchArea {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        enabled: root.enabled && !root.busy;
+        clicked => { Focus.request(root.focus-id, Kind.Button); root.clicked(); }
+    }
+}
+
+// 44x44 icon button (controls.css icon-button / download-actions).
+export component IconButton inherits Rectangle {
+    in property <int> focus-id: 0;
+    in property <bool> enabled: true;
+    in property <bool> active: false;
+    in property <length> icon-size: 44px;
+    out property <bool> hovered: hit.has-hover;
+    callback clicked;
+
+    width: icon-size;
+    height: icon-size;
+    border-radius: Tokens.button-radius;
+    background: !enabled ? Tokens.secondary-background : hit.pressed ? Tokens.secondary-pressed : active || hit.has-hover ? Tokens.secondary-hover : Tokens.secondary-background;
+    opacity: enabled ? 1.0 : 0.45;
+    ring := Ring { id: focus-id; enabled: root.visible && (enabled); radius: Tokens.button-radius; }
+    hit := TouchArea {
+        enabled: enabled;
+        clicked => { Focus.request(focus-id, Kind.Button); root.clicked(); }
+    }
+    // Keyboard activation is delivered by the controller as a semantic intent.
+    public function activate() {
+        root.clicked();
+    }
+}
+
+// The 28x28 "..." card affordance (12px real glyph from the asset set).
+export component MoreButton inherits Rectangle {
+    in property <int> focus-id: 0;
+    callback clicked;
+    width: 28px;
+    height: 28px;
+    border-radius: 4px;
+    background: more-hit.has-hover ? #464b52 : #17191cd9;
+    border-width: 1px;
+    border-color: #ffffff33;
+
+    Image { x: (parent.width - 17px) / 2; y: (parent.height - 17px) / 2; width: 17px; height: 17px; source: @image-url("../assets/icons/ellipsis.svg"); }
+    ring := Ring {enabled: root.visible;  id: focus-id; radius: 4px; }
+    more-hit := TouchArea { clicked => { Focus.request(focus-id, Kind.Button); root.clicked(); } }
+}
+
+// ------------------------------------------------------------------ spinner
+
+// ---------------------------------------------------------------- progress
+
+// Source `.progress-track` (6px, radius 4, fill #529b48, `transition: width .2s`)
+// and the 28% / 1.4s indeterminate variant.
+export component ProgressBar inherits Rectangle {
+    in property <float> value: 0.0;
+    in property <bool> indeterminate: false;
+    height: 6px;
+    border-radius: 4px;
+    background: Tokens.progress-track;
+    clip: true;
+    fill := Rectangle {
+        height: parent.height;
+        width: indeterminate ? parent.width * 0.28 : parent.width * (Math.max(0.0, Math.min(100.0, value)) / 100.0);
+        border-radius: 4px;
+        background: Tokens.progress-fill;
+        x: indeterminate ? indet.offset : 0px;
+    }
+    indet := Timer {
+        interval: 1400ms / 24;
+        running: root.indeterminate;
+        property <length> offset: 0px;
+        property <int> step: 0;
+        triggered => {
+            self.step = Math.mod(self.step + 1, 24);
+            self.offset = (self.step * 1.0 / 24.0) * (root.width * 1.6) - root.width * 0.3;
+        }
+    }
+}
+
+// ------------------------------------------------------------------ switch
+
+// controls.css `label.check-switch input.check-input`: 44x26 track, 16px knob
+// at inset 4, translateX(18px) over .12s, checked background #388e35.
+export component Switch inherits Rectangle {
+    in property <bool> checked: false;
+    in property <bool> enabled: true;
+    in property <int> focus-id: 0;
+    callback toggled(bool);
+
+    width: 44px;
+    height: 26px;
+    border-radius: 16px;
+    background: checked ? (enabled ? #388e35 : #35682f) : #343840;
+    border-width: 1px;
+    border-color: checked ? #91c67b : #7d8792;
+    opacity: enabled ? 1.0 : 0.55;
+
+    knob := Rectangle {
+        width: 16px;
+        height: 16px;
+        y: 4px;
+        x: checked ? 22px : 4px;
+        border-radius: 8px;
+        background: checked ? #ffffff : #e6e9ed;
+        animate x { duration: 120ms; easing: ease-out; }
+    }
+    ring := Ring { id: focus-id; enabled: root.visible && (enabled); radius: 16px; }
+    pointer := TouchArea {
+        enabled: enabled;
+        clicked => { Focus.request(focus-id, Kind.Toggle); root.toggled(!root.checked); }
+    }
+}
+
+// Source checkbox field: label + description, 20px box, 44px target.
+export component CheckField inherits Rectangle {
+    in property <string> label;
+    in property <string> description;
+    in property <bool> checked: false;
+    in property <bool> enabled: true;
+    in property <bool> as-switch: false;
+    in property <bool> radio: false;
+    in property <int> focus-id: 0;
+    callback toggled(bool);
+
+    height: max(Tokens.control-height, copy.preferred-height + 16px);
+    background: transparent;
+    horizontal-stretch: 1.0;
+
+    has-switch := Switch {
+        visible: as-switch;
+        x: parent.width - 44px;
+        y: (parent.height - 26px) / 2;
+        checked: root.checked;
+        enabled: root.enabled;
+        focus-id: root.as-switch ? root.focus-id : 0;
+        toggled(value) => { root.toggled(value); }
+    }
+    copy := VerticalLayout {
+        x: as-switch ? 0px : 32px;
+        width: parent.width - (as-switch ? 56px : 32px);
+        y: (parent.height - copy.preferred-height) / 2;
+        height: self.preferred-height;
+        spacing: 4px;
+        label-copy := Text { text: label; color: #e6e9ed; font-size: 13px; font-weight: 600; wrap: word-wrap; }
+        if description != "": Text {
+            text: description;
+            color: Tokens.muted;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+    }
+    box := Rectangle {
+        visible: !as-switch;
+        x: 0px;
+        y: copy.y + (label-copy.height - 20px) / 2;
+        width: 20px;
+        height: 20px;
+        border-radius: root.radio ? 10px : 3px;
+        background: checked ? Tokens.green : Tokens.input-background;
+        border-width: 1px;
+        border-color: checked ? Tokens.green : #7d8792;
+        Image {
+            visible: checked;
+            source: @image-url("../assets/icons/check.svg");
+            x: 3px; y: 3px; width: 14px; height: 14px;
+        }
+    }
+    ring := Ring { visible: !as-switch; id: root.as-switch ? 0 : root.focus-id; enabled: root.visible && (enabled); radius: Tokens.control-radius; }
+    pointer := TouchArea {
+        visible: !as-switch;
+        enabled: enabled;
+        clicked => { Focus.request(focus-id, Kind.Toggle); root.toggled(!root.checked); }
+    }
+}
+
+// ----------------------------------------------------------------- inputs
+
+export component KeyboardTextInput inherits TextInput {
+    in property <int> keyboard-id: 0;
+    in property <int> keyboard-mode: 0;
+    private property <int> keyboard-attempt: Focus.keyboard-probe;
+    private property <bool> keyboard-editable: self.has-focus && self.enabled && !self.read-only && self.visible;
+    changed keyboard-attempt => {
+        if keyboard-attempt > 0 && keyboard-id > 0 && keyboard-editable {
+            Focus.keyboard-offer(keyboard-attempt,keyboard-id,self.absolute-position.x,self.absolute-position.y,self.width,self.height,keyboard-mode);
+        }
+    }
+    changed keyboard-editable => { if !keyboard-editable && keyboard-id > 0 { Focus.keyboard-left(keyboard-id); } }
+}
+
+// `:is(.settings-page,.game-dialog,.wizard,.library-filters,.install-form) input`:
+// 44px min height, radius 6, border #59616b, background #1c1f23, 13px.
+export component TextField inherits Rectangle {
+    in property <string> text;
+    in property <string> placeholder;
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> invalid: false;
+    in property <int> max-length: 0;
+    in property <int> focus-id: 0;
+    in property <bool> numeric: false;
+    in property <bool> autofocus: false;
+    callback edited(string);
+    callback accepted(string);
+    callback focus-gained(int);
+    private property <bool> input-focused: input.has-focus;
+    changed input-focused => { if root.input-focused { Focus.request(root.focus-id, Kind.Field); root.focus-gained(root.focus-id); } }
+
+    height: Tokens.control-height;
+    horizontal-stretch: 1.0;
+    border-radius: Tokens.control-radius;
+    background: Tokens.input-background;
+    border-width: 1px;
+    border-color: invalid ? Tokens.danger : (!Focus.pad && Focus.focused == focus-id && focus-id > 0 ? #eeeeee : Tokens.control-border);
+    opacity: enabled ? 1.0 : 0.5;
+
+    init => { if (root.autofocus && root.enabled) { input.focus(); } }
+
+    input := KeyboardTextInput {
+        keyboard-id: root.focus-id; keyboard-mode: root.numeric ? 3 : 0;
+        x: 12px;
+        width: parent.width - 24px;
+        height: parent.height;
+        text: root.text;
+        enabled: enabled;
+        single-line: true;
+        color: Tokens.text;
+        font-size: Tokens.control-font-size;
+        vertical-alignment: center;
+        input-type: root.numeric ? InputType.number : InputType.text;
+        edited => { root.edited(self.text); }
+        accepted => { root.accepted(self.text); }
+    }
+    placeholder-text := Text {
+        x: 12px;
+        width: parent.width - 24px;
+        height: parent.height;
+        visible: input.text == "";
+        text: placeholder;
+        color: Tokens.muted;
+        font-size: Tokens.control-font-size;
+        vertical-alignment: center;
+        wrap: no-wrap;
+    }
+    // Do not put a TouchArea over TextInput: it steals caret placement,
+    // selection and drag events that a normal desktop field must receive.
+    ring := Ring { id: focus-id; enabled: root.visible && (enabled); radius: Tokens.control-radius; inset: false; }
+}
+
+// Multiline field (`textarea`, `game-launch-tools textarea`, chat compose).
+export component TextArea inherits Rectangle {
+    in property <string> text;
+    in property <string> placeholder;
+    in property <bool> enabled: true;
+    in property <int> focus-id: 0;
+    in property <length> box-height: 72px;
+    in property <length> box-max-height: 240px;
+    in property <bool> flat: false;
+    callback edited(string);
+    private property <bool> input-focused: edit.has-focus;
+    changed input-focused => { if root.input-focused { Focus.request(root.focus-id, Kind.Field); } }
+
+    height: min(max(box-height, edit.preferred-height + 24px), box-max-height);
+    horizontal-stretch: 1.0;
+    border-radius: flat ? 20px : Tokens.control-radius;
+    background: flat ? Tokens.social-button : Tokens.input-background;
+    border-width: flat ? 0px : 1px;
+    border-color: !Focus.pad && Focus.focused == focus-id && focus-id > 0 ? #eeeeee : Tokens.control-border;
+
+    edit := KeyboardTextInput {
+        keyboard-id: root.focus-id; keyboard-mode: 1;
+        x: flat ? 16px : 10px;
+        y: flat ? 10px : 9px;
+        width: parent.width - (flat ? 32px : 20px);
+        height: parent.height - (flat ? 20px : 18px);
+        text: root.text;
+        enabled: enabled;
+        single-line: false;
+        wrap: word-wrap;
+        color: Tokens.text;
+        font-size: flat ? 16px : 11px;
+        vertical-alignment: top;
+        edited => { root.edited(self.text); }
+    }
+    placeholder-text := Text {
+        x: edit.x; y: edit.y;
+        width: edit.width;
+        visible: edit.text == "";
+        text: placeholder;
+        color: flat ? #ffffff : #8d9298;
+        font-size: flat ? 16px : 11px;
+        wrap: word-wrap;
+    }
+    ring := Ring { id: focus-id; enabled: root.visible && (enabled); radius: flat ? 20px : Tokens.control-radius; }
+}
+
+// `select`: looks like a field; the pad cannot drive a native dropdown, so
+// activation opens the native select-picker layer in both input modes.
+export component SelectControl inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> enabled: true;
+    in property <int> focus-id: 0;
+    in property <length> control-width: 140px;
+    in property <length> control-height: Tokens.control-height;
+    in property <bool> keyboard-navigation: false;
+    in property <bool> restore-keyboard-focus: false;
+    callback opened;
+
+    changed restore-keyboard-focus => {
+        if (root.restore-keyboard-focus && keys.enabled) { keys.focus(); }
+    }
+
+
+    width: control-width;
+    height: control-height;
+    horizontal-stretch: 0.0;
+    border-radius: Tokens.control-radius;
+    background: Tokens.input-background;
+    border-width: 1px;
+    border-color: !Focus.pad && keys.has-focus ? Tokens.focus-ring : !Focus.pad && Focus.focused == focus-id && focus-id > 0 ? #eeeeee : Tokens.control-border;
+    opacity: enabled ? 1.0 : 0.5;
+
+
+
+    caption := Text {
+        x: 12px;
+        width: parent.width - 42px;
+        height: parent.height;
+        text: value;
+        color: Tokens.text;
+        font-size: Tokens.control-font-size;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    Image {
+        source: @image-url("../assets/icons/chevron-down.svg");
+        x: parent.width - 30px;
+        y: (parent.height - 16px) / 2;
+        width: 16px;
+        height: 16px;
+    }
+    keys := FocusScope {
+        enabled: root.enabled && root.keyboard-navigation;
+        width: 0px; height: 0px;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == Key.Space || event.text == Key.DownArrow || event.text == Key.UpArrow) {
+                root.opened();
+                return accept;
+            }
+            reject
+        }
+    }
+    ring := Ring { id: focus-id; enabled: root.visible && (enabled); radius: Tokens.control-radius; }
+    pointer := TouchArea {
+        enabled: enabled;
+        clicked => {
+            if (keys.enabled) { keys.focus(); }
+            Focus.request(focus-id, Kind.Select);
+            root.opened();
+        }
+    }
+}
+
+// Path + browse button (`input-action`): grid minmax(0,1fr) 42px.
+export component PathField inherits Rectangle {
+    in property <string> text;
+    in property <string> label;
+    in property <string> browse-label;
+    in property <bool> enabled: true;
+    in property <int> field-id: 0;
+    in property <int> browse-id: 0;
+    callback edited(string);
+    callback browse();
+    callback focus-gained(int);
+
+    height: Tokens.control-height;
+    horizontal-stretch: 1.0;
+
+    field := TextField {
+        x: 0px;
+        width: parent.width - 42px;
+        text: root.text;
+        label: root.label;
+        enabled: root.enabled;
+        focus-id: field-id;
+        edited(text) => { root.edited(text); }
+        focus-gained(id) => { root.focus-gained(id); }
+    }
+    browse-box := Rectangle {
+        x: parent.width - 42px;
+        width: 42px;
+        height: parent.height;
+        accessible-role: button;
+        accessible-label: root.browse-label;
+        background: browse-hit.has-hover ? #3b4045 : #30343a;
+        border-width: 1px;
+        border-color: Tokens.control-border;
+        border-radius: 6px;
+        Image {
+            source: @image-url("../assets/icons/folder.svg");
+            x: (parent.width - 17px) / 2;
+            y: (parent.height - 17px) / 2;
+            width: 17px;
+            height: 17px;
+        }
+    }
+    ring := Ring { x: browse-box.x; width: browse-box.width; height: browse-box.height;
+        id: browse-id; radius: 6px; enabled: root.visible && root.enabled; }
+    browse-hit := TouchArea {
+        x: parent.width - 42px;
+        width: 42px;
+        height: parent.height;
+        enabled: enabled;
+        clicked => { Focus.request(browse-id, Kind.Button); root.browse(); }
+    }
+}
+
+// ------------------------------------------------------------------ labels
+
+export component Overline inherits Text {
+    color: #c9cdd2;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.7px;
+    wrap: no-wrap;
+}
+
+export component Muted inherits Text {
+    color: Tokens.muted;
+    font-size: 12px;
+    wrap: word-wrap;
+}
+
+export component FinePrint inherits Text {
+    color: #92979d;
+    font-size: 10px;
+    wrap: word-wrap;
+}
+
+export component ErrorText inherits Text {
+    color: Tokens.danger;
+    font-size: 12px;
+    wrap: word-wrap;
+}
+
+export component StatusDot inherits Rectangle {
+    in property <string> tone: "green"; // green | amber | red
+    width: 8px;
+    height: 8px;
+    border-radius: 4px;
+    background: tone == "amber" ? #e5b84e : tone == "red" ? #e56868 : Tokens.green;
+}
+
+// `.status-label` in settings.css: 11px, bordered, tone by state.
+export component StatusLabel inherits Rectangle {
+    in property <string> label;
+    in property <string> tone: "unknown"; // ready | off | unknown
+    in property <bool> compact: false;
+    width: text.preferred-width + (compact ? 12px : 26px);
+    height: compact ? 18px : 26px;
+    horizontal-stretch: 0.0;
+    border-width: 1px;
+    border-radius: 4px;
+    border-color: tone == "ready" ? #65a9454d : tone == "off" ? #f170703d : #e3bd6938;
+    background: tone == "ready" ? #65a94514 : transparent;
+    text := Text {
+        x: root.compact ? 6px : 13px;
+        width: parent.width - (root.compact ? 12px : 26px);
+        height: parent.height;
+        text: root.label;
+        font-size: root.compact ? 9px : 11px;
+        font-weight: 700;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+        color: tone == "ready" ? #a9d396 : tone == "off" ? #ed9090 : Tokens.amber;
+    }
+}
+
+export component Alert inherits Rectangle {
+    in property <string> message;
+    in property <bool> dark: false;
+    horizontal-stretch: 1.0;
+    height: max(36px, alert-text.preferred-height + 20px);
+    border-radius: 4px;
+    background: dark ? #e3bd6914 : #e3bd6914;
+    border-width: 1px;
+    border-color: #e3bd692e;
+    Image { source: @image-url("../assets/icons/circle-alert.svg"); x: 11px; y: 10px; width: 15px; height: 15px; }
+    alert-text := Text {
+        x: 34px;
+        width: parent.width - 45px;
+        y: 10px;
+        text: message;
+        color: Tokens.amber;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+}
+
+export component ErrorAlert inherits Rectangle {
+    in property <string> message;
+    horizontal-stretch: 1.0;
+    height: max(36px, alert-text.preferred-height + 20px);
+    border-radius: 4px;
+    background: #f1707014;
+    border-width: 1px;
+    border-color: #f170702e;
+    Image { source: @image-url("../assets/icons/circle-alert.svg"); x: 11px; y: 10px; width: 15px; height: 15px; }
+    alert-text := Text {
+        x: 34px;
+        width: parent.width - 45px;
+        y: 10px;
+        text: message;
+        color: Tokens.danger;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+}
+
+// Page header: h1 34px (28 at <=1280 on the library page), optional subtitle.
+export component PageHeader inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <length> title-size: 34px;
+    horizontal-stretch: 1.0;
+    background: transparent;
+    height: max(64px, titles.preferred-height);
+    titles := VerticalLayout {
+        y: (parent.height - titles.preferred-height) / 2;
+        spacing: 5px;
+        alignment: start;
+        Text { text: root.title; color: Tokens.text; font-size: root.title-size; font-weight: 650; wrap: no-wrap; }
+        Text { visible: root.subtitle != ""; text: root.subtitle; color: Tokens.muted; font-size: 13px; wrap: word-wrap; }
+    }
+}
+
+// Section title: h2 23px, optional trailing action with chevron.
+export component SectionTitle inherits Rectangle {
+    in property <string> title;
+    in property <string> action;
+    in property <int> action-id: 0;
+    callback action-clicked;
+    horizontal-stretch: 1.0;
+    height: 32px;
+    background: transparent;
+    Text { text: root.title; color: Tokens.text; font-size: 23px; font-weight: 620; vertical-alignment: center; }
+    action-text := Text {
+        visible: root.action != "";
+        x: self.x;
+        y: (root.height - self.preferred-height) / 2;
+        text: root.action;
+        color: action-hit.has-hover || Focus.focused == root.action-id ? #ffffff : #c3c6ca;
+        font-size: 12px;
+        vertical-alignment: center;
+    }
+    Image {
+        visible: root.action != "";
+        source: @image-url("../assets/icons/chevron-right.svg");
+        x: root.width - 16px;
+        y: (root.height - 15px) / 2;
+        width: 15px;
+        height: 15px;
+    }
+    action-hit := TouchArea {
+        visible: root.action != "";
+        x: root.width - action-text.preferred-width - 24px;
+        y: 0px;
+        width: action-text.preferred-width + 28px;
+        height: root.height;
+        clicked => { Focus.request(root.action-id, Kind.Button); root.action-clicked(); }
+    }
+    ring := Ring {enabled: root.visible;
+        visible: root.action != "";
+        id: action-id;
+        x: root.width - action-text.preferred-width - 26px;
+        y: 2px;
+        width: action-text.preferred-width + 28px;
+        height: root.height - 4px;
+    }
+}
+
+// `empty-strip`: icon, copy, optional action.
+export component EmptyStrip inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in property <string> action;
+    in property <int> action-id: 0;
+    callback action-clicked;
+    horizontal-stretch: 1.0;
+    height: max(82px, copy.preferred-height + 30px);
+    background: Tokens.surface;
+    border-width: 1px;
+    border-color: Tokens.line;
+    Image { source: @image-url("../assets/icons/gamepad-2.svg"); x: 18px; y: (parent.height - 24px) / 2; width: 28px; height: 28px; }
+    copy := VerticalLayout {
+        x: 60px;
+        width: parent.width - 240px;
+        y: (parent.height - copy.preferred-height) / 2;
+        height: self.preferred-height;
+        spacing: 4px;
+        Text { text: root.title; color: Tokens.text; font-size: 13px; font-weight: 650; wrap: word-wrap; }
+        Text { text: root.detail; color: Tokens.muted; font-size: 12px; wrap: word-wrap; }
+    }
+    SecondaryButton {
+        visible: root.action != "";
+        label: root.action;
+        x: parent.width - self.width - 18px;
+        y: (parent.height - self.height) / 2;
+        focus-id: root.action-id;
+        clicked => { root.action-clicked(); }
+    }
+}
+
+// `catalog-empty`: dashed box, big icon, heading, text, retry.
+export component CatalogEmpty inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in property <string> action;
+    in property <int> action-id: 0;
+    callback action-clicked;
+    horizontal-stretch: 1.0;
+    height: max(300px, empty-copy.preferred-height + 170px);
+    background: transparent;
+    border-width: 1px;
+    border-color: #454a50;
+    border-radius: Tokens.card-radius;
+    Image { source: @image-url("../assets/icons/store.svg"); x: (parent.width - 37px) / 2; y: 90px; width: 37px; height: 37px; }
+    empty-copy := VerticalLayout {
+        x: (parent.width - min(parent.width - 80px, 580px)) / 2;
+        width: min(parent.width - 80px, 580px);
+        y: 144px;
+        spacing: 7px;
+        alignment: center;
+        Text { text: root.title; color: Tokens.text; font-size: 19px; font-weight: 650; horizontal-alignment: center; wrap: word-wrap; }
+        Text { text: root.detail; color: Tokens.muted; font-size: 12px; horizontal-alignment: center; wrap: word-wrap; }
+    }
+    SecondaryButton {
+        visible: root.action != "";
+        label: root.action;
+        x: (parent.width - self.width) / 2;
+        y: 158px + (root.title != "" ? 26px : 0px) + (root.detail != "" ? 22px : 0px);
+        focus-id: root.action-id;
+        clicked => { root.action-clicked(); }
+    }
+}
+
+// `catalog-loading`: dashed box with a spinner and a label.
+export component LoadingBlock inherits Rectangle {
+    in property <string> label;
+    horizontal-stretch: 1.0;
+    height: 260px;
+    background: transparent;
+    border-width: 1px;
+    border-color: #454a50;
+    border-radius: Tokens.card-radius;
+    HorizontalLayout {
+        alignment: center;
+        spacing: 10px;
+        Spinner { }
+        Text { text: root.label; color: Tokens.muted; font-size: 12px; vertical-alignment: center; }
+    }
+}
+
+// `boot`: brand mark, spinner, label.
+export component BootScreen inherits Rectangle {
+    in property <string> label;
+    background: Tokens.canvas;
+    VerticalLayout {
+        alignment: center;
+        spacing: 13px;
+        Rectangle {
+            width: 29px; height: 29px; border-radius: 26px; background: #348b32;
+            Text { x: 0px; width: parent.width; height: parent.height; text: "X"; color: #ffffff; font-size: 14px; font-weight: 900; vertical-alignment: center; horizontal-alignment: center; }
+        }
+        Spinner { spinner-size: 22px; }
+        Text { text: root.label; color: Tokens.muted; font-size: 12px; horizontal-alignment: center; }
+    }
+}
+
+// Shared B chrome over the maintained native desktop ComboBox.
+export component DesktopSelect inherits Rectangle {
+    // Software rendering does not round the native widget's rectangular clip.
+    // Paint only the four outside corners in the surrounding surface color.
+    in property <color> surface-background: Tokens.canvas;
+    in property <[string]> model;
+    in property <bool> enabled: true;
+    in-out property <string> current-value;
+    in-out property <int> current-index <=> select.current-index;
+    out property <bool> has-focus: select.has-focus;
+    callback selected(string);
+    height: Tokens.control-height; min-width: 0px; horizontal-stretch: 1;
+    border-radius: Tokens.control-radius; clip: true;
+    forward-focus: select;
+    hover := TouchArea {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        select := ComboBox {
+            x: 0px; y: 0px; width: parent.width; height: parent.height; min-width: 0px;
+            model: root.model; current-value: root.current-value; enabled: root.enabled;
+            selected(value) => { root.selected(value); }
+        }
+    }
+    Rectangle {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        background: hover.has-hover && root.enabled ? Tokens.secondary-hover : Tokens.input-background;
+        border-radius: Tokens.control-radius; border-width: 1px;
+        border-color: root.has-focus ? Tokens.focus-ring : Tokens.control-border;
+        // Keep the mask opaque when disabled; otherwise native ComboBox text
+        // shows through the custom label and produces two overlapping strings.
+        Text { opacity: root.enabled ? 1 : 0.45; x: 14px; width: parent.width - 48px; height: parent.height; text: root.current-value; color: Tokens.text; font-size: Tokens.control-font-size; vertical-alignment: center; overflow: elide; }
+        Image { x: parent.width - 32px; y: (parent.height - 18px) / 2; width: 18px; height: 18px; source: @image-url("../assets/icons/chevron-down.svg"); }
+    }
+    Path {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        private property <float> w: root.width / 1px;
+        private property <float> h: root.height / 1px;
+        private property <float> r: Tokens.control-radius / 1px;
+        viewbox-width: self.w; viewbox-height: self.h;
+        fill: root.surface-background;
+        MoveTo { x: 0; y: 0; } LineTo { x: parent.r; y: 0; }
+        ArcTo { radius-x: parent.r; radius-y: parent.r; x: 0; y: parent.r; sweep: false; } Close { }
+        MoveTo { x: parent.w - parent.r; y: 0; } LineTo { x: parent.w; y: 0; } LineTo { x: parent.w; y: parent.r; }
+        ArcTo { radius-x: parent.r; radius-y: parent.r; x: parent.w - parent.r; y: 0; sweep: false; } Close { }
+        MoveTo { x: parent.w; y: parent.h - parent.r; } LineTo { x: parent.w; y: parent.h; } LineTo { x: parent.w - parent.r; y: parent.h; }
+        ArcTo { radius-x: parent.r; radius-y: parent.r; x: parent.w; y: parent.h - parent.r; sweep: false; } Close { }
+        MoveTo { x: parent.r; y: parent.h; } LineTo { x: 0; y: parent.h; } LineTo { x: 0; y: parent.h - parent.r; }
+        ArcTo { radius-x: parent.r; radius-y: parent.r; x: parent.r; y: parent.h; sweep: false; } Close { }
+    }
+}

@@ -1,0 +1,148 @@
+import { PadScrollHook, PadScrollLayer } from "../primitives.slint";
+import { ScrollView } from "std-widgets.slint";
+import { Tokens } from "../tokens.slint";
+import { Focus, DesktopSelect, PrimaryButton, SecondaryButton, TextField, TextArea, CheckField, SelectControl } from "../primitives.slint";
+
+export struct LaunchToolFields {
+    general-tab: string,
+    tools-tab: string,
+    save-only: string,
+    dual-sense-help: string,
+    dual-shock-help: string,
+    dual-sense-label: string,
+    dual-shock-label: string,
+    mango-hud-label: string,
+    gamescope-label: string,
+    gamescope-args-label: string,
+    launch-options-label: string,
+    launch-options-help: string,
+    dual-sense: bool,
+    dual-shock: bool,
+    mango-hud: bool,
+    gamescope: bool,
+    gamescope-args: string,
+    launch-options: string,
+}
+
+export component GameSettingsDialog inherits Rectangle {
+    in property <string> title;
+    in property <bool> pad: false;
+    in property <[string]> locale-options;
+    in property <[string]> runtime-options;
+    callback locale-selected(string);
+    callback runtime-selected(string);
+    in property <LaunchToolFields> tools;
+    in property <string> validation;
+    property <bool> show-tools: false;
+    in property <string> name-label;
+    in property <string> locale-label;
+    in property <bool> locale-scanning;
+    in property <string> locale-hint;
+    private property <bool> locale-engaged: false;
+    in property <string> game-name;
+    in property <string> locale;
+    in property <string> runtime;
+    in property <string> runtime-label;
+    in property <bool> runtime-scanning;
+    in property <string> runtime-hint;
+    in property <string> cloud-saves-label;
+    in property <string> cloud-saves-detail;
+    in property <bool> cloud-saves-disabled;
+    in property <bool> cloud-saves-enabled;
+    in property <string> cancel-label;
+    in property <string> save-label;
+    in property <bool> busy;
+    in property <bool> can-save;
+    in property <bool> picker-visible;
+    private property <int> last-picker-opener;
+    callback cancelled;
+    callback saved;
+    callback runtime-opened;
+    callback locale-opened;
+    callback edited(string, string);
+
+    background: #000000b3;
+    TouchArea { clicked => { if !root.busy { root.cancelled(); } } }
+    panel := Rectangle {
+        width: min(root.width - 40px, 640px);
+        height: min(root.height - 36px, 980px);
+        x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+        border-width: 1px; border-color: Tokens.dialog-border; border-radius: 7px;
+        background: Tokens.dialog-background;
+        TouchArea { }
+        Text { x: 24px; y: 23px; width: parent.width - 48px; height: 30px; text: root.title; color: Tokens.text; font-size: 22px; font-weight: 700; }
+        scroll := ScrollView {
+            PadScrollHook { layer: PadScrollLayer.game-settings; advance(delta) => { scroll.content-y = max(min(0px, scroll.visible-height - scroll.content-height), min(0px, scroll.content-y - delta)); } }
+            x: 24px; y: 60px; width: panel.width - 36px; height: panel.height - 152px;
+            viewport-width: self.visible-width; viewport-height: body.preferred-height + 12px;
+            body := VerticalLayout {
+                width: scroll.visible-width - 12px; height: self.preferred-height; spacing: 12px;
+                Text { text: root.name-label; color: #cbd0d6; font-size: 13px; }
+                TextField { text: root.game-name; enabled: !root.busy; focus-id: 5301; edited(value) => { root.edited("title", value); } }
+                Text { text: root.locale-label; color: #cbd0d6; font-size: 13px; }
+                if !root.pad: DesktopSelect { surface-background: Tokens.dialog-background;
+                    changed has-focus => { root.locale-engaged = self.has-focus; }
+                    min-width: 0px; height: 44px; model: root.locale-options;
+                    current-value: root.locale-options.length > 0 ? root.locale : "";
+                    enabled: !root.busy && !root.locale-scanning;
+                    selected(value) => { root.locale-selected(value); }
+                }
+                if root.pad: SelectControl {
+                    label: root.locale-label; value: root.locale; control-width: parent.width;
+                    enabled: !root.busy && !root.locale-scanning; focus-id: 5302;
+                    keyboard-navigation: true; restore-keyboard-focus: !root.picker-visible && root.last-picker-opener == 5302;
+                    opened => { root.last-picker-opener = 5302; root.locale-opened(); }
+                }
+                if root.locale-engaged || (root.pad && Focus.focused == 5302): Text { text: root.locale-hint; color: #d7dbe0; font-size: 13px; wrap: word-wrap; }
+                Text { text: root.runtime-label; color: #cbd0d6; font-size: 13px; }
+                if !root.pad: DesktopSelect { surface-background: Tokens.dialog-background;
+                    min-width: 0px; height: 44px; model: root.runtime-options;
+                    current-value: root.runtime-options.length > 0 ? root.runtime : "";
+                    enabled: !root.busy && !root.runtime-scanning;
+                    selected(value) => { root.runtime-selected(value); }
+                }
+                if root.pad: SelectControl {
+                    label: root.runtime-label; value: root.runtime; control-width: parent.width;
+                    enabled: !root.busy && !root.runtime-scanning; focus-id: 5305;
+                    keyboard-navigation: true; restore-keyboard-focus: !root.picker-visible && root.last-picker-opener == 5305;
+                    opened => { root.last-picker-opener = 5305; root.runtime-opened(); }
+                }
+                CheckField {
+                    label: root.cloud-saves-label; description: root.cloud-saves-detail;
+                    checked: root.cloud-saves-disabled; enabled: root.cloud-saves-enabled && !root.busy; as-switch: true; focus-id: 5306;
+                    toggled(value) => { root.edited("cloud-saves-disabled", value ? "true" : "false"); }
+                }
+                Rectangle { height: 0px; }
+                group := Rectangle {
+                    height: tools-body.preferred-height + 40px;
+                    border-width: 1px; border-color: #4b5058; border-radius: 5px; background: transparent;
+                    Rectangle { x: 16px; y: -9px; width: legend.preferred-width + 12px; height: 20px; background: Tokens.dialog-background;
+                        legend := Text { x: 6px; height: parent.height; text: root.tools.tools-tab; color: Tokens.text; font-size: 13px; font-weight: 650; }
+                    }
+                    tools-body := VerticalLayout {
+                        x: 16px; y: 24px; width: parent.width - 32px; height: self.preferred-height; spacing: 14px;
+                        CheckField { label: root.tools.dual-sense-label; description: root.tools.dual-sense-help; checked: root.tools.dual-sense; enabled: !root.busy; focus-id: 5310; toggled(value) => { root.edited("dual-sense", value ? "true" : "false"); } }
+                        CheckField { label: root.tools.dual-shock-label; description: root.tools.dual-shock-help; checked: root.tools.dual-shock; enabled: !root.busy; focus-id: 5311; toggled(value) => { root.edited("dual-shock-4", value ? "true" : "false"); } }
+                        CheckField { label: root.tools.mango-hud-label; checked: root.tools.mango-hud; enabled: !root.busy; focus-id: 5312; toggled(value) => { root.edited("mango-hud", value ? "true" : "false"); } }
+                        CheckField { label: root.tools.gamescope-label; checked: root.tools.gamescope; enabled: !root.busy; focus-id: 5313; toggled(value) => { root.edited("gamescope", value ? "true" : "false"); } }
+                        if root.tools.gamescope: VerticalLayout {
+                            spacing: 8px;
+                            Text { text: root.tools.gamescope-args-label; color: #cbd0d6; font-size: 13px; }
+                            TextField { text: root.tools.gamescope-args; enabled: !root.busy; focus-id: 5314; edited(value) => { root.edited("gamescope-args", value); } }
+                        }
+                        Text { text: root.tools.launch-options-label; color: #cbd0d6; font-size: 13px; }
+                        TextArea { text: root.tools.launch-options; placeholder: "PROTON_ENABLE_WAYLAND=1 gamemoderun %command% --launcher-skip"; box-height: 76px; box-max-height: 110px; enabled: !root.busy; focus-id: 5315; edited(value) => { root.edited("launch-options", value); } }
+                        Text { text: root.tools.launch-options-help; color: Tokens.muted; font-size: 12px; wrap: word-wrap; }
+                    }
+                }
+                if root.validation != "": Text { text: root.validation; color: Tokens.danger; font-size: 13px; wrap: word-wrap; }
+            }
+        }
+        HorizontalLayout {
+            x: 24px; y: parent.height - 68px; width: parent.width - 48px; height: 44px;
+            alignment: end; spacing: 12px;
+            SecondaryButton { label: root.cancel-label; focus-id: 5303; enabled: !root.busy; clicked => { root.cancelled(); } }
+            PrimaryButton { label: root.save-label; has-icon: true; icon: @image-url("../../assets/icons/check.svg"); focus-id: 5304; enabled: root.can-save && !root.busy; busy: root.busy; clicked => { root.saved(); } }
+        }
+    }
+}

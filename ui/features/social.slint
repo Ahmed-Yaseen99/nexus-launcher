@@ -1,0 +1,1128 @@
+import { PadScrollHook, PadScrollLayer } from "../primitives.slint";
+import { KeyboardTextInput } from "../primitives.slint";
+// Xbox Social (ui-inventory S-10). One component family used by the desktop
+// shelf (440 px right drawer, 180 ms slide) and by the full social page.
+// Composition follows XboxSocial.tsx: chrome (back / spacer / close), identity
+// gate, 60x60 tab strip with the 4px #00cc6a underline, then the tab content.
+// Every label is a real `social.*` catalog key; unsupported channels stay
+// honest notices.
+
+import { ScrollView } from "std-widgets.slint";
+import { Tokens } from "../tokens.slint";
+import { SecondaryButton, Ring, Kind, Focus, Spinner, DesktopSelect, SelectControl } from "../primitives.slint";
+import { Gamerpic, AccountAvatar, GameArt } from "../components.slint";
+import { SocialTab, PartyAction, SocialPerson, SocialConversation, SocialMessage, PartyMember, InviteRow, RuntimeInviteRow, RuntimePickerRow, ProfileGame, ProfileCount, MenuEntry } from "../models.slint";
+
+// `.social-tabs button`: 60x60, hover #484e58, selected underline 4px #00cc6a.
+export component SocialTabs inherits Rectangle {
+    in property <bool> own-profile: false;
+    in property <[SocialTab]> tabs;
+    // Icon textures per tab, in the same order as `tabs`.
+    in property <[image]> icons;
+    in property <string> label;
+    in property <image> own-avatar;
+    in property <bool> own-avatar-loaded;
+    in property <string> own-initial;
+    callback selected(string);
+
+    height: 66px;
+    background: Tokens.social-app;
+    HorizontalLayout {
+        x: (parent.width - self.preferred-width) / 2;
+        y: 6px;
+        height: 60px;
+        spacing: root.own-profile ? 8px : 16px;
+        for tab[i] in root.tabs : button := Rectangle {
+            width: 60px;
+            height: 60px;
+            border-radius: 4px;
+            background: tab-hit.has-hover ? Tokens.social-button : transparent;
+            Image {
+                x: 18px;
+                y: 18px;
+                width: 24px;
+                height: 24px;
+                source: tab.key == "party" ? @image-url("../../assets/icons/headphones.svg") : root.icons[i];
+                visible: tab.key != "profile";
+            }
+            Gamerpic {
+                visible: tab.key == "profile";
+                x: 18px;
+                y: 18px;
+                gamerpic-size: 24px;
+                picture: root.own-avatar;
+                loaded: root.own-avatar-loaded;
+                initial: root.own-initial;
+            }
+            Rectangle {
+                visible: tab.selected;
+                y: parent.height - 4px;
+                width: parent.width;
+                height: 4px;
+                border-radius: 4px;
+                background: Tokens.social-accent;
+            }
+            t-ring := Ring { id: tab.focus-id; radius: 4px; }
+            tab-hit := TouchArea { clicked => { Focus.request(tab.focus-id, Kind.Tab); root.selected(tab.key); } }
+        }
+    }
+}
+
+// One people row: 48px gamerpic with online dot, gamertag#suffix, presence, "…".
+export component PersonRow inherits Rectangle {
+    in property <SocialPerson> person;
+    in property <string> actions-label;
+    callback opened;
+    callback menu;
+    height: 72px;
+    background: row-hit.has-hover ? Tokens.social-hover : transparent;
+    border-radius: 4px;
+    Gamerpic {
+        x: 8px;
+        y: 12px;
+        picture: person.avatar;
+        loaded: person.avatar-loaded;
+        initial: person.gamertag;
+        online: person.online;
+    }
+    VerticalLayout {
+        x: 64px;
+        width: parent.width - 116px;
+        y: 14px;
+        spacing: 3px;
+        Text { text: person.gamertag + person.suffix; color: #ffffff; font-size: 14px; font-weight: 700; overflow: elide; }
+        Text { text: person.presence; color: Tokens.social-muted; font-size: 14px; overflow: elide; }
+        Text { visible: person.reason != ""; text: person.reason; color: Tokens.social-muted; font-size: 12px; overflow: elide; }
+    }
+    Rectangle {
+        x: parent.width - 44px;
+        y: 20px;
+        width: 32px;
+        height: 32px;
+        border-radius: 4px;
+        background: more-hit.has-hover ? Tokens.social-button : transparent;
+        Image { source: @image-url("../../assets/icons/ellipsis.svg"); x: 8px; y: 8px; width: 16px; height: 16px; }
+        m-ring := Ring { id: person.menu-id; radius: 4px; }
+        more-hit := TouchArea { x: 0px; y: 0px; width: parent.width; height: parent.height; clicked => { Focus.request(person.menu-id, Kind.Button); root.menu(); } }
+    }
+    p-ring := Ring { id: person.focus-id; radius: 4px; }
+    row-hit := TouchArea {
+        // A centered hit area would overlap the ellipsis at the right edge.
+        x: 0px; y: 0px;
+        width: parent.width - 44px; height: parent.height;
+        clicked => { Focus.request(person.focus-id, Kind.Card); root.opened(); }
+    }
+}
+
+export component InboxRow inherits Rectangle {
+    in property <SocialConversation> conversation;
+    callback opened;
+    height: 72px;
+    background: row-hit.has-hover ? Tokens.social-hover : transparent;
+    border-radius: 4px;
+    opacity: conversation.enabled ? 1.0 : 0.6;
+    Gamerpic { x: 8px; y: 12px; picture: conversation.avatar; loaded: conversation.avatar-loaded; initial: conversation.gamertag; }
+    VerticalLayout {
+        x: 64px;
+        width: parent.width - 96px;
+        height: self.preferred-height;
+        y: (parent.height - self.height) / 2;
+        spacing: 4px;
+        Text { text: conversation.gamertag; color: #ffffff; font-size: 14px; font-weight: 700; overflow: elide; }
+        Text { text: conversation.preview; color: Tokens.social-muted; font-size: 14px; overflow: elide; }
+    }
+    Rectangle {
+        visible: conversation.unread;
+        x: parent.width - 24px;
+        y: (parent.height - 8px) / 2;
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: Tokens.social-accent;
+    }
+    i-ring := Ring { id: conversation.focus-id; radius: 4px; }
+    row-hit := TouchArea { enabled: conversation.enabled; clicked => { Focus.request(conversation.focus-id, Kind.Card); root.opened(); } }
+}
+
+// Chat conversation: identity header, message log, compose with a 256 limit.
+component ChatInviteCard inherits Rectangle {
+    in property <RuntimeInviteRow> invite;
+    in property <string> join-label;
+    in property <string> start-game-hint;
+    callback join-game(string);
+    height: 100px;
+    background: Tokens.social-other-bubble;
+    border-radius: 12px;
+    Text { x: 16px; y: 10px; width: parent.width - 32px; text: root.invite.detail; color: Tokens.social-muted; font-size: 12px; overflow: elide; }
+    Text { x: 16px; y: 29px; width: parent.width - 32px; text: root.invite.title; color: #ffffff; font-size: 17px; font-weight: 650; overflow: elide; }
+    if root.invite.id != "": SecondaryButton { x: 16px; y: 55px; label: root.join-label; focus-id: root.invite.focus-id; enabled: root.invite.enabled;
+        clicked => { root.join-game(root.invite.id); } }
+    if root.invite.id == "": Text { x: 16px; y: 62px; width: parent.width - 32px; text: root.start-game-hint; color: Tokens.social-muted; font-size: 13px; overflow: elide; }
+}
+
+export component ChatView inherits Rectangle {
+    in property <string> heading;
+    in property <string> subtitle;
+    in property <image> avatar;
+    in property <bool> avatar-loaded;
+    in property <string> avatar-initial: root.heading;
+    in property <string> refresh-label;
+    in property <bool> pop-out-enabled;
+    in property <string> pop-out-label;
+    in property <bool> profile-enabled;
+    in property <string> profile-label;
+    callback open-profile;
+    in property <bool> send-permitted: true;
+    callback pop-out;
+    in property <string> empty-label;
+    in property <string> compose-placeholder;
+    in property <string> compose-value;
+    in property <string> send-label;
+    in property <int> typed: 0;
+    in property <int> limit: 256;
+    in property <bool> sending: false;
+    in property <bool> loading: false;
+    in property <string> problem;
+    in property <[SocialMessage]> messages;
+    in property <[RuntimeInviteRow]> game-invites;
+    in property <string> join-game-label;
+    in property <string> start-game-hint;
+    callback join-game(string);
+    callback refresh;
+    callback compose(string);
+    callback send;
+
+    private property <length> composer-height: min(140px, max(40px, input.preferred-height + 20px));
+    private property <string> last-message: root.messages.length > 0 ? root.messages[root.messages.length - 1].id : "";
+    private property <length> message-end: min(0px, messages-view.height - messages-view.content-height);
+    private property <int> scroll-frames: 2;
+    private property <length> previous-end: 0px;
+    changed last-message => { root.scroll-frames = 2; }
+    changed message-end => {
+        if messages-view.content-y <= root.previous-end + 8px { root.scroll-frames = 2; }
+        root.previous-end = root.message-end;
+    }
+    // Repeated rows and their wrapped text settle after the model changes.
+    Timer {
+        interval: 16ms;
+        running: root.scroll-frames > 0;
+        triggered => {
+            messages-view.content-y = root.message-end;
+            root.scroll-frames -= 1;
+        }
+    }
+    changed compose-value => { if input.text != root.compose-value { input.text = root.compose-value; } }
+    background: Tokens.social-surface;
+    Rectangle {
+        x: 0px; y: 0px; width: parent.width; height: 64px; background: transparent;
+        identity := Rectangle {
+            x: 8px; y: 8px; width: parent.width - (root.pop-out-enabled ? 104px : 64px); height: 48px;
+            border-radius: 5px;
+            accessible-role: button;
+            accessible-enabled: root.profile-enabled;
+            accessible-label: root.profile-label + ": " + root.heading;
+            accessible-action-default => { if root.profile-enabled { root.open-profile(); } }
+            background: root.profile-enabled && identity-hit.has-hover ? Tokens.secondary-hover : transparent;
+            Gamerpic { x: 8px; y: 4px; gamerpic-size: 40px; picture: root.avatar; loaded: root.avatar-loaded; initial: root.avatar-initial; }
+            VerticalLayout {
+                x: 60px; y: 4px; width: parent.width - 68px; height: self.preferred-height; spacing: 2px;
+                Text { text: root.heading; color: #ffffff; font-size: 16px; font-weight: 600; overflow: elide; }
+                Text { text: root.subtitle; color: Tokens.social-muted; font-size: 12px; overflow: elide; }
+            }
+            identity-hit := TouchArea { enabled: root.profile-enabled; clicked => { root.open-profile(); } }
+        }
+        if root.pop-out-enabled: Rectangle {
+            x: parent.width - 88px; y: 16px; width: 32px; height: 32px; border-radius: 16px;
+            background: pop-hit.has-hover ? Tokens.secondary-hover : Tokens.secondary-background;
+            accessible-role: button; accessible-label: root.pop-out-label;
+            Image { x: 7px; y: 7px; width: 18px; height: 18px; source: @image-url("../../assets/icons/external-link.svg"); }
+            Ring { id: 9452; radius: 16px; }
+            pop-hit := TouchArea { clicked => { Focus.request(9452, Kind.Button); root.pop-out(); } }
+        }
+        Rectangle { x: parent.width - 48px; y: 16px; width: 32px; height: 32px; border-radius: 16px; background: refresh-hit.has-hover ? Tokens.secondary-hover : Tokens.secondary-background;
+            if !root.loading: Image { x: 7px; y: 7px; width: 18px; height: 18px; source: @image-url("../../assets/icons/refresh-cw.svg"); }
+            if root.loading: Spinner { x: 7px; y: 7px; spinner-size: 18px; spinner-color: #ffffff; }
+            Ring { id: 9200; radius: 16px; enabled: !root.loading && !root.sending; }
+            refresh-hit := TouchArea { enabled: !root.loading && !root.sending; clicked => { Focus.request(9200, Kind.Button); root.refresh(); } }
+        }
+    }
+    if root.game-invites.length > 0: ChatInviteCard {
+        x: 16px; y: 70px; width: parent.width - 32px;
+        invite: root.game-invites[0]; join-label: root.join-game-label; start-game-hint: root.start-game-hint;
+        join-game(id) => { root.join-game(id); }
+    }
+    messages-view := ScrollView {
+        PadScrollHook { layer: PadScrollLayer.chat; advance(delta) => { messages-view.content-y = max(min(0px, messages-view.visible-height - messages-view.content-height), min(0px, messages-view.content-y - delta)); } }
+        x: 0px; y: root.game-invites.length > 0 ? 175px : 64px; width: parent.width; height: max(0px, parent.height - self.y - root.composer-height - 24px);
+        content-width: self.visible-width; content-height: message-stack.preferred-height + 48px;
+        message-stack := VerticalLayout {
+            x: 24px; y: 24px; width: messages-view.visible-width - 48px;
+            height: self.preferred-height; spacing: 16px;
+            for message in root.messages: Rectangle {
+                width: parent.width; height: bubble.height + (message.time != "" ? 22px : 0px); background: transparent;
+                bubble := Rectangle {
+                    x: message.mine ? parent.width - self.width : 0px; y: 0px;
+                    width: min(parent.width * 0.88, text-block.preferred-width + 32px); height: text-block.preferred-height + 24px;
+                    background: message.mine ? Tokens.social-own-bubble : Tokens.social-other-bubble; border-radius: 12px;
+                    text-block := Text { x: 16px; y: 12px; width: parent.width - 32px; height: self.preferred-height;
+                        text: message.text; color: message.filtered ? Tokens.social-muted : #ffffff; font-size: 16px; wrap: word-wrap;
+                    }
+                }
+                if message.time != "": Text {
+                    x: message.mine ? parent.width - self.width - 4px : 4px; y: bubble.height + 4px;
+                    width: min(parent.width - 8px, self.preferred-width); height: 16px;
+                    text: message.time; font-size: 12px; color: Tokens.social-muted; overflow: elide;
+                    horizontal-alignment: message.mine ? right : left;
+                }
+            }
+            for offer[i] in root.game-invites: Rectangle {
+                height: i > 0 ? 100px : 0px;
+                if i > 0: ChatInviteCard {
+                    width: parent.width; invite: offer; join-label: root.join-game-label; start-game-hint: root.start-game-hint;
+                    join-game(id) => { root.join-game(id); }
+                }
+            }
+            if root.messages.length == 0 && root.game-invites.length == 0 && root.empty-label != "": Text { text: root.empty-label; color: Tokens.social-muted; font-size: 14px; wrap: word-wrap; }
+            if root.problem != "": Text { text: root.problem; color: #f0a0a0; font-size: 13px; wrap: word-wrap; }
+        }
+    }
+    // The source textarea, counter and Send are separate flex items.
+    Rectangle {
+        x: 0px; y: parent.height - root.composer-height - 24px;
+        width: parent.width; height: root.composer-height + 24px; background: Tokens.social-surface;
+        Rectangle {
+            x: 16px; y: 12px; width: max(80px, parent.width - 144px); height: root.composer-height;
+            border-radius: 20px; background: Tokens.social-button; clip: true;
+            Ring {id:14200;radius:20px;enabled:root.send-permitted;}
+            input := KeyboardTextInput {
+                keyboard-id: 14200; keyboard-mode: 1;
+                x: 16px; y: 10px; width: parent.width - 32px; height: parent.height - 20px;
+                text: root.compose-value; single-line: false; wrap: word-wrap;
+                color: #ffffff; font-size: 16px; vertical-alignment: top;
+                edited => { root.compose(self.text); }
+                key-pressed(event) => {
+                    if event.text == Key.Return && !event.modifiers.shift && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
+                        if root.send-permitted && !root.sending && root.typed > 0 && root.typed <= root.limit { root.send(); }
+                        return accept;
+                    }
+                    reject
+                }
+            }
+            Text { x: 16px; y: 10px; width: parent.width - 32px; visible: input.text == "";
+                text: root.compose-placeholder; color: #ffffff; font-size: 16px; overflow: elide;
+            }
+        }
+        Text { x: parent.width - 122px; y: parent.height - 52px; width: 60px; height: 40px;
+            text: root.typed + " / " + root.limit; color: Tokens.social-muted; font-size: 12px; vertical-alignment: center; horizontal-alignment: center;
+        }
+        Rectangle {
+            x: parent.width - 56px; y: parent.height - 52px; width: 40px; height: 40px; border-radius: 20px;
+            background: send-hit.has-hover ? Tokens.social-hover : transparent;
+            opacity: (root.sending || (root.send-permitted && root.typed > 0 && root.typed <= root.limit)) ? 1 : 0.45;
+            if !root.sending: Image { x: 10px; y: 10px; width: 20px; height: 20px; source: @image-url("../../assets/icons/send.svg"); }
+            if root.sending: Spinner { x: 10px; y: 10px; spinner-size: 20px; spinner-color: #ffffff; }
+            Ring { id: 9931; radius: 20px; enabled: root.send-permitted && !root.sending && root.typed > 0 && root.typed <= root.limit; }
+            send-hit := TouchArea { enabled: root.send-permitted && !root.sending && root.typed > 0 && root.typed <= root.limit; clicked => { Focus.request(9931, Kind.Button); root.send(); } }
+        }
+    }
+}
+
+export component PartyPanel inherits Rectangle {
+    in property <string> status;
+    in property <string> detail;
+    in property <string> error;
+    in property <string> mic-label;
+    in property <string> leave-label;
+    in property <string> enable-label;
+
+    in property <string> members-title;
+    in property <string> empty-label;
+    in property <bool> connected: false;
+    in property <bool> mic-on: false;
+    in property <bool> audio-blocked: false;
+    in property <bool> busy: false;
+    in property <[PartyMember]> members;
+    in property <[InviteRow]> invitations;
+    in property <string> invitations-title;
+    callback toggle-mic;
+    callback leave;
+    callback enable-audio;
+    callback mute-member(string, bool);
+    callback invite(string);
+    callback join(string);
+
+    background: Tokens.social-surface;
+    VerticalLayout {
+        x: 24px;
+        width: parent.width - 48px;
+        y: 16px;
+        spacing: 20px;
+
+        HorizontalLayout {
+            spacing: 12px;
+            Image { source: @image-url("../../assets/icons/headphones.svg"); width: 32px; height: 32px; }
+            VerticalLayout {
+                spacing: 4px;
+                horizontal-stretch: 1.0;
+                Text { text: root.status; color: #ffffff; font-size: 20px; font-weight: 600; }
+                Text { visible: root.detail != ""; text: root.detail; color: Tokens.social-muted; font-size: 14px; wrap: word-wrap; }
+            }
+        }
+        Text { visible: root.error != ""; text: root.error; color: #f0a0a0; font-size: 13px; wrap: word-wrap; }
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: start;
+            Rectangle {
+                width: mic-text.preferred-width + 28px;
+                height: 40px;
+                border-radius: 4px;
+                background: mic-hit.has-hover ? Tokens.social-hover : Tokens.social-button;
+                mic-text := Text { x: 14px; y: 0px; height: parent.height; text: root.mic-label; color: #ffffff; font-size: 14px; vertical-alignment: center; }
+                mring := Ring { id: 9300; radius: 4px; }
+                mic-hit := TouchArea { enabled: !root.busy; clicked => { Focus.request(9300, Kind.Button); root.toggle-mic(); } }
+            }
+            Rectangle {
+                visible: root.audio-blocked;
+                width: enable-text.preferred-width + 28px;
+                height: 40px;
+                border-radius: 4px;
+                background: enable-hit.has-hover ? #00a85a : #008746;
+                enable-text := Text { x: 14px; y: 0px; height: parent.height; text: root.enable-label; color: #ffffff; font-size: 14px; vertical-alignment: center; }
+                ering := Ring { id: 9301; radius: 4px; }
+                enable-hit := TouchArea { clicked => { Focus.request(9301, Kind.Button); root.enable-audio(); } }
+            }
+            Rectangle {
+                visible: root.connected;
+                width: leave-text.preferred-width + 28px;
+                height: 40px;
+                border-radius: 4px;
+                background: leave-hit.has-hover ? Tokens.social-hover : Tokens.social-button;
+                leave-text := Text { x: 14px; y: 0px; height: parent.height; text: root.leave-label; color: #ffffff; font-size: 14px; vertical-alignment: center; }
+                lring := Ring { id: 9302; radius: 4px; }
+                leave-hit := TouchArea { enabled: !root.busy; clicked => { Focus.request(9302, Kind.Button); root.leave(); } }
+            }
+        }
+        Text { text: root.members-title; color: #ffffff; font-size: 20px; font-weight: 600; }
+        VerticalLayout {
+            spacing: 0px;
+            for member[i] in root.members : Rectangle {
+                height: 64px;
+                border-width: 0px;
+                Rectangle { y: parent.height - 1px; width: parent.width; height: 1px; background: Tokens.social-divider; }
+                Gamerpic { x: 0px; y: 8px; gamerpic-size: 40px; initial: member.gamertag; }
+                Text { x: 52px; y: 0px; width: parent.width - 130px; height: parent.height; text: member.gamertag; color: #ffffff; font-size: 14px; vertical-alignment: center; overflow: elide; }
+                Rectangle {
+                    visible: !member.is-self;
+                    x: parent.width - 76px;
+                    y: 20px;
+                    width: 76px;
+                    height: 28px;
+                    border-radius: 4px;
+                    background: mute-hit.has-hover ? Tokens.social-hover : Tokens.social-button;
+                    mute-text := Text { x: 0px; y: 0px; width: parent.width; height: parent.height; text: member.muted ? "Unmute" : "Mute"; color: #ffffff; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                    mur-ring := Ring { id: member.focus-id; radius: 4px; }
+                    mute-hit := TouchArea { clicked => { Focus.request(member.focus-id, Kind.Button); root.mute-member(member.xuid, !member.muted); } }
+                }
+            }
+            Text { visible: root.members.length == 0; text: root.empty-label; color: Tokens.social-muted; font-size: 14px; wrap: word-wrap; }
+        }
+        Text { visible: root.invitations.length > 0; text: root.invitations-title; color: #ffffff; font-size: 20px; font-weight: 600; }
+        VerticalLayout {
+            for invite[i] in root.invitations : Rectangle {
+                height: 56px;
+                Rectangle { y: parent.height - 1px; width: parent.width; height: 1px; background: Tokens.social-divider; }
+                Text { x: 0px; y: 0px; width: parent.width - 130px; height: parent.height; text: invite.detail; color: #ffffff; font-size: 14px; vertical-alignment: center; overflow: elide; }
+                Rectangle {
+                    x: parent.width - 110px;
+                    y: 12px;
+                    width: 110px;
+                    height: 32px;
+                    border-radius: 4px;
+                    background: invite-hit.has-hover ? Tokens.social-hover : Tokens.social-button;
+                    Text { x: 0px; y: 0px; width: parent.width; height: parent.height; text: invite.title; color: #ffffff; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
+                    iring := Ring { id: invite.focus-id; radius: 4px; }
+                    invite-hit := TouchArea { enabled: !invite.expired; clicked => { Focus.request(invite.focus-id, Kind.Button); root.join(invite.id); } }
+                }
+            }
+        }
+    }
+}
+
+// The whole social surface (`XboxSocial`). Hosted by the shelf drawer and the
+// social page; `overlay`-style docked chats are a later surface.
+export component SocialPanel inherits Rectangle {
+    in property <bool> profile-is-own: false;
+    in property <bool> choosing-chat: false;
+    callback profile-message;
+    in property <string> profile-message-label;
+    in property <string> profile-party-session;
+    in property <string> profile-party-label;
+    callback profile-prepare-party;
+    in property <bool> chat-pop-out-enabled;
+    in property <bool> profile-pop-out-enabled;
+    in property <bool> full-profile-enabled;
+    in property <string> full-profile-label;
+    callback open-full-profile;
+    in property <string> pop-out-chat-label;
+    callback pop-out-profile;
+    callback pop-out-conversation;
+    in property <[MenuEntry]> relationship-actions;
+    in property <string> relationship-status;
+    in property <string> relationship-confirm;
+    in property <string> relationship-confirm-label;
+    in property <string> relationship-confirm-detail;
+    in property <string> relationship-cancel-label;
+    in property <string> relationship-refresh-label;
+    in property <bool> relationship-can-refresh;
+    in property <bool> relationship-message-allowed: true;
+    callback relationship-action(string);
+    callback relationship-approved;
+    callback relationship-cancelled;
+    callback relationship-refreshed;
+    private property <bool> own-profile: root.active-tab == "profile" && root.profile-is-own;
+    in property <bool> in-detail: false;
+    in property <string> detail-title;
+    in property <string> close-label;
+    in property <string> back-label;
+    in property <string> notices;
+    in property <bool> signed-in: false;
+    in property <string> sign-in-notice;
+    in property <string> people-title;
+    in property <bool> people-list-enabled;
+    in property <string> people-list-label;
+    in property <string> people-list-choice;
+    in property <[string]> people-list-options;
+    in property <bool> people-pad;
+    callback choose-people-list(string);
+    in property <string> people-list-empty;
+    in property <string> people-list-status;
+    in property <bool> people-list-busy;
+    in property <bool> people-list-retry;
+    in property <string> people-list-retry-label;
+    callback select-people-list;
+    callback retry-people-list;
+    in property <string> chats-title;
+    in property <string> refresh-label;
+    in property <string> new-chat-label;
+    in property <string> search-placeholder;
+    in property <string> search-value;
+    in property <string> profile-name;
+    in property <bool> expanded-profile;
+    in property <string> profile-games-label;
+    in property <string> profile-score;
+    in property <string> profile-bio;
+    in property <string> profile-location;
+    in property <[ProfileCount]> profile-counts;
+    in property <string> profile-about;
+    in property <string> profile-status;
+    in property <string> profile-games-status;
+    in property <string> profile-retry-label;
+    in property <bool> profile-failed;
+    in property <bool> profile-games-failed;
+    callback profile-retry(string);
+    in property <image> profile-avatar;
+    in property <bool> profile-avatar-loaded;
+    in property <[ProfileGame]> profile-games;
+    in property <string> search-label;
+    in property <string> people-count;
+    in property <string> empty-label;
+    in property <string> loading-label;
+    in property <string> problem;
+    in property <bool> loading: false;
+    in property <bool> busy: false;
+    in property <string> active-tab;
+    in property <[SocialTab]> tabs;
+    in property <[image]> icons;
+    in property <[SocialPerson]> people;
+    in property <[RuntimeInviteRow]> incoming-invites;
+    in property <string> invite-title;
+    in property <string> invite-accept;
+    in property <string> invite-failure;
+    callback accept-invite(string);
+    in property <bool> runtime-pad;
+    in property <[RuntimePickerRow]> outgoing-invites;
+    in property <[string]> runtime-recipients;
+    in property <string> runtime-cancel;
+    in property <string> runtime-error;
+    callback recipient-open(string);
+    callback recipient-stage(string, string);
+    callback invite-send(string);
+    callback invite-cancel(string);
+    in property <[SocialConversation]> inbox;
+    in property <image> own-avatar;
+    in property <bool> own-avatar-loaded;
+    in property <string> own-initial;
+    // Chat view.
+    in property <string> chat-heading;
+    in property <image> chat-avatar;
+    in property <bool> chat-avatar-loaded;
+    in property <string> chat-subtitle;
+    in property <string> chat-empty;
+    in property <string> chat-compose-hint;
+    in property <string> chat-draft;
+    in property <string> chat-send-label;
+    in property <int> chat-typed: 0;
+    in property <bool> chat-sending: false;
+    in property <string> chat-problem;
+    in property <[SocialMessage]> messages;
+    in property <[RuntimeInviteRow]> chat-game-invites;
+    in property <string> chat-join-game-label;
+    in property <string> chat-start-game-hint;
+    callback chat-join-game(string);
+    // Read-only Party overview, independent of the media owner.
+    in property <string> party-status;
+    in property <string> party-invitations-title;
+    in property <[string]> party-invitations;
+    in property <string> party-active-summary;
+    in property <string> party-invite-summary;
+    in property <string> party-voice-note;
+    in property <string> party-refresh-label;
+    in property <bool> party-refresh-ready;
+    in property <[PartyAction]> party-actions;
+    in property <string> party-members-title;
+    in property <string> party-error;
+    in property <bool> party-recipient-open;
+    in property <bool> party-recipient-can-choose;
+    in property <bool> party-recipient-can-send;
+    in property <[string]> party-recipient-names;
+    in property <[string]> party-recipient-keys;
+    in property <string> party-recipient-key;
+    in property <string> party-recipient-label;
+    in property <int> party-recipient-index;
+    in property <string> party-recipient-title;
+    in property <string> party-recipient-send;
+    in property <string> party-recipient-status;
+    callback choose-party-recipient(string);
+    callback open-party-recipient-picker;
+    callback send-party-recipient(string);
+    callback party-action(string);
+    callback party-refresh;
+
+    callback closed;
+    callback back;
+    callback refresh;
+    callback tab-selected(string);
+    callback search-edited(string);
+    callback search-submitted;
+    callback person-opened(string);
+    callback person-menu(string);
+    callback conversation-opened(string);
+    callback chat-refresh;
+    callback chat-compose(string);
+    callback chat-send;
+    callback new-chat;
+
+    background: Tokens.social-app;
+    clip: true;
+
+    // Chrome: 64px with back (detail) / spacer / close.
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: 64px;
+        background: Tokens.social-app;
+        HorizontalLayout {
+            x: 16px;
+            width: parent.width - 32px;
+            height: 64px;
+            spacing: 8px;
+            Rectangle {
+                visible: root.in-detail;
+                y: (parent.height - self.height) / 2;
+                width: 44px;
+                height: 44px;
+                border-radius: Tokens.control-radius;
+                background: back-hit.has-hover ? Tokens.secondary-hover : Tokens.secondary-background;
+                accessible-role: button; accessible-label: root.back-label;
+                Image { x: 13px; y: 13px; width: 18px; height: 18px; source: @image-url("../../assets/icons/arrow-left.svg"); }
+                b-ring := Ring { id: 9400; radius: Tokens.control-radius; }
+                back-hit := TouchArea { clicked => { Focus.request(9400, Kind.Button); root.back(); } }
+            }
+            Rectangle { horizontal-stretch: 1.0; }
+            if root.full-profile-enabled: Rectangle {
+                width: 44px; height: 44px;
+                border-radius: Tokens.control-radius;
+                accessible-role: button; accessible-label: root.full-profile-label;
+                accessible-action-default => { root.open-full-profile(); }
+                background: full-hit.has-hover ? Tokens.secondary-hover : Tokens.secondary-background;
+                Image { x: 13px; y: 13px; width: 18px; height: 18px; source: @image-url("../../assets/icons/external-link.svg"); }
+                Ring { id: 9448; radius: Tokens.control-radius; }
+                full-hit := TouchArea { clicked => { Focus.request(9448, Kind.Button); root.open-full-profile(); } }
+            }
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                width: 44px;
+                height: 44px;
+                border-radius: Tokens.control-radius;
+                background: close-hit.has-hover ? Tokens.secondary-hover : Tokens.secondary-background;
+                Image { source: @image-url("../../assets/icons/x.svg"); x: 13px; y: 13px; width: 18px; height: 18px; }
+                c-ring := Ring { id: 9401; radius: Tokens.control-radius; }
+                close-hit := TouchArea { clicked => { Focus.request(9401, Kind.Button); root.closed(); } }
+            }
+        }
+    }
+    // Identity gate.
+    Rectangle {
+        visible: !root.signed-in;
+        x: 24px;
+        y: 72px;
+        width: parent.width - 48px;
+        height: 60px;
+        background: #292d32;
+        border-width: 1px;
+        border-color: Tokens.social-divider;
+        border-radius: 4px;
+        Text { x: 12px; y: 0px; width: parent.width - 24px; height: parent.height; text: root.sign-in-notice; color: Tokens.social-muted; font-size: 14px; vertical-alignment: center; wrap: word-wrap; }
+    }
+    // Tabs.
+    SocialTabs {
+        visible: !root.expanded-profile && (!root.in-detail || root.own-profile);
+        own-profile: root.own-profile;
+        x: 0px;
+        y: root.signed-in ? 64px : 140px;
+        width: parent.width;
+        tabs: root.tabs;
+        icons: root.icons;
+        label: root.people-title;
+        own-avatar: root.own-avatar;
+        own-avatar-loaded: root.own-avatar-loaded;
+        own-initial: root.own-initial;
+        selected(key) => { root.tab-selected(key); }
+    }
+
+    content := Rectangle {
+        y: (root.signed-in ? 64px : 140px) + (!root.expanded-profile && (!root.in-detail || root.own-profile) ? 66px : 0px);
+        width: parent.width;
+        height: parent.height - self.y;
+        background: Tokens.social-surface;
+        clip: true;
+
+        // People tab.
+        Rectangle {
+            visible: root.active-tab == "friends" && (!root.in-detail || root.choosing-chat);
+            height: parent.height;
+            width: parent.width;
+            background: transparent;
+            HorizontalLayout {
+                x: 24px;
+                y: 16px;
+                width: parent.width - 48px;
+                height: 32px;
+                spacing: 8px;
+                alignment: space-between;
+                Text { text: root.people-title; color: #ffffff; font-size: 20px; font-weight: 600; vertical-alignment: center; }
+                // Friends refresh on open/tab selection and the existing20s poll.
+                // Keep the header stable; no redundant manual refresh action.
+            }
+            if root.people-list-enabled && !root.people-pad: DesktopSelect {
+                x:24px; y:60px; width:parent.width - 48px; height:40px;
+                surface-background: Tokens.social-surface;
+                model: root.people-list-options; current-value: root.people-list-choice;
+                selected(value) => { root.choose-people-list(value); }
+                Ring { id: 9450; }
+            }
+            Rectangle {
+                x: 24px;
+                y: root.people-list-enabled && !root.people-pad ? 112px : 60px;
+                width: parent.width - 48px;
+                height: 40px;
+                border-radius: 24px;
+                background: Tokens.social-button;
+                Image { source: @image-url("../../assets/icons/search.svg"); x: 16px; y: 11px; width: 18px; height: 18px; }
+                Ring {id:14201;radius:24px;enabled:!root.busy;}
+                s-input := KeyboardTextInput {
+                    keyboard-id: 14201; enabled: !root.busy;
+                    x: 44px;
+                    width: parent.width - 60px;
+                    height: parent.height;
+                    text: root.search-value;
+                    single-line: true;
+                    color: #ffffff;
+                    font-size: 14px;
+                    vertical-alignment: center;
+                    edited => { root.search-edited(self.text); }
+                    accepted => { root.search-submitted(); }
+                }
+                Text {
+                    x: 44px;
+                    width: parent.width - 60px;
+                    height: parent.height;
+                    visible: s-input.text == "";
+                    text: root.search-placeholder;
+                    color: #ffffff;
+                    font-size: 14px;
+                    vertical-alignment: center;
+                }
+            }
+            HorizontalLayout {
+                x: 24px;
+                y: root.people-list-enabled && !root.people-pad ? 158px : 112px;
+                width: parent.width - 48px;
+                height: 32px;
+                spacing: 8px;
+                alignment: start;
+                if root.people-list-enabled && root.people-pad: SecondaryButton {
+                    label: root.people-list-label; focus-id: 9450; control-height: 32px; label-size: 13px;
+                    has-icon: true; icon: @image-url("../../assets/icons/chevron-down.svg");
+                    clicked => { root.select-people-list(); }
+                }
+                if root.people-list-enabled && !root.people-pad: Text { text: root.people-list-label; color: Tokens.text; font-size: 14px; vertical-alignment: center; }
+                Text { text: root.people-list-busy ? "" : root.people-count; color: Tokens.social-muted; font-size: 14px; vertical-alignment: center; }
+                if (root.people-list-empty != "" ? root.people-list-busy : root.loading): Rectangle {
+                    width: 18px; height: parent.height;
+                    Spinner { y: (parent.height - self.height) / 2; spinner-size: 18px; }
+                }
+            }
+            list-people-rows := ScrollView {
+                PadScrollHook { layer: PadScrollLayer.people; enabled: root.active-tab == "friends" && (!root.in-detail || root.choosing-chat); advance(delta) => { list-people-rows.content-y = max(min(0px, list-people-rows.visible-height - list-people-rows.content-height), min(0px, list-people-rows.content-y - delta)); } }
+                y: root.people-list-enabled && !root.people-pad ? 194px : 150px;
+                width: parent.width;
+                height: parent.height - self.y;
+                content-width: self.visible-width; content-height: people-rows.preferred-height + 16px;
+                people-rows := VerticalLayout {
+                    x: 16px;
+                    width: list-people-rows.visible-width - 32px;
+                    height: self.preferred-height;
+                    spacing: 0px;
+                    if root.signed-in && !root.in-detail && (root.incoming-invites.length > 0 || root.invite-failure != "" || root.outgoing-invites.length > 0 || root.runtime-error != ""): VerticalLayout {
+                        padding: 8px;
+                        spacing: 8px;
+                        Text { text: root.invite-title; color: #ffffff; font-size: 14px; font-weight: 700; }
+                        for invite in root.incoming-invites: Rectangle {
+                            min-height: 60px;
+                            background: Tokens.social-button;
+                            border-radius: Tokens.control-radius;
+                            HorizontalLayout {
+                                padding: 8px;
+                                spacing: 8px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text { text: invite.title; color: #ffffff; font-size: 14px; font-weight: 700; overflow: elide; }
+                                    Text { text: invite.detail; color: Tokens.social-muted; font-size: 13px; overflow: elide; }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    SecondaryButton {
+                                        label: root.invite-accept;
+                                        focus-id: invite.focus-id;
+                                        enabled: invite.enabled;
+                                        accessible-role: button;
+                                        accessible-label: root.invite-accept;
+                                        accessible-action-default => { if (invite.enabled) { root.accept-invite(invite.id); } }
+                                        control-height: 36px;
+                                        label-size: 13px;
+                                        clicked => { root.accept-invite(invite.id); }
+                                    }
+                                }
+                            }
+                        }
+                        for request in root.outgoing-invites: Rectangle {
+                            background: Tokens.social-button;
+                            border-radius: Tokens.control-radius;
+                            min-height: request-card.preferred-height;
+                            request-card := VerticalLayout {
+                                padding: 8px;
+                                spacing: 6px;
+                                Text { text: request.title; color: #ffffff; font-size: 14px; font-weight: 700; overflow: elide; }
+                                Text { text: request.phase; color: Tokens.social-muted; font-size: 13px; wrap: word-wrap; }
+                                if request.choosing && !root.runtime-pad: DesktopSelect {
+                                    current-value: request.recipient; model: root.runtime-recipients;
+                                    enabled: request.can-choose; surface-background: Tokens.social-button;
+                                    selected(value) => { root.recipient-stage(request.id, value); }
+                                }
+                                if request.choosing && root.runtime-pad: SelectControl {
+                                    control-width: parent.width - 16px; value: request.recipient; enabled: request.can-choose;
+                                    focus-id: request.select-id;
+                                    opened => { root.recipient-open(request.id); }
+                                }
+                                if request.choosing: HorizontalLayout {
+                                    spacing: 8px;
+                                    SecondaryButton {
+                                        wide: true; label: request.send-label; focus-id: request.send-id;
+                                        control-height: 34px; label-size: 13px; enabled: request.can-send;
+                                        clicked => { root.invite-send(request.id); }
+                                    }
+                                    SecondaryButton {
+                                        label: root.runtime-cancel; focus-id: request.cancel-id;
+                                        control-height: 34px; label-size: 13px; enabled: request.enabled;
+                                        clicked => { root.invite-cancel(request.id); }
+                                    }
+                                }
+                            }
+                        }
+                        if root.runtime-error != "": Text {
+                            text: root.runtime-error; color: Tokens.social-muted; font-size: 13px; wrap: word-wrap;
+                        }
+                        if root.invite-failure != "": Text {
+                            text: root.invite-failure; color: Tokens.social-muted; font-size: 13px; wrap: word-wrap;
+                        }
+                    }
+                    for person[i] in root.people : PersonRow {
+                        person: person;
+                        actions-label: root.people-title;
+                        opened => { root.person-opened(person.xuid); }
+                        menu => { root.person-menu(person.xuid); }
+                    }
+                    if root.people-list-status != "": Text {
+                        text: root.people-list-status; color: Tokens.social-muted; font-size: 14px; wrap: word-wrap;
+                    }
+                    if root.people-list-retry: SecondaryButton {
+                        label: root.people-list-retry-label; focus-id: 9451; control-height: 32px;
+                        clicked => { root.retry-people-list(); }
+                    }
+                    Text {
+                        visible: root.people.length == 0 && !root.people-list-busy && root.people-list-status == "";
+                        text: root.people-list-empty != "" ? root.people-list-empty : root.problem != "" ? root.problem : root.empty-label;
+                        color: Tokens.social-muted; font-size: 14px; wrap: word-wrap;
+                    }
+                }
+            }
+        }
+
+        // Chats tab.
+        Rectangle {
+            visible: root.active-tab == "chats" && !root.in-detail;
+            height: parent.height;
+            width: parent.width;
+            background: transparent;
+            HorizontalLayout {
+                x: 24px;
+                y: 16px;
+                width: parent.width - 48px;
+                height: 44px;
+                spacing: 8px;
+                alignment: space-between;
+                Text { text: root.chats-title; color: #ffffff; font-size: 20px; font-weight: 600; vertical-alignment: center; }
+                Rectangle {
+                    width: 44px;
+                    height: 44px;
+                    border-radius: Tokens.control-radius;
+                    background: new-hit.has-hover ? Tokens.social-hover : Tokens.social-button;
+                    Image { source: @image-url("../../assets/icons/plus.svg"); x: 13px; y: 13px; width: 18px; height: 18px; }
+                    nring := Ring { id: 9411; radius: Tokens.control-radius; }
+                    new-hit := TouchArea { clicked => { Focus.request(9411, Kind.Button); root.new-chat(); } }
+                }
+            }
+            list-inbox-rows := ScrollView {
+                PadScrollHook { layer: PadScrollLayer.inbox; enabled: root.active-tab == "chats" && !root.in-detail; advance(delta) => { list-inbox-rows.content-y = max(min(0px, list-inbox-rows.visible-height - list-inbox-rows.content-height), min(0px, list-inbox-rows.content-y - delta)); } }
+                y: 72px;
+                width: parent.width;
+                height: parent.height - 56px;
+                content-width: self.visible-width; content-height: inbox-rows.preferred-height + 16px;
+                inbox-rows := VerticalLayout {
+                    x: 16px;
+                    width: list-inbox-rows.visible-width - 32px;
+                    height: self.preferred-height;
+                    spacing: 0px;
+                    for row[i] in root.inbox : InboxRow {
+                        conversation: row;
+                        opened => { root.conversation-opened(row.id); }
+                    }
+                    Text { visible: root.inbox.length == 0; text: root.problem != "" ? root.problem : root.empty-label; color: Tokens.social-muted; font-size: 14px; wrap: word-wrap; }
+                }
+            }
+        }
+
+        // Chat conversation (also the pop-out surface content).
+        if root.active-tab == "chats" && root.in-detail: ChatView {
+            width: parent.width;
+            height: parent.height;
+            heading: root.chat-heading;
+            subtitle: root.chat-subtitle;
+            avatar: root.chat-avatar;
+            avatar-loaded: root.chat-avatar-loaded;
+            refresh-label: root.refresh-label;
+            empty-label: root.chat-empty;
+            compose-placeholder: root.chat-compose-hint;
+            compose-value: root.chat-draft;
+            send-label: root.chat-send-label;
+            typed: root.chat-typed;
+            sending: root.chat-sending;
+            loading: root.loading;
+            problem: root.chat-problem;
+            messages: root.messages;
+            game-invites: root.chat-game-invites;
+            join-game-label: root.chat-join-game-label;
+            start-game-hint: root.chat-start-game-hint;
+            join-game(id) => { root.chat-join-game(id); }
+            pop-out-enabled: root.chat-pop-out-enabled;
+            pop-out-label: root.pop-out-chat-label;
+            pop-out => { root.pop-out-conversation(); }
+            refresh => { root.chat-refresh(); }
+            compose(text) => { root.chat-compose(text); }
+            send => { root.chat-send(); }
+        }
+
+        if root.active-tab == "profile": pad-profile := ScrollView {
+            PadScrollHook { layer: PadScrollLayer.profile; advance(delta) => { pad-profile.content-y = max(min(0px, pad-profile.visible-height - pad-profile.content-height), min(0px, pad-profile.content-y - delta)); } }
+            width: parent.width; height: parent.height;
+            content-width: self.visible-width; content-height: profile-body.preferred-height;
+            profile-body := VerticalLayout {
+                x: root.expanded-profile ? (parent.width - self.width) / 2 : 0px;
+                width: root.expanded-profile ? min(940px, parent.width) : parent.width;
+                height: self.preferred-height;
+                padding: 24px; spacing: 16px;
+                if root.expanded-profile: Rectangle {
+                    height: 162px;
+                    AccountAvatar { x: 0px; y: 8px; avatar-size: 128px; picture: root.profile-avatar; loaded: root.profile-avatar-loaded; }
+                    Text { x: 150px; y: 39px; width: parent.width - 150px; text: root.profile-name; color: Tokens.text; font-size: 31px; font-weight: 650; overflow: elide; }
+                    Text { x: 150px; y: 88px; width: parent.width - 150px; text: root.profile-score; color: Tokens.social-muted; font-size: 15px; overflow: elide; }
+                }
+                if !root.expanded-profile: Rectangle {
+                    height: max(224px, profile-name.y + profile-name.preferred-height + 40px); background: transparent;
+                    AccountAvatar { x: (parent.width - 128px) / 2; y: 0px; avatar-size: 128px; picture: root.profile-avatar; loaded: root.profile-avatar-loaded; }
+                    profile-name := Text { x: 0px; width: parent.width; y: 144px; text: root.profile-name; color: #ffffff; font-size: 22px; font-weight: 600; wrap: word-wrap; horizontal-alignment: center; }
+                    Text { x: 0px; width: parent.width; y: profile-name.y + profile-name.preferred-height + 8px; text: root.profile-score; color: Tokens.social-muted; font-size: 14px; overflow: elide; horizontal-alignment: center; }
+                }
+                if !root.profile-is-own && root.relationship-message-allowed: Rectangle {
+                    height: 44px; background: message-profile-hit.has-hover ? Tokens.secondary-hover : Tokens.secondary-background; border-radius: Tokens.control-radius;
+                    Image { x: 10px; y: 12px; width: 16px; height: 16px; source: @image-url("../../assets/icons/message-circle.svg"); }
+                    Text { x: 34px; width: parent.width - 44px; height: parent.height; text: root.profile-message-label; color: #ffffff; font-size: 13px; vertical-alignment: center; }
+                    Ring { id: 9420; radius: 4px; }
+                    message-profile-hit := TouchArea { clicked => { Focus.request(9420, Kind.Button); root.profile-message(); } }
+                }
+                if !root.profile-is-own && root.profile-pop-out-enabled && root.relationship-message-allowed: SecondaryButton {
+                    label: root.pop-out-chat-label; has-icon: true; icon: @image-url("../../assets/icons/external-link.svg");
+                    focus-id: 9453; control-height: 40px; label-size: 13px;
+                    clicked => { root.pop-out-profile(); }
+                }
+                if !root.profile-is-own && root.profile-party-session != "": SecondaryButton {
+                    label: root.profile-party-label; has-icon: true; icon: @image-url("../../assets/icons/headphones.svg");
+                    focus-id: 9456; control-height: 40px; label-size: 13px; wide: true;
+                    clicked => { root.profile-prepare-party(); }
+                }
+                if !root.profile-is-own && (root.relationship-actions.length > 0 || root.relationship-status != "" || root.relationship-confirm != ""): VerticalLayout {
+                    spacing: 7px;
+                    if root.relationship-status != "": Text {
+                        text: root.relationship-status; color: Tokens.social-muted; font-size: 13px; wrap: word-wrap;
+                    }
+                    for action in root.relationship-actions: SecondaryButton {
+                        label: action.label; focus-id: action.focus-id; enabled: action.enabled; wide: true;
+                        control-height: 38px; label-size: 13px;
+                        danger: action.key == "block" || action.key == "remove-friend";
+                        clicked => { root.relationship-action(action.key); }
+                    }
+                    if root.relationship-confirm != "": VerticalLayout {
+                        spacing: 8px;
+                        Text { text: root.relationship-confirm-detail; color: Tokens.text; font-size: 14px; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            SecondaryButton { label: root.relationship-cancel-label; focus-id: 9442; control-height: 38px; clicked => { root.relationship-cancelled(); } }
+                            SecondaryButton { label: root.relationship-confirm-label; focus-id: 9441; danger: true; control-height: 38px; clicked => { root.relationship-approved(); } }
+                        }
+                    }
+                    if root.relationship-can-refresh: SecondaryButton {
+                        label: root.relationship-refresh-label; focus-id: 9440; control-height: 34px; label-size: 12px;
+                        clicked => { root.relationship-refreshed(); }
+                    }
+                }
+                if root.profile-bio != "" || root.profile-location != "": VerticalLayout {
+                    spacing: 5px;
+                    Text { text: root.profile-about; color: Tokens.text; font-size: 17px; font-weight: 600; }
+                    if root.profile-bio != "": Text { text: root.profile-bio; color: Tokens.text; font-size: 14px; wrap: word-wrap; }
+                    if root.profile-location != "": Text { text: root.profile-location; color: Tokens.social-muted; font-size: 13px; wrap: word-wrap; }
+                }
+                if root.profile-counts.length > 0: HorizontalLayout {
+                    spacing: 24px; alignment: start;
+                    for fact in root.profile-counts: VerticalLayout {
+                        spacing: 2px;
+                        Text { text: fact.value; color: Tokens.text; font-size: 17px; font-weight: 650; }
+                        Text { text: fact.label; color: Tokens.social-muted; font-size: 13px; }
+                    }
+                }
+                if root.profile-status != "": Text { text: root.profile-status; color: Tokens.social-muted; font-size: 13px; wrap: word-wrap; }
+                if root.profile-failed: SecondaryButton { label: root.profile-retry-label; focus-id: 9446; control-height: 34px; clicked => { root.profile-retry("details"); } }
+                if root.expanded-profile || root.profile-is-own: Rectangle { height: 1px; background: Tokens.social-divider; }
+                if root.expanded-profile || root.profile-is-own: Text { text: root.profile-games-label; color: Tokens.text; font-size: 18px; }
+                for game in root.profile-games: Rectangle {
+                    height: max(78px, game-copy.preferred-height) + 10px; background: transparent;
+                    GameArt { x: 0px; y: 0px; width: 58px; height: 78px; source: game.art; loaded: game.loaded; }
+                    game-copy := VerticalLayout {
+                        x: 72px; y: 0px; width: parent.width - 72px; height: self.preferred-height; spacing: 4px;
+                        Text { text: game.title; color: Tokens.text; font-size: 15px; font-weight: 650; wrap: word-wrap; }
+                        if game.detail != "": Text { text: game.detail; color: Tokens.social-muted; font-size: 12px; wrap: word-wrap; }
+                    }
+                    Rectangle { x: 0px; y: parent.height - 1px; width: parent.width; height: 1px; background: Tokens.social-divider; }
+                }
+                if (root.expanded-profile || root.profile-is-own) && root.profile-games-status != "": Text { text: root.profile-games-status; color: Tokens.social-muted; font-size: 13px; wrap: word-wrap; }
+                if (root.expanded-profile || root.profile-is-own) && root.profile-games-failed: SecondaryButton { label: root.profile-retry-label; focus-id: 9447; control-height: 34px; clicked => { root.profile-retry("history"); } }
+            }
+        }
+
+        if root.active-tab == "party" && root.signed-in: pad-party := ScrollView {
+            PadScrollHook { layer: PadScrollLayer.party; advance(delta) => { pad-party.content-y = max(min(0px, pad-party.visible-height - pad-party.content-height), min(0px, pad-party.content-y - delta)); } }
+            width: parent.width;
+            height: parent.height;
+            content-width: self.visible-width;
+            content-height: party-layout.preferred-height;
+            party-layout := VerticalLayout {
+                x: 0px; width: parent.width;
+                height: self.preferred-height;
+                padding: 24px;
+                spacing: 12px;
+                Text { text: root.party-status; color: Tokens.text; font-size: 20px; font-weight: 600; }
+                Text { text: root.party-active-summary; color: Tokens.text; font-size: 14px; wrap: word-wrap; }
+                Text { text: root.party-voice-note; color: Tokens.social-muted; font-size: 13px; wrap: word-wrap; }
+                if root.party-error != "": Text { text: root.party-error; color: Tokens.danger; font-size: 14px; wrap: word-wrap; }
+                for action[i] in root.party-actions: VerticalLayout {
+                    spacing: 8px;
+                    if action.member-name == "": SecondaryButton {
+                        label: action.label; focus-id: action.focus-id; enabled: action.enabled;
+                        control-height: 36px; wide: true;
+                        clicked => { root.party-action(action.key); }
+                    }
+                    if action.member-name != "" && (i == 0 || root.party-actions[i - 1].member-name == ""): Text { text: root.party-members-title; color: Tokens.text; font-size: 18px; font-weight: 600; }
+                    if action.member-name != "": HorizontalLayout {
+                        min-height: 42px; spacing: 10px;
+                        VerticalLayout {
+                            spacing: 2px; alignment: center; horizontal-stretch: 1;
+                            Text { text: action.member-name; color: Tokens.text; font-size: 14px; font-weight: 600; overflow: elide; }
+                            Text { text: action.member-detail; color: Tokens.social-muted; font-size: 12px; wrap: word-wrap; }
+                        }
+                        if action.key != "": SecondaryButton {
+                            label: action.label; focus-id: action.focus-id; enabled: action.enabled; control-height: 34px;
+                            accessible-role: button; accessible-label: action.label + ": " + action.member-name;
+                            clicked => { root.party-action(action.key); }
+                        }
+                    }
+                }
+                SecondaryButton {
+                    label: root.party-refresh-label;
+                    focus-id: 9454;
+                    control-height: 36px;
+                    enabled: root.party-refresh-ready;
+                    clicked => { root.party-refresh(); }
+                }
+                Rectangle { height: 1px; background: Tokens.social-divider; }
+                if root.party-recipient-open: VerticalLayout {
+                    spacing: 8px;
+                    Text { text: root.party-recipient-title; color: Tokens.text; font-size: 16px; font-weight: 600; wrap: word-wrap; }
+                    if root.party-recipient-status != "": Text { text: root.party-recipient-status; color: Tokens.social-muted; font-size: 13px; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        if !root.people-pad: DesktopSelect {
+                            model: root.party-recipient-names; current-value: root.party-recipient-label; current-index: root.party-recipient-index;
+                            surface-background: Tokens.social-surface; enabled: root.party-recipient-can-choose;
+                            selected(value) => { if self.current-index > 0 && self.current-index < root.party-recipient-keys.length { root.choose-party-recipient(root.party-recipient-keys[self.current-index]); } }
+                            Ring { id: 9463; enabled: root.party-recipient-can-choose; }
+                        }
+                        if root.people-pad: SecondaryButton {
+                            label: root.party-recipient-label; enabled: root.party-recipient-can-choose; focus-id: 9463; wide: true;
+                            clicked => { root.open-party-recipient-picker(); }
+                        }
+                        SecondaryButton {
+                            label: root.party-recipient-send; enabled: root.party-recipient-can-send; focus-id: 9464;
+                            clicked => { root.send-party-recipient(root.party-recipient-key); }
+                        }
+                    }
+                }
+                Text { text: root.party-invitations-title; color: Tokens.text; font-size: 18px; font-weight: 600; }
+                if root.party-invite-summary != "": Text { text: root.party-invite-summary; color: Tokens.social-muted; font-size: 14px; wrap: word-wrap; }
+                for inviter in root.party-invitations: Text { text: inviter; color: Tokens.text; font-size: 14px; wrap: word-wrap; }
+            }
+        }
+    }
+}

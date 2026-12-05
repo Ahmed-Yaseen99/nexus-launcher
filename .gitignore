@@ -1,12 +1,16 @@
 # Build output and private local development state
 /target/
-/launcher/task/target/
+/private/
+/bin/
+# Previous source checkouts may still contain their ignored local data.
 /launcher/task/private/
+/launcher/task/target/
 /launcher/task/bin/
-/launcher/backend-portable/*
-!/launcher/backend-portable/native-bundle-lock.json
+/launcher/backend-portable/
 /cache/
 *.AppImage
+*.AppImage.sha512sum
+*.AppImage.candidate.json
 *.log
 .env
 .env.*

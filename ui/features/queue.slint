@@ -1,0 +1,393 @@
+import { PadScrollHook, PadScrollLayer } from "../primitives.slint";
+// Downloads / Install Queue (ui-inventory S-07): ordered list (running+paused,
+// queued reversed, finished), per-task progress with determinate width or the
+// 28%/1.4s indeterminate bar, size/rate/ETA line, expandable task log and the
+// action matrix from Appendix B. The cancel dialog reuses DialogShell.
+
+import { ScrollView } from "std-widgets.slint";
+import { Tokens } from "../tokens.slint";
+import { PrimaryButton, SecondaryButton, Ring, Kind, Focus, Spinner, ProgressBar } from "../primitives.slint";
+import { GameArt } from "../components.slint";
+import { DownloadRow, GameUpdateRow } from "../models.slint";
+import { Tooltip } from "overlays.slint";
+
+export component DownloadItem inherits Rectangle {
+    in property <DownloadRow> task;
+    in property <bool> hovered: false;
+    callback pause;
+    callback cancel;
+    callback retry;
+    callback toggle-log;
+    callback open-folder;
+    callback remove;
+
+    private property <length> inset: 17px;
+    private property <length> copy-x: 69px;
+    private property <length> column-gap: 13px;
+    private property <int> action-count: 1 + (task.show-pause ? 1 : 0) + (task.show-cancel ? 1 : 0)
+        + (task.show-retry ? 1 : 0) + (task.show-folder ? 1 : 0) + (task.show-remove ? 1 : 0);
+    private property <length> action-gap: 8px;
+    private property <length> action-size: min(44px, max(0px, (root.width - 2 * inset - (action-count - 1) * action-gap) / action-count));
+    private property <length> action-width: action-count * action-size + (action-count - 1) * action-gap;
+    private property <bool> stacked: root.width - copy-x - inset - column-gap - action-width < 180px;
+    private property <length> copy-width: max(0px, root.width - copy-x - inset - (stacked ? 0px : action-width + column-gap));
+    private property <length> status-bottom: status-copy.y + status-copy.height;
+    private property <length> body-bottom: max(status-bottom, actions.y + actions.height);
+    private property <length> log-top: body-bottom + 13px;
+    height: task.expanded ? log-top + 220px + inset : max(124px, body-bottom + inset);
+    horizontal-stretch: 1.0;
+    background: Tokens.surface;
+    border-width: 1px;
+    border-color: Tokens.line;
+    border-radius: 8px;
+
+    // 39px art or status icon with overlay badge.
+    art := Rectangle {
+        x: 17px;
+        y: 17px;
+        width: 39px;
+        height: 39px;
+        border-radius: 3px;
+        background: task.state == "failed" ? #f170701a : #30352c;
+        clip: true;
+        GameArt { visible: task.cover-loaded; width: parent.width; height: parent.height; source: task.cover; loaded: true; }
+        if !task.cover-loaded && task.state == "running": Spinner { spinner-size: 20px; x: 9px; y: 9px; }
+        if !task.cover-loaded && task.state != "running": Image {
+            source: task.state == "failed" ? @image-url("../../assets/icons/circle-alert.svg")
+                : task.state == "paused" ? @image-url("../../assets/icons/pause.svg")
+                : task.state == "queued" || task.state == "recovered" ? @image-url("../../assets/icons/clock-3.svg")
+                : task.state == "complete" ? @image-url("../../assets/icons/package-check.svg")
+                : @image-url("../../assets/icons/x.svg");
+            colorize: task.state == "failed" ? Tokens.danger : task.state == "recovered" ? Tokens.amber : Tokens.green;
+            x: 9px; y: 9px; width: 20px; height: 20px;
+        }
+        if task.cover-loaded && (task.state == "running" || task.state == "failed"): Rectangle {
+            x: parent.width - 15px; y: parent.height - 15px;
+            width: 14px; height: 14px; border-radius: 3px; background: #0a0c0ec7;
+            if task.state == "running": Spinner { spinner-size: 10px; x: 2px; y: 2px; }
+            if task.state == "failed": Image {
+                source: @image-url("../../assets/icons/circle-alert.svg");
+                colorize: Tokens.danger;
+                x: 2px; y: 2px; width: 10px; height: 10px;
+            }
+        }
+    }
+    // Keep the percentage and the progress track aligned to the copy column,
+    // not to the edge of the action buttons.
+    heading := VerticalLayout {
+        x: root.copy-x;
+        width: max(0px, root.copy-width - percent.width - 8px);
+        y: root.inset;
+        height: self.preferred-height;
+        spacing: 4px;
+        Text { text: task.heading; color: Tokens.text; font-size: 14px; font-weight: 650; overflow: elide; }
+        Text { text: task.detail; color: Tokens.faint; font-family: "monospace"; font-size: 10px; overflow: elide; }
+    }
+    percent := Text {
+        x: root.copy-x + root.copy-width - self.width;
+        y: root.inset;
+        width: min(self.preferred-width, root.copy-width * 0.38);
+        height: 22px;
+        horizontal-alignment: right;
+        text: task.percent;
+        color: #d2d4d7;
+        font-size: 12px;
+        font-weight: 650;
+        overflow: elide;
+    }
+    track := ProgressBar {
+        x: root.copy-x;
+        y: max(74px, heading.y + heading.height + 10px);
+        width: root.copy-width;
+        height: 6px;
+        value: task.progress;
+        indeterminate: task.indeterminate;
+    }
+    status-copy := Text {
+        x: root.copy-x;
+        y: track.y + track.height + 7px;
+        width: root.copy-width;
+        height: self.preferred-height;
+        text: task.status;
+        color: task.error != "" ? Tokens.danger : task.state == "recovered" ? Tokens.amber : Tokens.muted;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+    actions := HorizontalLayout {
+        x: parent.width - root.inset - self.width;
+        y: root.stacked ? root.status-bottom + 12px : root.inset;
+        width: root.action-width;
+        height: root.action-size;
+        spacing: root.action-gap;
+        if task.show-pause: Rectangle {
+            width: root.action-size; height: root.action-size;
+            accessible-role: button;
+            accessible-label: task.pause-label;
+            accessible-enabled: task.pause-enabled;
+            accessible-action-default => { if (task.pause-enabled) { root.pause(); } }
+            Rectangle {
+                width: parent.width; height: parent.height;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Tokens.line;
+                background: pause-hit.has-hover && task.pause-enabled ? #3a3f45 : Tokens.surface-hover;
+                opacity: task.pause-enabled || task.pause-busy ? 1.0 : 0.42;
+                Spinner { visible: task.pause-busy; spinner-size: 16px; x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2; }
+                Image { visible: !task.pause-busy; source: task.paused ? @image-url("../../assets/icons/play.svg") : @image-url("../../assets/icons/pause.svg"); x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2; width: 16px; height: 16px; }
+            }
+            pring := Ring { id: task.pause-id; radius: 6px; enabled: task.pause-enabled; }
+            pause-hit := TouchArea {
+                clicked => { if (task.pause-enabled) { Focus.request(task.pause-id, Kind.Button); root.pause(); } }
+            }
+            // Keep the hover affordance even when no transfer is pausable.
+            Tooltip {
+                text: pause-hit.has-hover ? task.pause-label : "";
+                x: parent.width - self.width;
+                y: -self.height - 4px;
+            }
+        }
+        if task.show-cancel: Rectangle {
+            width: root.action-size; height: root.action-size;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Tokens.line;
+            background: cancel-hit.has-hover && !task.cancel-busy ? #3a3f45 : Tokens.surface-hover;
+            Spinner { visible: task.cancel-busy; spinner-size: 16px; x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2; }
+            Image { visible: !task.cancel-busy; source: @image-url("../../assets/icons/x.svg"); x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2; width: 16px; height: 16px; }
+            cring := Ring { id: task.cancel-id; radius: 6px; }
+            cancel-hit := TouchArea { enabled: !task.cancel-busy; clicked => { Focus.request(task.cancel-id, Kind.Button); root.cancel(); } }
+        }
+        if task.show-retry: Rectangle {
+            width: root.action-size; height: root.action-size;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Tokens.line;
+            background: retry-hit.has-hover && task.retry-enabled ? #3a3f45 : Tokens.surface-hover;
+            opacity: task.retry-enabled ? 1.0 : 0.42;
+            Image { source: @image-url("../../assets/icons/refresh-cw.svg"); x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2; width: 16px; height: 16px; }
+            accessible-role: button;
+            accessible-label: task.retry-label;
+            accessible-enabled: task.retry-enabled;
+            accessible-action-default => { if (task.retry-enabled) { root.retry(); } }
+            rring := Ring { id: task.retry-id; radius: 6px; enabled: task.retry-enabled; }
+            retry-hit := TouchArea { enabled: task.retry-enabled; clicked => { Focus.request(task.retry-id, Kind.Button); root.retry(); } }
+            Tooltip { text: retry-hit.has-hover ? task.retry-label : ""; x: parent.width - self.width; y: -self.height - 4px; }
+        }
+        Rectangle {
+            width: root.action-size; height: root.action-size;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Tokens.line;
+            background: log-hit.has-hover ? #3a3f45 : Tokens.surface-hover;
+            accessible-role: button;
+            accessible-label: task.log-label;
+            accessible-action-default => { root.toggle-log(); }
+            Image { source: @image-url("../../assets/icons/terminal.svg"); x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2; width: 16px; height: 16px; }
+            lring := Ring { id: task.log-id; radius: 6px; }
+            log-hit := TouchArea { clicked => { Focus.request(task.log-id, Kind.Button); root.toggle-log(); } }
+            Tooltip { text: log-hit.has-hover ? task.log-label : ""; x: parent.width - self.width; y: -self.height - 4px; }
+        }
+        if task.show-folder: Rectangle {
+            width: root.action-size; height: root.action-size;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Tokens.line;
+            background: folder-hit.has-hover && task.folder-enabled ? #3a3f45 : Tokens.surface-hover;
+            opacity: task.folder-enabled ? 1.0 : 0.42;
+            Image { source: @image-url("../../assets/icons/folder-open.svg"); x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2; width: 16px; height: 16px; }
+            fring := Ring { id: task.folder-id; radius: 6px; enabled: task.folder-enabled; }
+            folder-hit := TouchArea { enabled: task.folder-enabled; clicked => { Focus.request(task.folder-id, Kind.Button); root.open-folder(); } }
+        }
+        if task.show-remove: Rectangle {
+            width: root.action-size; height: root.action-size;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Tokens.line;
+            background: remove-hit.has-hover && !task.busy ? #3a3f45 : Tokens.surface-hover;
+            opacity: task.busy ? 0.42 : 1.0;
+            Image { source: @image-url("../../assets/icons/trash-2.svg"); x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2; width: 16px; height: 16px; }
+            xring := Ring { id: task.remove-id; radius: 6px; enabled: !task.busy; }
+            remove-hit := TouchArea { enabled: !task.busy; clicked => { Focus.request(task.remove-id, Kind.Button); root.remove(); } }
+        }
+    }
+    if task.expanded: Rectangle {
+        x: 17px;
+        y: root.log-top;
+        width: parent.width - 34px;
+        height: 220px;
+        background: #111315;
+        border-width: 1px;
+        border-color: #3b3f44;
+        log-scroll := ScrollView {
+            x: 8px; y: 5px;
+            width: parent.width - 16px;
+            height: parent.height - 10px;
+            content-width: self.visible-width;
+            content-height: log-text.preferred-height + 12px;
+            log-text := Text {
+                x: 3px; y: 6px;
+                width: log-scroll.visible-width - 6px;
+                height: self.preferred-height;
+                text: task.log;
+                color: #b0b6bb;
+                font-family: "monospace";
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+component QueueTab inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> selected;
+    in property <int> focus-id;
+    callback activated;
+    width: max(124px, wording.preferred-width + 49px);
+    height: 44px;
+    border-radius: 6px;
+    background: hit.has-hover ? Tokens.secondary-hover : transparent;
+    accessible-role: tab;
+    accessible-label: root.label;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.selected;
+    accessible-action-default => { root.activated(); }
+    Image { x: 13px; y: 13px; width: 16px; height: 16px; source: root.icon; colorize: root.selected ? Tokens.green : Tokens.muted; }
+    wording := Text { x: 37px; width: parent.width - 44px; height: parent.height; vertical-alignment: center; text: root.label; color: root.selected ? Tokens.text : Tokens.muted; font-size: 13px; font-weight: 650; }
+    if root.selected: Rectangle { x: 9px; y: parent.height - 2px; width: parent.width - 18px; height: 2px; border-radius: 1px; background: Tokens.green; }
+    Ring { id: root.focus-id; radius: 6px; }
+    hit := TouchArea { clicked => { Focus.request(root.focus-id, Kind.Button); root.activated(); } }
+}
+
+export component QueuePage inherits Rectangle {
+    in property <string> title;
+    in property <string> clear-finished;
+    in property <bool> show-clear: false;
+    in property <bool> clear-enabled: true;
+    in property <string> progress-note;
+    in property <string> empty-title;
+    in property <string> empty-detail;
+    in property <[DownloadRow]> rows;
+    in property <[GameUpdateRow]> update-rows;
+    in property <bool> updates-view;
+    in property <string> downloads-label;
+    in property <string> updates-label;
+    callback tab(string);
+    callback update(string);
+    in property <int> columns: 1;
+    in property <bool> narrow: false;
+    callback clear-clicked;
+    callback pause(string);
+    callback cancel(string);
+    callback retry(string);
+    callback toggle-log(string);
+    callback open-folder(string);
+    callback remove(string);
+
+    background: transparent;
+    vertical-stretch: 1.0;
+
+    pad-page-view := Flickable {
+        PadScrollHook { layer: PadScrollLayer.page; advance(delta) => { pad-page-view.viewport-y = max(min(0px, pad-page-view.height - pad-page-view.viewport-height), min(0px, pad-page-view.viewport-y - delta)); } }
+        width: parent.width;
+        height: parent.height;
+        interactive: false;
+        content := VerticalLayout {
+            width: min(parent.width, 1460px) - 2 * (root.narrow ? 20px : 38px);
+            x: (parent.width - self.width) / 2;
+            y: root.narrow ? 20px : 28px;
+            spacing: 0px;
+            Rectangle {
+                height: 64px;
+                Text {
+                    x: 0px; y: 0px;
+                    width: max(0px, parent.width - (root.show-clear ? clear-button.width + 12px : 0px));
+                    height: parent.height;
+                    text: root.title; color: Tokens.text; font-size: root.narrow ? 28px : 34px;
+                    vertical-alignment: center; overflow: elide;
+                }
+                clear-button := SecondaryButton {
+                    x: parent.width - self.width;
+                    y: (parent.height - self.height) / 2;
+                    visible: root.show-clear; enabled: root.clear-enabled;
+                    label: root.clear-finished; focus-id: 5099;
+                    has-icon: true; icon: @image-url("../../assets/icons/trash-2.svg");
+                    clicked => { root.clear-clicked(); }
+                }
+            }
+            Rectangle {
+                height: 45px;
+                Rectangle { y: parent.height - 1px; width: parent.width; height: 1px; background: Tokens.line; }
+                HorizontalLayout {
+                    height: 44px; spacing: 6px; alignment: start;
+                    QueueTab { label: root.downloads-label; icon: @image-url("../../assets/icons/download.svg"); selected: !root.updates-view; focus-id: 5097; activated => { root.tab("downloads"); } }
+                    QueueTab { label: root.updates-label; icon: @image-url("../../assets/icons/refresh-cw.svg"); selected: root.updates-view; focus-id: 5098; activated => { root.tab("updates"); } }
+                }
+            }
+            Rectangle { height: 16px; }
+            if root.progress-note != "": Rectangle {
+                horizontal-stretch: 1.0;
+                height: 40px;
+                background: #e3bd6914;
+                border-width: 1px;
+                border-color: #e3bd692e;
+                border-radius: 4px;
+                Text { x: 12px; width: parent.width - 24px; y: (parent.height - self.preferred-height) / 2; text: root.progress-note; color: Tokens.amber; font-size: 12px; wrap: word-wrap; }
+            }
+            if root.rows.length == 0 && root.update-rows.length == 0: Rectangle {
+                horizontal-stretch: 1.0;
+                height: 390px;
+                background: transparent;
+                border-width: 1px;
+                border-color: #454a50;
+                border-radius: Tokens.card-radius;
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 7px;
+                    HorizontalLayout { alignment: center; height: 70px;
+                    Rectangle { width: 70px; height: 70px; border-radius: 35px; background: #25282c;
+                        Image { x: 18px; y: 18px; width: 34px; height: 34px; source: @image-url("../../assets/icons/download.svg"); colorize: #90959b; }
+                    }
+                    }
+                    Rectangle { height: 8px; }
+                    Text { text: root.empty-title; color: Tokens.text; font-size: 18px; font-weight: 650; horizontal-alignment: center; }
+                    Text { text: root.empty-detail; color: Tokens.muted; font-size: 12px; horizontal-alignment: center; wrap: word-wrap; }
+                }
+            }
+            VerticalLayout {
+                spacing: 9px;
+                for update in root.update-rows: Rectangle {
+                    height: 86px; border-radius: 8px; background: Tokens.surface;
+                    border-width: 1px; border-color: Tokens.line;
+                    Rectangle {
+                        x: 12px; y: 11px; width: 64px; height: 64px; border-radius: 6px; clip: true; background: Tokens.secondary-background;
+                        if update.cover-loaded: Image { source: update.cover; width: parent.width; height: parent.height; image-fit: cover; }
+                        if !update.cover-loaded: Image { source: @image-url("../../assets/icons/gamepad-2.svg"); width: 26px; height: 26px; colorize: Tokens.muted; }
+                    }
+                    VerticalLayout {
+                        x: 90px; y: (parent.height - self.height) / 2; width: max(0px, button.x - 103px); height: self.preferred-height; spacing: 6px;
+                        Text { text: update.title; color: Tokens.text; font-size: 16px; font-weight: 650; overflow: elide; }
+                        Text { text: update.version; color: Tokens.muted; font-size: 12px; overflow: elide; }
+                    }
+                    button := PrimaryButton {
+                        x: parent.width - self.width - 14px; y: (parent.height - self.height) / 2;
+                        has-icon: true; icon: @image-url("../../assets/icons/download.svg");
+                        label: update.label; enabled: update.enabled; focus-id: update.focus-id;
+                        clicked => { root.update(update.id); }
+                    }
+                }
+                for row[i] in root.rows : DownloadItem {
+                    task: row;
+                    pause => { root.pause(row.id); }
+                    cancel => { root.cancel(row.id); }
+                    retry => { root.retry(row.id); }
+                    toggle-log => { root.toggle-log(row.id); }
+                    open-folder => { root.open-folder(row.id); }
+                    remove => { root.remove(row.id); }
+                }
+            }
+            Rectangle { height: 40px; }
+        }
+    }
+}

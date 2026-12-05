@@ -1,0 +1,188 @@
+// Art and identity helpers shared by every page.
+
+import { Tokens } from "tokens.slint";
+
+// Cover/hero art with the source object-fit rules and a real placeholder icon
+// when the artwork is absent (never generated or fictional art).
+export component GameArt inherits Rectangle {
+    in property <image> source;
+    in property <bool> loaded;
+    in property <bool> fit; // true = object-fit: contain (local logo)
+    background: Tokens.placeholder-background;
+    clip: true;
+    Image {
+        visible: loaded;
+        source: root.source;
+        width: parent.width;
+        height: parent.height;
+        image-fit: root.fit ? ImageFit.contain : ImageFit.cover;
+    }
+    Image {
+        visible: !loaded;
+        source: @image-url("../assets/icons/gamepad-2.svg");
+        width: parent.width * 0.32;
+        height: parent.width * 0.32;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+    }
+}
+
+// `.account-avatar`: 36px circle (54px large), image or CircleUserRound.
+export component AccountAvatar inherits Rectangle {
+    in property <image> picture;
+    in property <bool> loaded;
+    in property <length> avatar-size: 36px;
+    width: avatar-size;
+    height: avatar-size;
+    border-radius: avatar-size / 2;
+    background: #3a3e44;
+    clip: true;
+    Image {
+        visible: loaded;
+        source: root.picture;
+        width: parent.width;
+        height: parent.height;
+        image-fit: cover;
+    }
+    Image {
+        visible: !loaded;
+        source: @image-url("../assets/icons/circle-user-round.svg");
+        width: parent.width * 0.58;
+        height: parent.width * 0.58;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+    }
+}
+
+// `.social-gamerpic`: 48px circle with an online dot and a gamertag initial.
+export component Gamerpic inherits Rectangle {
+    in property <image> picture;
+    in property <bool> loaded;
+    in property <string> initial;
+    in property <bool> online;
+    in property <length> gamerpic-size: 48px;
+    in property <color> dot-ring: #24262a;
+    width: gamerpic-size;
+    height: gamerpic-size;
+    background: transparent;
+
+    circle := Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: parent.width / 2;
+        background: #484e58;
+        clip: true;
+        Image { visible: root.loaded; source: root.picture; width: parent.width; height: parent.height; image-fit: cover; }
+        Text {
+            visible: !root.loaded;
+            text: root.initial;
+            color: #ffffff;
+            font-size: parent.width * 0.42;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    Rectangle {
+        visible: root.online;
+        x: parent.width - 11px;
+        y: parent.height - 11px;
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        background: #00cc6a;
+        border-width: 2px;
+        border-color: root.dot-ring;
+    }
+}
+
+// A small category/state pill.
+export component Pill inherits Rectangle {
+    in property <string> label;
+    in property <color> text-color: Tokens.green;
+    in property <color> background-color: #8bd80a24;
+    width: pill-text.preferred-width + 12px;
+    height: 20px;
+    horizontal-stretch: 0.0;
+    border-radius: 2px;
+    background: background-color;
+    pill-text := Text {
+        x: 6px;
+        width: parent.width - 12px;
+        text: root.label;
+        color: root.text-color;
+        font-size: 10px;
+        font-weight: 700;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+        wrap: no-wrap;
+    }
+}
+
+export component Tag inherits Rectangle {
+    in property <string> label;
+    width: tag-text.preferred-width + 16px;
+    height: 26px;
+    horizontal-stretch: 0.0;
+    background: #ffffff14;
+    border-width: 1px;
+    border-color: #ffffff23;
+    border-radius: 4px;
+    tag-text := Text {
+        x: 8px;
+        width: parent.width - 16px;
+        text: root.label;
+        color: #d9dee3;
+        font-size: 11px;
+        vertical-alignment: center;
+        wrap: no-wrap;
+    }
+}
+
+// `header` icon + title + subtitle used by settings cards.
+export component CardHeading inherits Rectangle {
+    in property <image> icon;
+    in property <bool> has-icon;
+    in property <string> overline;
+    in property <string> title;
+    in property <string> detail;
+    horizontal-stretch: 1.0;
+    height: max(42px, copy.preferred-height);
+    background: transparent;
+    Rectangle {
+        visible: root.has_icon;
+        x: 0px;
+        y: (parent.height - self.height) / 2;
+        width: 42px;
+        height: 42px;
+        border-radius: 8px;
+        background: #34383d;
+        IconHolder := Image {
+            source: root.icon;
+            x: (parent.width - 21px) / 2;
+            y: (parent.height - 21px) / 2;
+            width: 21px;
+            height: 21px;
+        }
+    }
+    copy := VerticalLayout {
+        x: root.has_icon ? 56px : 0px;
+        width: parent.width - (root.has_icon ? 56px : 0px);
+        y: (parent.height - self.height) / 2;
+        height: self.preferred-height;
+        spacing: 3px;
+        if root.overline != "": Text { text: root.overline; color: #c9cdd2; font-size: 10px; font-weight: 700; letter-spacing: 0.7px; }
+        Text { text: root.title; color: Tokens.text; font-size: 16px; font-weight: 650; wrap: word-wrap; }
+        if root.detail != "": Text { text: root.detail; color: Tokens.muted; font-size: 12px; wrap: word-wrap; }
+    }
+}
+
+// Form field label above its control (`.form-grid label`, `.settings-language`).
+export component FieldLabel inherits Text {
+    in property <bool> uppercase: false;
+    color: #d2d4d7;
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: uppercase ? 0.7px : 0px;
+    wrap: word-wrap;
+}

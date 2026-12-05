@@ -1,0 +1,134 @@
+// First-run wizard: pick a games folder, optionally sign in, then save setup.
+// Escape cannot dismiss it before setup is complete.
+
+import { ScrollView } from "std-widgets.slint";
+import { Tokens } from "../tokens.slint";
+import { PrimaryButton, SecondaryButton, PathField } from "../primitives.slint";
+
+export component FirstRunWizard inherits Rectangle {
+    in property <string> overline;
+    in property <string> title;
+    in property <string> disclaimer-title;
+    in property <string> disclaimer-lead;
+    in property <string> disclaimer-strong;
+    in property <string> disclaimer-report;
+    in property <string> disclaimer-link-label;
+    in property <string> choose-hint;
+    in property <string> folder-label;
+    in property <string> folder-hint;
+    in property <string> browse-label;
+    in property <string> account-title;
+    in property <string> account-state;
+    in property <string> provider-status;
+    in property <string> sign-in-label;
+    in property <bool> sign-in-enabled;
+    in property <bool> sign-in-busy;
+    in property <string> sign-in-hint;
+    in property <string> start-label;
+    in property <bool> saving: false;
+    in property <string> install-root;
+    in property <bool> folder-enabled;
+    in property <bool> start-enabled;
+
+    callback browse;
+    callback field-edited(string);
+    callback sign-in;
+    callback start;
+    callback open-repository;
+
+    // `wizard-overlay`: rgba(8,10,12,.74) scrim; the blur of the source is not
+    // available in every native compositor, so a slightly denser solid scrim
+    // keeps the same contrast.
+    background: #080a0cbd;
+    TouchArea { width: parent.width; height: parent.height; }
+
+    card := Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: max(16px, (parent.height - self.height) / 2);
+        width: min(parent.width - 32px, 540px);
+        height: min(parent.height - 32px, body.preferred-height + 60px);
+        background: #1c1f23;
+        border-width: 1px;
+        border-color: rgba(255, 255, 255, 0.12);
+        border-radius: 7px;
+        clip: true;
+        scroll := ScrollView {
+            x: 26px; y: 24px; width: parent.width - 52px; height: parent.height - 48px;
+            content-width: self.visible-width; content-height: body.preferred-height + 12px;
+        body := VerticalLayout {
+            width: scroll.visible-width - 12px;
+            height: self.preferred-height;
+            spacing: 16px;
+            VerticalLayout {
+                spacing: 6px;
+                Text { text: root.overline; color: #c7c9cc; font-size: 10px; font-weight: 700; letter-spacing: 0.7px; }
+                Text { text: root.title; color: Tokens.text; font-size: 27px; font-weight: 650; wrap: word-wrap; }
+            }
+            // Disclaimer block.
+            Rectangle {
+                horizontal-stretch: 1.0;
+                height: disclaimer.preferred-height + 32px;
+                background: #e3bd6912;
+                border-width: 1px;
+                border-color: #e3bd6959;
+                border-radius: 5px;
+                Image { source: @image-url("../../assets/icons/circle-alert.svg"); x: 14px; y: 15px; width: 18px; height: 18px; }
+                disclaimer := VerticalLayout {
+                    x: 42px;
+                    width: parent.width - 56px;
+                    y: 14px;
+                    height: self.preferred-height;
+                    spacing: 7px;
+                    Text { text: root.disclaimer-title; color: #e3bd69; font-size: 13px; font-weight: 650; wrap: word-wrap; }
+                    Text { text: root.disclaimer-lead + " " + root.disclaimer-strong; color: #d0d2d5; font-size: 12px; wrap: word-wrap; }
+                    Text { text: root.disclaimer-report; color: #e3bd69; font-size: 12px; wrap: word-wrap; }
+                    HorizontalLayout { alignment: LayoutAlignment.start;
+                        SecondaryButton { label: root.disclaimer-link-label; control-height: 30px; label-size: 12px; focus-id: 8090; clicked => {root.open-repository();} }
+                    }
+                }
+            }
+            Text { text: root.choose-hint; color: Tokens.muted; font-size: 12px; wrap: word-wrap; }
+            VerticalLayout {
+                spacing: 6px;
+                Text { text: root.folder-label; color: Tokens.muted; font-size: 10px; font-weight: 650; letter-spacing: 0.7px; }
+                PathField {
+                    text: root.install-root;
+                    label: root.folder-label;
+                    browse-label: root.browse-label;
+                    enabled: root.folder-enabled;
+                    field-id: 8100;
+                    browse-id: 8101;
+                    edited(value) => { root.field-edited(value); }
+                    browse => { root.browse(); }
+                }
+                Text { text: root.folder-hint; color: Tokens.faint; font-size: 11px; wrap: word-wrap; }
+            }
+            Rectangle {
+                height: account.preferred-height + 24px;
+                background: Tokens.surface;
+                border-width: 1px;
+                border-color: Tokens.line;
+                border-radius: 5px;
+                account := VerticalLayout {
+                    x: 14px; y: 12px;
+                    width: parent.width - 28px;
+                    height: self.preferred-height;
+                    spacing: 5px;
+                    Text { text: root.account-title; color: Tokens.text; font-size: 13px; font-weight: 650; }
+                    Text { text: root.account-state; color: Tokens.muted; font-size: 11px; wrap: word-wrap; }
+                    Text { text: root.provider-status; color: Tokens.muted; font-size: 11px; wrap: word-wrap; }
+                    HorizontalLayout {
+                        alignment: end;
+                        SecondaryButton { label: root.sign-in-label; enabled: root.sign-in-enabled; busy: root.sign-in-busy; focus-id: 8111; clicked => { root.sign-in(); } }
+                    }
+                }
+            }
+            Text { text: root.sign-in-hint; color: Tokens.muted; font-size: 11px; wrap: word-wrap; }
+            HorizontalLayout {
+                alignment: end;
+                PrimaryButton { label: root.start-label; enabled: root.start-enabled; busy: root.saving; focus-id: 8120; clicked => { root.start(); } }
+            }
+        }
+        }
+    }
+}
