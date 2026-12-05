@@ -62,6 +62,10 @@ fn safe_external(p: &Path, profile: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+const FOLDER_LOCATION: &str = "Choose an existing game folder without symlinks.";
+const FOLDER_OWNER: &str = "Choose a game folder owned by your user account.";
+const FOLDER_MODE: &str = "The game folder must not be writable by the group or other users. Remove group and other write permissions or choose another folder.";
+
 fn open(p: &Path, owner: u32) -> io::Result<File> {
     let mut dir = directory(Path::new("/"))?;
     for c in p
@@ -72,14 +76,14 @@ fn open(p: &Path, owner: u32) -> io::Result<File> {
         let Component::Normal(name) = c else {
             return Err(invalid("Invalid library folder"));
         };
-        dir = directory(&beneath(&dir).join(name))?;
+        dir = directory(&beneath(&dir).join(name)).map_err(|error| {
+            // Some callers distinguish an absent library from an unsafe one.
+            io::Error::new(error.kind(), FOLDER_LOCATION)
+        })?;
     }
     let m = dir.metadata()?;
-    if m.uid() != owner || m.mode() & 0o022 != 0 {
-        return Err(invalid(
-            "The library folder must be owned by you and not writable by other users",
-        ));
-    }
+    if m.uid() != owner { return Err(invalid(FOLDER_OWNER)); }
+    if m.mode() & 0o022 != 0 { return Err(invalid(FOLDER_MODE)); }
     let actual = fs::metadata(p)?;
     if (actual.dev(), actual.ino()) != (m.dev(), m.ino()) {
         return Err(invalid("The library folder changed"));
@@ -346,7 +350,7 @@ pub(crate) fn check_setup_folder(profile:&Path,raw:&str,owner:u32)->io::Result<S
     let path=path(&json!(raw))?;
     let external=if path==profile.join("Games") {None} else {
         safe_external(&path,profile)?;
-        Some(open(&path,owner).map_err(|_|invalid("Choose an existing game folder owned by you, without symlinks"))?)
+        Some(open(&path,owner)?)
     };
     Ok(SetupFolder{path,external})
 }
@@ -450,6 +454,25 @@ fn change_locked(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn setup_and_settings_explain_group_writable_library_without_changing_it() {
+        let profile = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let lease = File::open(profile.path()).unwrap();
+        let owner = lease.metadata().unwrap().uid();
+        let path = library.path().to_str().unwrap();
+        fs::set_permissions(library.path(), fs::Permissions::from_mode(0o775)).unwrap();
+        let setup = check_setup_folder(profile.path(), path, owner).err().unwrap();
+        let settings = change_locked(profile.path(), &lease, owner, "add-game-library", path).unwrap_err();
+        assert_eq!(setup.to_string(), FOLDER_MODE);
+        assert_eq!(settings.to_string(), FOLDER_MODE);
+        assert_eq!(fs::metadata(library.path()).unwrap().mode() & 0o777, 0o775);
+        fs::set_permissions(library.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(check_setup_folder(profile.path(), path, owner).is_ok());
+    }
+
     #[test]
     fn built_in_library_can_be_hidden_without_breaking_saved_receipts() {
         let profile=tempfile::tempdir().unwrap();
