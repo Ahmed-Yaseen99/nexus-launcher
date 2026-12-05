@@ -7,7 +7,7 @@
 
 use std::{
     env,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Command,
 };
 
@@ -104,9 +104,12 @@ fn main() {
     // Absolute entry: relative imports then resolve against the entry's own
     // directory, which keeps `ui/` and `ui/features/` imports stable no matter
     // where cargo places the generated summary file.
-    let entry = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("ui")
-        .join("app.slint");
+    // Cargo runs the build script from the current package directory. The
+    // build-script binary itself can be reused by an isolated Git checkout
+    // sharing our build cache, so don't bake its checkout in with env!().
+    println!("cargo:rerun-if-changed=ui/app.slint");
+    let package_dir = env::current_dir().expect("locate the launcher package");
+    let entry = package_dir.join("ui/app.slint");
     slint_build::compile_with_config(
         &entry,
         slint_build::CompilerConfiguration::new()
@@ -117,7 +120,7 @@ fn main() {
 
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR")).join("loc");
     std::fs::create_dir_all(&out).expect("create the locale output directory");
-    let locales = Path::new(env!("CARGO_MANIFEST_DIR")).join("../upstream/assets/locales");
+    let locales = package_dir.join("../upstream/assets/locales");
     for language in [
         "de", "en", "es", "fr", "it", "pl-PL", "pt-BR", "sv", "zh-CN", "zh-Hant",
     ] {
