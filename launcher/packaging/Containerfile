@@ -1,0 +1,28 @@
+# Linux x86-64 distribution baseline (Debian 12 / glibc 2.36).
+# Pin the platform manifest, not the mutable rust:1.100.0-bookworm tag.
+FROM docker.io/library/rust@sha256:30a9c647e188457aac6e0bd3f9d73ae725dc3f36e57a2808ba3dde653c7c6db8
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+RUN set -eux; \
+    rm -f /etc/apt/sources.list.d/debian.sources; \
+    printf '%s\n' \
+      'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/20261203T000000Z/ bookworm main' \
+      'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian-security/20261203T000000Z/ bookworm-security main' \
+      > /etc/apt/sources.list; \
+    apt-get -o Acquire::Retries=2 update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      binutils libfontconfig1-dev libgstreamer1.0-dev libgstreamer-plugins-bad1.0-dev \
+      libgstreamer-plugins-base1.0-dev libjson-glib-dev pkg-config python3 squashfs-tools; \
+    rm -rf /var/lib/apt/lists/*
+
+# The versioned upstream Type 2 runtime is independent of Nexus's game runtime.
+RUN set -eux; \
+    install -d /usr/local/share/nexus; \
+    curl --fail --location --retry 2 \
+      https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64 \
+      -o /usr/local/share/nexus/type2-runtime-x86_64; \
+    echo '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  /usr/local/share/nexus/type2-runtime-x86_64' \
+      | sha256sum --strict --check; \
+    test "$(rustc --version | cut -d' ' -f2)" = '1.100.0'; \
+    test "$(getconf GNU_LIBC_VERSION)" = 'glibc 2.36'; \
+    pkg-config --atleast-version=1.22 gstreamer-webrtc-1.0
