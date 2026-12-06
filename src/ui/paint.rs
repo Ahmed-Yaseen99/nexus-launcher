@@ -1863,6 +1863,9 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
         if let Some(installed) = installed {
             let version = state.and_then(|item| item.text("version")).or_else(|| installed.text("version"));
             if let Some(version) = version { lines.push(t.t_values("runtime.families_version", &[("version", version)])); }
+            else if let Some(build) = installed.text("buildId").filter(|s| s.len()==64 && s.bytes().all(|b|b.is_ascii_hexdigit())) {
+                lines.push(format!("{} {}", t.text_cs("Build", "Sestavení"), &build[..12]));
+            }
         }
         if let Some(review)=ctrl.runtime_release_review(id) {
             if let Some(error)=review.text("error") {lines.push(t.text(error));}

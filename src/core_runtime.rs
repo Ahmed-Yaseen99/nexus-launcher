@@ -803,13 +803,49 @@ pub(crate) fn families(root:&Path)->Value{
     result["payloadVerified"]=false.into();
     let rows:Vec<_>=["nexus","nexus-cachyos"].iter().map(|id|{
         let installed=result["variants"].as_array().and_then(|a|a.iter().find(|v|v["id"]==*id)).cloned().unwrap_or(Value::Null);
-        let channel=(!installed.is_null()).then(||update_pointer(root,id).ok()).flatten().and_then(|(_,pointer)| {
-            if pointer["local"]==true || pointer["sourceCommit"]!=installed["sourceCommit"] {return None;}
-            pointer["prerelease"].as_bool().map(|pre|if pre {"prerelease"} else {"stable"})
-        });
-        json!({"id":id,"installed":installed,"channel":channel,"error":result["errors"][*id]})
+        // Label the exact build returned by the local scan. A newer pointer for
+        // the same source commit must not lend its tag to the preceding build.
+        let pointer=(!installed.is_null()).then(||update_pointer(root,id).ok()).flatten().map(|(_,pointer)|pointer);
+        let channel=pointer.as_ref().filter(|pointer| pointer["local"]!=true && pointer["sourceCommit"]==installed["sourceCommit"])
+            .and_then(|pointer|pointer["prerelease"].as_bool().map(|pre|if pre {"prerelease"} else {"stable"}));
+        let version=pointer.as_ref().and_then(|pointer|installed_release_tag(root,id,&installed,pointer));
+        json!({"id":id,"installed":installed,"version":version,"channel":channel,"error":result["errors"][*id]})
     }).collect();
     result["managedFamilies"]=rows.into();result
+}
+
+fn installed_release_tag<'a>(root:&Path,family:&str,installed:&Value,pointer:&'a Value)->Option<&'a str> {
+    if installed["id"] != family || installed["buildId"].as_str().is_none()
+        || ["sourceCommit","buildId","manifestSha256"].iter().any(|key| pointer[*key] != installed[*key]) { return None; }
+    let tag = pointer["releaseTag"].as_str().filter(|tag| !tag.is_empty() && tag.len() <= 128 && !tag.chars().any(char::is_control))?;
+    published_provenance(root,family,pointer).ok()?;
+    Some(tag)
+}
+
+#[cfg(test)]
+#[test]
+fn installed_runtime_tags_come_from_the_exact_local_provenance() {
+    let temp=tempfile::tempdir().unwrap();
+    let root=temp.path().canonicalize().unwrap();
+    for (family,tag) in [("nexus","runtime-11.0-gaaaaaaaa"),("nexus-cachyos","runtime-11.0-gbbbbbbbb")] {
+        let dir=root.join("variants").join(family).join("provenance");
+        fs::create_dir_all(&dir).unwrap();
+        let build="a".repeat(64);let candidate="b".repeat(64);let hash="c".repeat(64);let source="d".repeat(40);
+        let installed=json!({"id":family,"buildId":build,"manifestSha256":hash,"sourceCommit":source});
+        let mut pointer=json!({"buildId":build,"candidateSha256":candidate,"manifestSha256":hash,"sourceCommit":source,
+            "releaseTag":tag,"prerelease":false,"local":false});
+        let proof=dir.join(format!("{build}.{candidate}.json"));
+        assert_eq!(installed_release_tag(&root,family,&installed,&pointer),None);
+        fs::write(&proof,serde_json::to_vec(&json!({"schema":1,"family":family,"sourceRepository":repo(family).unwrap(),
+            "buildId":build,"candidateSha256":candidate,"manifestSha256":hash,"sourceCommit":source,"tag":tag,"prerelease":false})).unwrap()).unwrap();
+        assert_eq!(installed_release_tag(&root,family,&installed,&pointer),Some(tag));
+        let mut stale=installed.clone();stale["buildId"]="e".repeat(64).into();
+        assert_eq!(installed_release_tag(&root,family,&stale,&pointer),None);
+        pointer["releaseTag"]="newer-tag".into();
+        assert_eq!(installed_release_tag(&root,family,&installed,&pointer),None);
+        pointer["local"]=true.into();pointer["releaseTag"]=tag.into();
+        assert_eq!(installed_release_tag(&root,family,&installed,&pointer),None);
+    }
 }
 pub(crate) fn inspect(root: &Path) -> Value {inspect_mode(root,true)}
 fn inspect_mode(root:&Path,verify_payload:bool)->Value{

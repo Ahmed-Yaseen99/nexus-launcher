@@ -2542,6 +2542,28 @@ fn compiled_dlc_can_be_queued_while_another_game_downloads() {
 }
 
 #[test]
+fn compiled_runtime_versions_render_without_release_reviews() {
+    use serde_json::json;
+    use slint::Model;
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock=Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform{window,clock})).unwrap();
+    let ui=crate::generated::App::new().unwrap();
+    let mut ctrl=Controller::new(crate::i18n::Lang::new("en"));
+    ctrl.page="settings".into();
+    let mut report=json!({"settings":{"firstRunCompleted":true},"runtime":{"managedFamilies":[
+        {"id":"nexus","installed":{"id":"nexus","buildId":"a".repeat(64)},"version":"runtime-11.0-gaaaaaaaa"},
+        {"id":"nexus-cachyos","installed":{"id":"nexus-cachyos","buildId":"b".repeat(64)},"version":"runtime-11.0-gbbbbbbbb"}]}});
+    ctrl.apply_snapshot(&ui,&report);
+    let versions=ui.get_settings_runtime_families();
+    assert!(versions.row_data(0).unwrap().detail.contains("runtime-11.0-gaaaaaaaa"));
+    assert!(versions.row_data(1).unwrap().detail.contains("runtime-11.0-gbbbbbbbb"));
+    report["runtime"]["managedFamilies"][1]["version"]=serde_json::Value::Null;
+    ctrl.apply_snapshot(&ui,&report);
+    assert_eq!(ui.get_settings_runtime_families().row_data(1).unwrap().detail,"Build bbbbbbbbbbbb");
+}
+
+#[test]
 fn compiled_runtime_release_checks_both_families_before_first_install() {
     use serde_json::{json,Value};
     use slint::{LogicalPosition,Model,platform::{PointerEventButton,WindowEvent}};
