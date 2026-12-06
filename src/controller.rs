@@ -201,6 +201,7 @@ pub struct Controller {
     snapshot: Json,
     has_snapshot: bool,
     requested_snapshot: bool,
+    startup_account_until: Option<std::time::Instant>,
     images: crate::images::Artwork,
     // Live local state that outlives a page switch (source keeps App mounted).
     pub page: String,
@@ -712,6 +713,7 @@ impl Controller {
             snapshot: snapshot::empty(),
             has_snapshot: false,
             requested_snapshot: false,
+            startup_account_until: None,
             images: crate::images::Artwork::new(),
             page: "home".to_string(),
             queue_updates: false,
@@ -867,7 +869,8 @@ impl Controller {
         };
         if !matches!(state, crate::domain::connection::Connection::Ready) {
             self.party_reads = PartyReads::default();
-            ui.set_booting(false);
+            self.startup_account_until = None;
+            ui.set_booting(matches!(state, crate::domain::connection::Connection::Connecting) && !self.has_snapshot);
             if let Some(dialog) = self.dialog.as_mut().filter(|d| d.kind == "import-path" && d.busy) {
                 dialog.busy = false;
                 dialog.target.clear();
@@ -880,15 +883,18 @@ impl Controller {
     pub fn initial(&mut self, ui: &App, wire: &Wire) {
         if std::mem::take(&mut self.backend_bootstrap_pending) {
             let backend_ready = !self.snapshot.child("credentialStore").is_some_and(|v|v.text("reason")==Some("AUTH_BACKEND_UNAVAILABLE"));
+            // Resolve the local account before optional component/runtime checks.
+            if backend_ready && self.implemented("account-refresh")
+                && self.send(ui,wire,"account-refresh",Vec::new(),"account-refresh").is_err() {
+                self.finish_startup_account(ui);
+            }
             if backend_ready && (self.page == "settings" || !SettingsVm::from_json(&self.snapshot).first_run_completed) {
                 self.check_local_provider(ui, wire);
             }
             if self.implemented("component-updates-plan") && !self.component_update_check_pending() {
                 let _=self.send(ui,wire,"component-updates-plan",Vec::new(),"startup-components");
             }
-            for method in ["account-refresh", "backend-refresh"] {
-                if backend_ready && self.implemented(method) { let _ = self.send(ui, wire, method, Vec::new(), method); }
-            }
+            if backend_ready && self.implemented("backend-refresh") { let _ = self.send(ui, wire, "backend-refresh", Vec::new(), "backend-refresh"); }
             if self.snapshot.child("runtime").and_then(|r| r.child("variants")).is_none() {
                 self.refresh_settings_runtimes(ui, wire);
             }
@@ -962,6 +968,10 @@ impl Controller {
     }
 
     pub fn frame(&mut self, ui: &App, wire: &Wire) {
+        if self.startup_account_until.is_some_and(|until| std::time::Instant::now() >= until) {
+            self.finish_startup_account(ui);
+            self.paint(ui);
+        }
         self.poll_retained_folder(ui);
         if self.can_offer_save_import()
             && self.dialog.is_none() && self.picker.is_none() && !self.detail.open && !ui.get_booting() {
@@ -2191,6 +2201,7 @@ impl Controller {
             _=>(),
         }
         if matches!(method.as_str(), "login" | "account-refresh" | "cancel-login" | "set-signin-browser") {
+            if method == "account-refresh" { self.finish_startup_account(ui); }
             if ok && label=="login-player" && result["player"].is_string() {
                 self.toast(ui,"success",&self.lang.t("ui.player_account_signed_in_ac36aa2"));
             }
@@ -2940,11 +2951,21 @@ impl Controller {
         // The host drains multiple Core frames before initial() runs. A
         // second snapshot must not cancel the pending startup account read.
         self.backend_bootstrap_pending |= first_snapshot || backend_activated;
-        ui.set_booting(false);
         self.apply_language();
         // Source `reconcileSettingsDraft`: refresh the draft only while the form
         // is untouched or the snapshot value changed since the last load.
         let settings = SettingsVm::from_json(&self.snapshot);
+        // The first games snapshot is real, but its account field is a
+        // placeholder until the bounded local credential observation settles.
+        let account_pending = next_auth.stored.is_none() && settings.first_run_completed
+            && self.implemented("account-refresh") && !self.snapshot.child("credentialStore")
+                .is_some_and(|provider| provider.text("reason") == Some("AUTH_BACKEND_UNAVAILABLE"));
+        if first_snapshot && self.requested_snapshot && ui.get_booting() && account_pending {
+            self.startup_account_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(8));
+            ui.set_boot_label(self.lang.text_cs("Loading your profile…", "Načítání tvého profilu…").into());
+        }
+        if !account_pending { self.finish_startup_account(ui); }
+        ui.set_booting(self.startup_account_until.is_some());
         if first_snapshot {
             if let Some(filters) = self.snapshot.child("settings").and_then(|settings| settings.child("libraryFilters")) {
                 if let Some(kind @ ("all" | "owned" | "gamepass" | "other")) = filters.text("kind") {
@@ -2985,6 +3006,10 @@ impl Controller {
     /// source's `useEffect` dependency lists do; it never repeats identically.
     pub fn take_initial_pending(&mut self) -> bool {
         std::mem::take(&mut self.initial_pending)
+    }
+
+    fn finish_startup_account(&mut self, ui: &App) {
+        if self.startup_account_until.take().is_some() { ui.set_booting(false); }
     }
 
     /// Visible Store products (flattened typed rows), for the bounded

@@ -1852,10 +1852,20 @@ fn user_report_startup_reads_account_once_even_if_snapshots_share_one_tick() {
     let ui=crate::generated::App::new().unwrap();
     let mut c=Controller::new(crate::i18n::Lang::new("en"));
     c.implemented.push("account-refresh".into());
+    c.implemented.push("get-snapshot".into());
     let (wire,frames)=crate::wire::Wire::capturing_for_tests();
-    let data=json!({"settings":{"firstRunCompleted":true},"auth":{"stored":null},"games":[]});
+    c.boot(&ui);
+    c.set_connection(&ui,crate::domain::connection::Connection::Connecting);
+    assert!(ui.get_booting(), "a connecting launcher is not an empty profile");
+    c.request_snapshot(&ui,&wire);
+    let request:Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+    assert_eq!(request["method"],"get-snapshot");
+    let snapshot_id=request["id"].as_str().unwrap();
+    let data=json!({"settings":{"firstRunCompleted":true},"auth":{"stored":null},"games":[{"id":"inert","title":"Saved game","installState":"ready","path":"/fixture"}]});
+    wire.complete_request(snapshot_id);
+    c.response(&ui,&wire,snapshot_id,true,&data,None);
     c.apply_snapshot(&ui,&data);
-    c.apply_snapshot(&ui,&data);
+    assert!(ui.get_booting(), "the first data frame does not yet know the saved account");
     c.initial(&ui,&wire);
     let req:Value=serde_json::from_slice(&frames.try_recv().expect("Startup account refresh was lost")[4..]).unwrap();
     assert_eq!(req["method"],"account-refresh");
@@ -1866,7 +1876,8 @@ fn user_report_startup_reads_account_once_even_if_snapshots_share_one_tick() {
     c.apply_snapshot(&ui,&signed);
     c.response(&ui,&wire,id,true,&signed["auth"],None);
     c.initial(&ui,&wire);
-    assert_ne!(ui.get_account_name(),"Sign in");
+    assert!(!ui.get_booting());
+    assert_eq!(ui.get_account_name(),"fixture-account");
     assert!(frames.try_recv().is_err(),"Passive account refresh must only run once");
 }
 

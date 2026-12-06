@@ -156,7 +156,6 @@ pub fn paint(ctrl: &mut Controller, ui: &App) {
     ui.set_credential_check_label(label.into());
     ui.set_credential_check_enabled(account_action.is_some() && (!account_busy || cancelling));
     ui.set_credential_check_busy(account_busy && !cancelling);
-    ui.set_booting(false);
 
     // ------------------------------------------------------------- sidebar
     let t = ctrl.lang().clone();

@@ -588,12 +588,10 @@ impl AuthVm {
             .clone()
             .or_else(|| self.player.clone())
             .or_else(|| self.username.clone())
-            .unwrap_or_else(|| {
-                if self.stored == Some(true) {
-                    t.t("ui.microsoft_account_6c2b1f2")
-                } else {
-                    t.t("ui.sign_in_bfd402b")
-                }
+            .unwrap_or_else(|| match self.stored {
+                Some(true) => t.t("ui.microsoft_account_6c2b1f2"),
+                Some(false) => t.t("ui.sign_in_bfd402b"),
+                None => t.t("ui.account_status_unavailable_3b97a47"),
             })
     }
 
