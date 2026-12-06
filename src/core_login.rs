@@ -110,6 +110,27 @@ pub(crate) fn browser_scratch(runtime:&Path)->io::Result<tempfile::TempDir>{
     tempfile::Builder::new().prefix("nxs-auth-")
         .permissions(std::fs::Permissions::from_mode(0o700)).tempdir_in(runtime)
 }
+pub(crate) fn scratch_for_browser(runtime:&Path,browser:&crate::core_login_browser::Launch)->io::Result<tempfile::TempDir>{
+    use std::os::unix::fs::{DirBuilderExt,MetadataExt};
+    let uid=std::fs::metadata("/proc/self")?.uid();
+    let check=|p:&Path|->io::Result<()> {
+        let m=std::fs::symlink_metadata(p)?;
+        if !p.is_absolute()||p.canonicalize()?!=p||!m.is_dir()||m.uid()!=uid||m.mode()&0o077!=0{return Err(crate::core::invalid("The desktop runtime directory is not private."));} Ok(())
+    };
+    check(runtime)?;
+    use crate::core_login_browser::Launch;
+    let app=match browser {Launch::Snap(app)=>format!("snap.{}",app.package),_=>return browser_scratch(runtime)};
+    {
+        // snap-confine gives each browser access to its own XDG runtime directory.
+        // Do not put an authentication profile in the user's persistent snap data.
+        let app=runtime.join(app);
+        match std::fs::DirBuilder::new().mode(0o700).create(&app){Ok(())=>(),Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>(),Err(e)=>return Err(e)}
+        check(&app)?;
+        // Keep Chromium's socket path short even with a ten-digit system UID.
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new().prefix("nx-").permissions(std::fs::Permissions::from_mode(0o700)).tempdir_in(app)
+    }
+}
 fn run(profile:&PathBuf,market:&str,cancel:&AtomicBool,tx:&mpsc::Sender<Event>,intent:&Intent)->Result<Completed,&'static str> {
     let browser=crate::core_login_browser::resolve(profile).map_err(|_|"The selected sign-in browser is unavailable.")?;
     let signer=match intent {
@@ -125,18 +146,11 @@ fn run(profile:&PathBuf,market:&str,cancel:&AtomicBool,tx:&mpsc::Sender<Event>,i
     // Use the owner's short runtime directory; this is not persistent storage.
     let runtime=std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
         .ok_or("The desktop runtime directory is unavailable.")?;
-    {
-        use std::os::unix::fs::MetadataExt;
-        let metadata=std::fs::symlink_metadata(&runtime).map_err(|_|"The desktop runtime directory is unavailable.")?;
-        if !runtime.is_absolute() || runtime.canonicalize().ok().as_ref()!=Some(&runtime) || !metadata.is_dir()
-            || metadata.uid()!=std::fs::metadata("/proc/self").map_err(|_|"Could not verify the desktop user.")?.uid()
-            || metadata.mode()&0o077!=0 {return Err("The desktop runtime directory is not private.");}
-    }
-    let scratch=browser_scratch(&runtime)
+    let scratch=scratch_for_browser(&runtime,&browser)
         .map_err(|_|"The private browser profile could not be created.")?;
     {
         use std::os::unix::ffi::OsStrExt;
-        if scratch.path().as_os_str().as_bytes().len()>48 {return Err("The browser runtime path is too long.");}
+        if !browser.is_firefox()&&scratch.path().as_os_str().as_bytes().len()>48 {return Err("The browser runtime path is too long.");}
     }
     let display=["DISPLAY","WAYLAND_DISPLAY","XAUTHORITY","XDG_RUNTIME_DIR","DBUS_SESSION_BUS_ADDRESS"].into_iter()
         .filter_map(|key|std::env::var(key).ok().map(|value|(key.to_owned(),value))).collect();
@@ -188,6 +202,16 @@ mod tests {
         let scratch=browser_scratch(base.path()).unwrap();
         assert_eq!(scratch.path().metadata().unwrap().permissions().mode() & 0o777,0o700);
         assert!(scratch.path().read_dir().unwrap().next().is_none());
+    }
+    #[test]
+    fn snap_scratch_is_ephemeral_and_rejects_redirected_or_shared_root(){
+        use std::os::unix::fs::{PermissionsExt,symlink};
+        let base=tempfile::tempdir().unwrap();let outside=tempfile::tempdir().unwrap();
+        std::fs::set_permissions(base.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
+        let app=base.path().join("snap.firefox");let open=||scratch_for_browser(base.path(),&crate::core_login_browser::test_snap("snap:firefox"));
+        symlink(outside.path(),&app).unwrap();assert!(open().is_err());assert!(outside.path().read_dir().unwrap().next().is_none());std::fs::remove_file(&app).unwrap();
+        let scratch=open().unwrap();let path=scratch.path().to_owned();assert_eq!(path.parent(),Some(app.as_path()));drop(scratch);assert!(!path.exists());
+        std::fs::set_permissions(&app,std::fs::Permissions::from_mode(0o770)).unwrap();assert!(open().is_err());
     }
     #[test]
     fn player_login_admits_only_the_captured_roles_and_verifies_an_unchanged_store() {

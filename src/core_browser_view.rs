@@ -106,8 +106,27 @@ mod tests {
     #[test]
     #[ignore = "real installed Firefox and anonymous Microsoft/Xodus window, provisions only a test device"]
     fn actual_xodus_firefox_host_context_then_cancel_without_account(){
-        hosted_context_cancel(PathBuf::from("/usr/bin/firefox").into(),"Firefox");
+        hosted_context_cancel(crate::core_login_browser::test_native_firefox(),"Firefox");
     }
+    #[test]
+    #[ignore = "installed Firefox Snap and anonymous Microsoft/Xodus window; no user login"]
+    fn actual_xodus_snap_firefox_context_then_cancel_without_account(){
+        hosted_context_cancel(crate::core_login_browser::test_snap("snap:firefox"),"Firefox (Snap)");
+    }
+    #[test]
+    #[ignore = "installed Chromium Snap and anonymous Microsoft/Xodus window; no user login"]
+    fn actual_xodus_snap_chromium_context_then_cancel_without_account(){
+        hosted_context_cancel(crate::core_login_browser::test_snap("snap:chromium"),"Chromium (Snap)");
+    }
+    #[test]
+    #[ignore = "installed Brave Snap and anonymous Microsoft/Xodus window; no user login"]
+    fn actual_xodus_snap_brave_context_then_cancel_without_account(){hosted_context_cancel(crate::core_login_browser::test_snap("snap:brave"),"Brave (Snap)");}
+    #[test]
+    #[ignore = "installed Vivaldi Snap and anonymous Microsoft/Xodus window; no user login"]
+    fn actual_xodus_snap_vivaldi_context_then_cancel_without_account(){hosted_context_cancel(crate::core_login_browser::test_snap("snap:vivaldi"),"Vivaldi (Snap)");}
+    #[test]
+    #[ignore = "installed Opera Snap and anonymous Microsoft/Xodus window; no user login"]
+    fn actual_xodus_snap_opera_context_then_cancel_without_account(){hosted_context_cancel(crate::core_login_browser::test_snap("snap:opera"),"Opera (Snap)");}
     #[test]
     #[ignore = "real installed user Flatpak Chrome and anonymous Microsoft/Xodus window"]
     fn actual_xodus_flatpak_chrome_host_context_then_cancel_without_account(){
@@ -117,8 +136,17 @@ mod tests {
     fn hosted_context_cancel(browser:crate::core_login_browser::Launch,label:&str){
         let slot=tempfile::Builder::new().prefix("firefox-ms-").tempdir_in(crate::core::profiles_root()).unwrap();
         let root=slot.path().join("service");
+        // Use a separate disposable preference profile so the signer's fresh profile
+        // path remains absent. Exercise the same picker/save/resolve path as the GUI.
+        let browser=if matches!(browser,crate::core_login_browser::Launch::Snap(_)) {
+            let pref_slot=tempfile::Builder::new().prefix("snap-picker-").tempdir_in(crate::core::profiles_root()).unwrap();
+            let pref=pref_slot.path().join("service");
+            let (_,key)=crate::core_login_browser::picker_options().into_iter().find(|(name,_)|name==label).expect("Snap missing from picker");
+            crate::core_login_browser::save(&pref,&key).unwrap();
+            let saved=crate::core_login_browser::resolve(&pref).unwrap();assert_eq!(saved,browser);saved
+        }else{browser};
         let runtime=std::env::var_os("XDG_RUNTIME_DIR").unwrap();
-        let scratch=tempfile::Builder::new().prefix("nxs-ffms-").tempdir_in(runtime).unwrap();
+        let scratch=crate::core_login::scratch_for_browser(Path::new(&runtime),&browser).unwrap();
         let display=["DISPLAY","WAYLAND_DISPLAY","XAUTHORITY","XDG_RUNTIME_DIR","DBUS_SESSION_BUS_ADDRESS"].into_iter()
             .filter_map(|key|std::env::var(key).ok().map(|value|(key.to_owned(),value))).collect();
         let signer=Signer::start(&root).unwrap();

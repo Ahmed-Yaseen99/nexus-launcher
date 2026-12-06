@@ -6,12 +6,13 @@ use serde_json::{json,Value};
 use crate::core::{beneath,invalid,profile_directory};
 const PREF:&str=".nexus-signin-browser-v1";
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub(crate) enum Launch {Native(PathBuf),Flatpak(crate::core_browser_flatpak::Flatpak)}
+pub(crate) enum Launch {Native(PathBuf),Flatpak(crate::core_browser_flatpak::Flatpak),Snap(&'static Snap)}
 impl From<PathBuf> for Launch {fn from(path:PathBuf)->Self {Self::Native(path)}}
 impl Launch {
  pub(crate) fn is_firefox(&self)->bool {
   match self {
    Self::Flatpak(app)=>crate::core_browser_flatpak::firefox(&app.app),
+   Self::Snap(app)=>app.key==SNAP_FIREFOX,
    Self::Native(path)=>BROWSERS.iter().filter(|b|matches!(b.id,"firefox"|"librewolf"|"zen"|"floorp"|"waterfox"))
     .any(|b|b.paths.iter().any(|raw|Path::new(raw)==path||Path::new(raw).canonicalize().ok().as_ref()==Some(path))),
   }
@@ -24,8 +25,26 @@ fn native_key(key:&str)->Option<(&'static Browser,Option<usize>)> {
   (index<browser.paths.len()).then_some((browser,Some(index)))
  }else{BROWSERS.iter().find(|b|b.id==key).map(|b|(b,None))}
 }
-fn known_key(key:&str)->bool {native_key(key).is_some()||crate::core_browser_flatpak::key_parts(key).is_some()}
+pub(crate) const SNAP_FIREFOX:&str="snap:firefox";
+#[derive(Debug,PartialEq,Eq)]
+pub(crate) struct Snap { key:&'static str, label:&'static str, pub(crate) package:&'static str, pub(crate) command:&'static str, pub(crate) binary:&'static str }
+const SNAPS:&[Snap]=&[
+ Snap{key:SNAP_FIREFOX,label:"Firefox (Snap)",package:"firefox",command:"firefox",binary:"usr/lib/firefox/firefox"},
+ Snap{key:"snap:chromium",label:"Chromium (Snap)",package:"chromium",command:"chromium",binary:"usr/lib/chromium-browser/chrome"},
+ Snap{key:"snap:brave",label:"Brave (Snap)",package:"brave",command:"brave",binary:"opt/brave.com/brave/brave"},
+ Snap{key:"snap:vivaldi",label:"Vivaldi (Snap)",package:"vivaldi",command:"vivaldi.vivaldi-stable",binary:"opt/vivaldi/vivaldi"},
+ Snap{key:"snap:opera",label:"Opera (Snap)",package:"opera",command:"opera",binary:"usr/bin/opera"},
+];
+fn snap_installed(app:&Snap)->bool {
+ let cli=Path::new("/usr/bin/snap");
+ let trusted=|path:&Path|path.metadata().is_ok_and(|m|m.is_file()&&m.uid()==0&&m.mode()&0o022==0&&m.mode()&0o111!=0);
+ let Ok(binary)=cli.canonicalize() else{return false};
+ trusted(&binary)&&["/snap","/var/lib/snapd/snap"].iter().map(Path::new).any(|root|
+  root.join("bin").join(app.command).canonicalize().is_ok_and(|p|p==binary)&&trusted(&root.join(app.package).join("current").join(app.binary)))
+}
+pub(crate) fn known_key(key:&str)->bool {SNAPS.iter().any(|a|a.key==key)||native_key(key).is_some()||crate::core_browser_flatpak::key_parts(key).is_some()}
 fn resolve_key(key:&str)->io::Result<Launch> {
+ if let Some(app)=SNAPS.iter().find(|a|a.key==key){return snap_installed(app).then_some(Launch::Snap(app)).ok_or_else(||invalid("The selected Snap browser is not installed"));}
  if key.starts_with("flatpak:") {
   crate::core_browser_flatpak::key_parts(key).ok_or_else(||invalid("Invalid Flatpak browser"))?;
 
@@ -55,16 +74,48 @@ const BROWSERS:&[Browser]=&[
 ];
 fn candidate(raw:&str)->Option<PathBuf> {
  let path=Path::new(raw).canonicalize().ok()?;let m=fs::metadata(&path).ok()?;
- (m.is_file()&&m.mode()&0o111!=0&&m.mode()&0o022==0&&(m.uid()==0||m.uid()==fs::metadata("/proc/self").ok()?.uid())).then_some(path)
+ if !m.is_file()||m.mode()&0o111==0||m.mode()&0o022!=0||(m.uid()!=0&&m.uid()!=fs::metadata("/proc/self").ok()?.uid()){return None;}
+ if path.starts_with("/snap") || path.starts_with("/var/lib/snapd") || path==Path::new("/usr/bin/snap") || path.starts_with("/usr/lib/snapd"){return None;}
+ // Ubuntu's transitional packages can install a shell wrapper at the native
+ // path. The confined browser cannot use the native adapter's private profile.
+ let mut file=File::open(&path).ok()?;let mut magic=[0;2];file.read_exact(&mut magic).ok()?;
+ if magic==*b"#!" {let mut script=String::new();file.take(16384).read_to_string(&mut script).ok()?;
+  if script.contains("/snap/bin/")||script.contains("/snapd/snap/bin/")||script.contains("snap run "){return None;}
+ }
+ Some(path)
 }
 fn executable(browser:&Browser)->Option<PathBuf> {
- browser.paths.iter().find_map(|raw|{
-  let path=Path::new(raw).canonicalize().ok()?;let m=fs::metadata(&path).ok()?;
-  // Only fixed installed candidates. Resolve package-maintained symlinks, but
-  // never take an executable/argument/profile path from IPC or saved settings.
-  (m.is_file()&&m.mode()&0o111!=0&&m.mode()&0o022==0&&(m.uid()==0||m.uid()==fs::metadata("/proc/self").ok()?.uid()))
-    .then_some(path)
- })
+ browser.paths.iter().find_map(|raw|candidate(raw))
+}
+
+/// Enumerate only installed identities understood by the same resolver used
+/// to save the preference. Never execute a desktop entry's Exec line.
+pub(crate) fn picker_options()->Vec<(String,String)> {
+ let mut rows=Vec::new();
+ for app in SNAPS.iter().filter(|a|snap_installed(a)){rows.push((app.label.into(),app.key.into()));}
+ for b in BROWSERS.iter().filter(|b|b.supported) {
+  let mut seen=std::collections::HashSet::new();
+  for (i,raw) in b.paths.iter().enumerate() {
+   if candidate(raw).is_some_and(|p|seen.insert(p)) {
+    rows.push((format!("{} ({raw})",b.label),format!("native:{}:{i}",b.id)));
+   }
+  }
+ }
+ if crate::core_browser_flatpak::binary().is_some(){
+  let user=std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(||std::env::var_os("HOME").map(|h|PathBuf::from(h).join(".local/share")));
+  for base in user.into_iter().chain([PathBuf::from("/var/lib")]) {
+   for &(app,label) in crate::core_browser_flatpak::APPS {
+    let desktop=base.join("flatpak/exports/share/applications").join(format!("{app}.desktop"));
+    if let Some(key)=desktop.to_str().and_then(|d|crate::core_browser_flatpak::application_key(app,d).ok()) {
+     if !rows.iter().any(|(_,id)|id==&key) && resolve_key(&key).is_ok() {
+      let (install,_,_,branch)=crate::core_browser_flatpak::key_parts(&key).unwrap();
+      rows.push((format!("{label} (Flatpak, {install}, {branch})"),key));
+     }
+    }
+   }
+  }
+ }
+ rows
 }
 fn read_choice(dir:&File,owner:u32)->io::Result<Option<String>> {
  let file=match OpenOptions::new().read(true).custom_flags((OFlag::O_NOFOLLOW|OFlag::O_NONBLOCK).bits()).open(beneath(dir).join(PREF)) {
@@ -80,29 +131,11 @@ pub(crate) fn choice(profile:&Path)->Option<String> {
  let owner=fs::metadata("/proc/self").ok()?.uid();let dir=profile_directory(profile,owner).ok()?;
  read_choice(&dir,owner).ok().flatten()
 }
-pub(crate) fn from_choice(choice:&crate::platform::browser_chooser::Choice)->Result<String,&'static str> {
- if let Some(app)=choice.flatpak.as_deref() {
-
-  return crate::core_browser_flatpak::application_key(app,choice.desktop.as_deref().ok_or("The Flatpak desktop identity is missing.")?);
- }
- if !Path::new(&choice.executable).is_absolute(){return Err("The selected application's executable could not be resolved.");}
- let executable=Path::new(&choice.executable).canonicalize().map_err(|_|"The selected application is unavailable.")?;
- from_application(executable.to_str().ok_or("The selected executable path is invalid.")?)
-}
-pub(crate) fn from_application(exe:&str)->Result<String,&'static str> {
- for browser in BROWSERS {
-  let index=browser.paths.iter().position(|raw| {
-   exe==*raw || Path::new(raw).file_name().and_then(|s|s.to_str())==Some(exe)
-    || Path::new(raw).canonicalize().ok().as_deref()==Some(Path::new(exe))
-  });
-  let Some(index)=index else {continue;};
-  if !browser.supported {return Err("The selected browser's sign-in adapter is not implemented. No other browser was opened.");}
-  if candidate(browser.paths[index]).is_none(){return Err("The selected browser is no longer installed.");}
-  return Ok(format!("native:{}:{index}",browser.id));
- }
- Err("This application has no supported sign-in adapter. No other browser was selected.")
-}
-pub(crate) fn any_supported()->bool {BROWSERS.iter().any(|b|b.supported&&executable(b).is_some())||crate::core_browser_flatpak::binary().is_some()}
+pub(crate) fn any_supported()->bool {BROWSERS.iter().any(|b|b.supported&&executable(b).is_some())||SNAPS.iter().any(snap_installed)||crate::core_browser_flatpak::binary().is_some()}
+#[cfg(test)]
+pub(crate) fn test_snap(key:&str)->Launch {Launch::Snap(SNAPS.iter().find(|a|a.key==key).unwrap())}
+#[cfg(test)]
+pub(crate) fn test_native_firefox()->Launch {resolve_key("firefox").expect("requires a supported native Firefox installation, not a Snap wrapper")}
 #[cfg(test)]
 pub(crate) fn test_browser()->Option<PathBuf> {BROWSERS.iter().filter(|b|b.supported).find_map(executable)}
 pub(crate) fn resolve(profile:&Path)->io::Result<Launch> {
@@ -111,10 +144,11 @@ pub(crate) fn resolve(profile:&Path)->io::Result<Launch> {
 }
 pub(crate) fn projection(profile:&Path)->Value {
  let selected=choice(profile);
- let choices:Vec<_>=BROWSERS.iter().filter(|b|executable(b).is_some())
-  .map(|b|json!({"id":b.id,"label":b.label,"supported":b.supported})).collect();
+ let mut choices:Vec<_>=BROWSERS.iter().filter(|b|executable(b).is_some())
+   .map(|b|json!({"id":b.id,"label":b.label,"supported":b.supported})).collect();
+ for app in SNAPS.iter().filter(|a|snap_installed(a)){choices.push(json!({"id":app.key,"label":app.label,"supported":true}));}
  let ready=resolve(profile).is_ok();
- let label=selected.as_deref().and_then(|id|BROWSERS.iter().find(|b|b.id==id)).map(|b|b.label);
+ let label=selected.as_deref().and_then(|id|SNAPS.iter().find(|a|a.key==id).map(|a|a.label).or_else(||native_key(id).map(|(b,_)|b.label)));
  json!({"selected":selected,"label":label,"ready":ready,"choices":choices})
 }
 pub(crate) fn save(profile:&Path,id:&str)->io::Result<Value> {
@@ -129,15 +163,31 @@ pub(crate) fn save(profile:&Path,id:&str)->io::Result<Value> {
 mod tests {
  use super::*;
  #[test]
+ fn snap_identity_is_exact_and_never_resolves_to_native() {
+  for bad in ["snap", "snap:chrome", "snap:chromium --user-data-dir=/tmp", "snap:firefox --profile", "snap:firefox:beta", "/snap/bin/firefox"] {assert!(!known_key(bad));assert!(resolve_key(bad).is_err());}
+  for app in SNAPS {assert!(known_key(app.key));let actual=resolve_key(app.key);assert_eq!(actual.is_ok(),snap_installed(app));
+   if let Ok(launch)=actual{assert_eq!(launch,Launch::Snap(app));assert_eq!(launch.is_firefox(),app.key==SNAP_FIREFOX);}}
+ }
+ #[test]
+ fn snap_wrapper_is_not_a_native_adapter_even_through_an_alias() {
+  use std::os::unix::fs::{symlink,PermissionsExt};
+  let dir=tempfile::tempdir().unwrap();let target=dir.path().join("firefox");let alias=dir.path().join("firefox-alias");
+  fs::write(&target,b"#!/bin/sh\nexec /snap/bin/firefox \"$@\"\n").unwrap();
+  fs::set_permissions(&target,fs::Permissions::from_mode(0o755)).unwrap();symlink(&target,&alias).unwrap();
+  for path in [&target,&alias] {assert!(candidate(path.to_str().unwrap()).is_none());}
+  fs::write(&target,b"#!/bin/sh\nexec /usr/lib/firefox/firefox \"$@\"\n").unwrap();
+  assert_eq!(candidate(alias.to_str().unwrap()),Some(target));
+ }
+ #[test]
  fn native_application_identity_cannot_become_a_command_or_another_browser() {
   for value in ["/bin/sh", "sh -c google-chrome", "google-chrome --profile=/home/user", "flatpak", "unknown-browser"] {
-   assert!(from_application(value).is_err());
+   assert!(!known_key(value));assert!(resolve_key(value).is_err());
   }
-  if candidate("/usr/bin/google-chrome-stable").is_some() {assert_eq!(from_application("google-chrome-stable"),Ok("native:chrome:0".into()));}
+  for (_,key) in picker_options(){assert!(known_key(&key));assert!(resolve_key(&key).is_ok());}
   assert!(native_key("native:chrome:999").is_none());assert!(native_key("native:unknown:0").is_none());
   let (browser,index)=native_key("native:chrome:1").unwrap();assert_eq!(index,Some(1));
   if candidate(browser.paths[1]).is_none()&&executable(browser).is_some(){assert!(resolve_key("native:chrome:1").is_err());}
-  for raw in browser.paths {if let Some(path)=candidate(raw){let key=from_application(raw).unwrap();assert_eq!(resolve_key(&key).unwrap(),Launch::Native(path));}}
+  for (i,raw) in browser.paths.iter().enumerate(){if let Some(path)=candidate(raw){assert_eq!(resolve_key(&format!("native:chrome:{i}")).unwrap(),Launch::Native(path));}}
  }
  #[test]
  fn selection_is_explicit_fixed_and_never_uses_the_bundle_or_a_foreign_command() {

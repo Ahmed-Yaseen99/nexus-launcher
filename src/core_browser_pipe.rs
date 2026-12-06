@@ -80,6 +80,17 @@ impl ChromiumPipe {
         let profile = format!("--user-data-dir={}", scratch.join("profile").to_str().ok_or_else(fault)?);
         use crate::core_login_browser::Launch;
         let mut command = match browser {
+            Launch::Snap(_) if browser.is_firefox()=>return Err(fault()),
+            Launch::Snap(app)=>{
+                // Keep Snap confinement but skip the package launcher: it imports profiles
+                // and sources the user's chromium-browser.init. No user text is shell code.
+                let mut c=Command::new("/usr/bin/snap");
+                c.args(["run","--shell",app.command,"-c",r#"export HOME="$1" TMPDIR="$1/tmp" BRAVE_CONFIG_HOME="$1/config" CHROME_CONFIG_HOME="$1/config" XDG_CONFIG_HOME="$1/config" XDG_CACHE_HOME="$1/cache" XDG_DATA_HOME="$1/data" XDG_STATE_HOME="$1/state"; exe="$SNAP/$2"; shift 2; exec "$exe" "$@" 3<&0 4>&1 </dev/null >/dev/null"#,"nexus-chromium"]).arg(scratch).arg(app.binary);
+                // Vivaldi's extension-based UI can stall CDP attachment on first start.
+                // Use the same sandboxed Vivaldi binary in its standard Chromium UI.
+                if app.package=="vivaldi" {c.arg("--disable-vivaldi");}
+                c
+            }
             Launch::Native(binary)=>Command::new(binary),
             Launch::Flatpak(app)=>{
                 let mut c=Command::new(&app.binary);
@@ -108,11 +119,12 @@ impl ChromiumPipe {
                 command.env(key, value);
             }
         }
-        if matches!(browser,Launch::Flatpak(_)) {
+        if matches!(browser,Launch::Flatpak(_)|Launch::Snap(_)) {
             for name in ["profile","config","cache","data","state","tmp"] {std::fs::create_dir(scratch.join(name))?;}
             // Only the launcher needs installed-app metadata from the real XDG
             // directories. The inner browser receives the private ones above.
-            for key in ["HOME","XDG_DATA_HOME","XDG_CONFIG_HOME"] {
+            let outer:&[&str]=if matches!(browser,Launch::Snap(_)){&["HOME"]}else{&["HOME","XDG_DATA_HOME","XDG_CONFIG_HOME"]};
+            for &key in outer {
                 if let Some(value)=std::env::var_os(key){command.env(key,value);} else {command.env_remove(key);}
             }
             command.stdin(Stdio::from(input)).stdout(Stdio::from(output));

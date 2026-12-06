@@ -147,10 +147,21 @@ fn translated_headers_preserve_cookie_parts_and_redirect_attribution() {
 #[test]
 #[ignore = "requires installed Firefox; local document only, no account or Microsoft"]
 fn actual_rust_firefox_preload_headers_unique_realm_and_clean_close() {
+    real_firefox_round_trip(crate::core_login_browser::test_native_firefox());
+}
+
+#[test]
+#[ignore = "requires installed Firefox Snap and snapd; local document only, no account"]
+fn actual_firefox_snap_private_profile_and_clean_close() {
+    assert!(crate::core_login_browser::picker_options().iter().any(|(_,id)|id==crate::core_login_browser::SNAP_FIREFOX));
+    real_firefox_round_trip(crate::core_login_browser::test_snap("snap:firefox"));
+}
+
+fn real_firefox_round_trip(launch:Launch) {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").unwrap();
-    let scratch = crate::core_login::browser_scratch(Path::new(&runtime)).unwrap();
-    let launch = Launch::Native(Path::new("/usr/bin/firefox").canonicalize().unwrap());
+    let scratch = crate::core_login::scratch_for_browser(Path::new(&runtime),&launch).unwrap();
     let firefox = FirefoxPipe::headless(scratch.path(), &launch).unwrap();
+    assert!(scratch.path().join("profile/.parentlock").is_file());
     let mut pipe = BrowserPipe::Firefox(firefox);
     assert!(
         pipe.startup_call("Browser.getVersion", json!({})).unwrap()["product"]
@@ -284,5 +295,6 @@ fn actual_rust_firefox_preload_headers_unique_realm_and_clean_close() {
     }
     pipe.close().unwrap();
     server.join().unwrap();
+    scratch.close().unwrap();
     println!("PASS actual Rust Firefox adapter: fresh owned process, preload channel, initial headers, exact unique-realm origin and clean close. No Microsoft/account used.");
 }

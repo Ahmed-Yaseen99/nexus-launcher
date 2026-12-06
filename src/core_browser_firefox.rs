@@ -127,7 +127,16 @@ user_pref("browser.download.manager.addToRecentDocs",false);
 "#,
         )?;
         let mut command = match launch {
+            Launch::Snap(_) if !launch.is_firefox() => return Err(fault()),
             Launch::Native(binary) => Command::new(binary),
+            Launch::Snap(_) => {
+                // Use the Firefox snap's own confinement and desktop command-chain,
+                // but not its first-run launcher (which imports personal profiles).
+                // The script is constant. Paths and browser flags are separate argv.
+                let mut c = Command::new("/usr/bin/snap");
+                c.args(["run", "--shell", "firefox", "-c", r#"export HOME="$1" TMPDIR="$1/tmp" XDG_CONFIG_HOME="$1/config" XDG_CACHE_HOME="$1/cache" XDG_DATA_HOME="$1/data" XDG_STATE_HOME="$1/state"; shift; exec "$SNAP/usr/lib/firefox/firefox" "$@""#, "nexus-firefox"]).arg(scratch);
+                c
+            }
             Launch::Flatpak(app) => {
                 let mut c = Command::new(&app.binary);
                 c.args([
@@ -186,6 +195,11 @@ user_pref("browser.download.manager.addToRecentDocs",false);
                     command.env_remove(key);
                 }
             }
+        }
+        if matches!(launch, Launch::Snap(_)) {
+            // snapd sets up the real user's namespace; the inner command above
+            // restores the private HOME before the browser itself starts.
+            command.env("HOME", std::env::var_os("HOME").ok_or_else(fault)?);
         }
         if headless {
             command.arg("--headless");
