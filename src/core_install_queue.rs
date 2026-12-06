@@ -255,7 +255,8 @@ impl Queue {
         self.send.as_ref()?.try_send(Control::Cancel(send)).ok()?;
         Some(receive)
     }
-    /// Normal shutdown settles the current transfer, not new add-on transfers.
+    /// Normal shutdown settles the current transfer without resuming a paused
+    /// download or starting new add-on transfers.
     pub(crate) fn drain(&self) {
         if let Some(c) = &self.send {
             let _ = c.try_send(Control::Drain);
@@ -432,6 +433,41 @@ mod tests {
     }
 
     #[test]
+    fn quit_does_not_resume_a_paused_download_and_keeps_its_checkpoint() {
+        use std::{fs, os::unix::fs::DirBuilderExt, process::Command};
+        let slot = tempfile::Builder::new().prefix("quit-paused-").tempdir_in(crate::core::profiles_root()).unwrap();
+        let profile = slot.path().join("service");
+        let stage = profile.join("Games/inert");
+        for path in [&profile, &profile.join("Games"), &stage] {
+            fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        }
+        let uid = fs::metadata("/proc/self").unwrap().uid();
+        let dir = crate::core::profile_directory(&profile, uid).unwrap();
+        dir.try_lock().unwrap();
+        let receipt = crate::core_install_state::Receipt::begin(&dir, uid, "inert", "AAA000000001", "AAA000000001",
+            "12345678-1234-abcd-9876-123456789abc", "CZ", "Inert").unwrap();
+        let stamp = crate::core_install_state::receipt_version(&dir, uid, "inert").unwrap();
+        let checkpoint = stage.join(".nexus-streaming-v1.jsonl");
+        fs::write(&checkpoint, b"untouched inert checkpoint").unwrap();
+        let unexpected_control = slot.path().join("unexpected-control");
+        let mut child = Command::new("/bin/sh");
+        child.env_clear().arg("-c").arg(r#"
+            printf '%s\n' 'NEXUS_PROGRESS {"schema":1,"event":"progress","sequence":1,"phase":"downloading","completedBytes":7,"totalBytes":20,"bytesPerSecond":0,"paused":true,"canPause":true}'
+            if IFS= read -r line; then printf '%s\n' "$line" > "$1"; fi
+            exit 42
+        "#).arg("inert-downloader").arg(&unexpected_control);
+        let (tx, rx) = mpsc::sync_channel(4);
+        tx.send(Control::Drain).unwrap();
+        let row = Mutex::new(json!({"kind":"install","status":"paused"}));
+        assert!(!drive(Job::spawn(&mut child, receipt).unwrap(), &row, &rx).unwrap());
+        assert!(!unexpected_control.exists(), "Quit must not instruct the downloader to resume");
+        assert_eq!(row.into_inner().unwrap()["status"], "cancelled");
+        assert_eq!(crate::core_install_state::receipt_version(&dir, uid, "inert").unwrap(), stamp);
+        assert_eq!(fs::read(checkpoint).unwrap(), b"untouched inert checkpoint");
+        assert_eq!(Queue::checkpoint(&profile, "inert").unwrap().0["status"], "paused");
+    }
+
+    #[test]
     fn download_telemetry_keeps_last_counters_when_owned_child_exits_in_one_poll() {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt};
         let slot=tempfile::Builder::new().prefix("telemetry-terminal-").tempdir_in(crate::core::profiles_root()).unwrap();
@@ -592,9 +628,12 @@ fn drive(mut job: Job<'_>, row: &Mutex<Value>, rx: &mpsc::Receiver<Control>) -> 
                 return Err(job.license_failure().map_or_else(||invalid(fallback),io::Error::other));
             }
         }
-        if draining && cancel_reply.is_none() && !job.control_pending() {
-            if update && !interrupted_on_close && job.cancel_keep().is_ok() { interrupted_on_close = true; }
-            else if !update && job.paused() { job.set_paused(false)?; }
+        // A paused stream already holds an owned recoverable stage. Stop it
+        // through the existing keep-files path; resume would turn Quit into
+        // waiting for the entire download, and could start writing again.
+        if draining && (update || job.paused()) && !interrupted_on_close && cancel_reply.is_none()
+            && !job.control_pending() && job.cancel_keep().is_ok() {
+            interrupted_on_close = true;
         }
         match rx.recv_timeout(Duration::from_millis(30)) {
             Ok(Control::Pause(paused, reply)) => {
