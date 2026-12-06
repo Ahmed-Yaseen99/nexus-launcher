@@ -265,7 +265,8 @@ impl Queue {
     pub(crate) fn play_lease(&self,auth:&Value,game:&Value)->Option<crate::core_install::DownloadPlay> {
         if !*self.live.lock().ok()? {return None;}
         let row=self.row.lock().ok()?;
-        if row["id"]!=self.id || row["kind"]!="install" || !row["gameId"].is_null() || row["cancelling"]==true ||
+        if row["cancelling"]==true || game["id"].as_str().is_none() ||
+            !matches!(row["kind"].as_str(),Some("install"|"update"|"content")) || row["gameId"]==game["id"] ||
             !matches!(row["status"].as_str(),Some("running"|"paused")) {return None;}
         let loan=self.play_loan.lock().ok()?;
         let loan=loan.as_ref().filter(|loan|loan.permits_account(auth,game))?;
@@ -388,6 +389,7 @@ fn perform(
                 product: s.offer.into(),
                 content: s.content.into(),
             },
+            None,
         )?;
         if account.is_some_and(|expected|!p.account_matches(expected)) || s.parent_key.as_ref().is_some_and(|key|
             !crate::core_game_content::queued_target(&profile,&parent).is_ok_and(|(actual,imported)|!imported&&actual==*key)) {
@@ -400,10 +402,13 @@ fn perform(
         };
         row.lock().unwrap()["title"] = p.title.clone().into();
         set_destination(row, &command);
-        drive_with_limit(&profile, live, &mut command, |c|Job::spawn(c,receipt),row,rx)?;
+        *play_loan.lock().unwrap() = p.lend_play(&command).ok();
+        let result=drive_with_limit(&profile, live, &mut command, |c|Job::spawn(c,receipt),row,rx);
+        *play_loan.lock().unwrap() = None;
+        result?;
         return Ok(());
     }
-    let addons = {
+    let (addons, bundle_lease, bundle_account) = {
         let p = match during_play {
             Some(transfer)=>Prepared::capture_during_play(&profile,configured,s.market,s.offer,s.content,s.library,transfer)?,
             None=>Prepared::capture_bundle(&profile,configured,s.market,s.offer,s.content,s.library,&s.addons)?,
@@ -418,14 +423,14 @@ fn perform(
         };
         row.lock().unwrap()["title"] = p.title.clone().into();
         set_destination(row, &command);
-        // Publish only the exact, already verified standalone destination. A
-        // resumed or selected add-on chain can never lend its operation lease.
-        *play_loan.lock().unwrap()=if !recover && p.addons.is_empty(){p.lend_play(&command).ok()}else{None};
+        // All future writes in the bundle must remain outside the game even
+        // after Play clones this lease and the current base worker has exited.
+        *play_loan.lock().unwrap()=bundle_play_loan(&command, &p, id).ok();
         let transfer=drive_with_limit(&profile, live, &mut command, |c|Job::spawn(c,receipt),row,rx);
         *play_loan.lock().unwrap()=None;
         if !transfer? {return Ok(());}
-        p.addons.clone()
-    }; // Release the base profile lease before preparing the next content.
+        (p.addons.clone(), (!p.addons.is_empty()).then(||p.lease().try_clone()).transpose()?, p.account().to_owned())
+    };
     for (index, addon) in addons.iter().enumerate() {
         while let Ok(control) = rx.try_recv() {
             match control {
@@ -448,22 +453,104 @@ fn perform(
             s.market,
             id,
             addon.clone(),
+            bundle_lease.as_ref(),
         )?;
-        if account.is_some_and(|account|!p.account_matches(account)) {
+        if !p.account_matches(&bundle_account) {
             return Err(invalid("The current Store account no longer matches this queued add-on"));
         }
         let (mut command, receipt) = p.claim(configured, &child)?;
         row.lock().unwrap()["title"] = p.title.clone().into();
         set_destination(row, &command);
-        if !drive_with_limit(&profile, live, &mut command, |c|Job::spawn(c,receipt),row,rx)? {
+        *play_loan.lock().unwrap() = protect_bundle_stages(p.lend_play(&command), &command, id, &addons[index+1..]).ok();
+        let result=drive_with_limit(&profile, live, &mut command, |c|Job::spawn(c,receipt),row,rx);
+        *play_loan.lock().unwrap() = None;
+        if !result? {
             return Ok(());
         }
     }
     Ok(())
 }
+
+fn bundle_play_loan(command:&std::process::Command, prepared:&Prepared, id:&str) -> io::Result<crate::core_install::DownloadPlay> {
+    protect_bundle_stages(prepared.lend_play(command),command,id,&prepared.addons)
+}
+fn protect_bundle_stages(loan:io::Result<crate::core_install::DownloadPlay>, command:&std::process::Command, id:&str, addons:&[Addon]) -> io::Result<crate::core_install::DownloadPlay> {
+    let mut loan=loan?;
+    if !addons.is_empty() {
+        let root=command.get_current_dir().and_then(Path::parent).ok_or_else(||invalid("Missing bundle destination"))?;
+        for addon in addons {
+            loan=loan.protect_path(&root.join(format!("{id}-{}",addon.product)))?;
+        }
+    }
+    Ok(loan)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn play_loan_accepts_disjoint_live_install_update_and_dlc_only() {
+        use std::fs::File;
+        let slot=tempfile::tempdir().unwrap();
+        let path=slot.path().canonicalize().unwrap();
+        let download=path.join("download");
+        std::fs::create_dir(&download).unwrap();
+        let lease=File::open(&path).unwrap();
+        lease.try_lock().unwrap();
+        let loan=crate::core_install::DownloadPlay::capture(&lease,"fixture",&download).unwrap();
+        drop(lease);
+        let queue=Queue{id:"bundle-task".into(),row:Arc::new(Mutex::new(Value::Null)),live:Arc::new(Mutex::new(true)),
+            play_loan:Arc::new(Mutex::new(Some(loan))),send:None,worker:None};
+        let auth=json!({"stored":true,"username":"fixture"});
+        let game=json!({"id":"other-game","licenseAccount":"fixture"});
+        for (kind,task,game_id) in [("install","bundle-task",Value::Null),("update","bundle-task",json!("updated-game")),
+                                    ("content","bundle-task-child",json!("content-parent"))] {
+            for status in ["running","paused"] {
+                *queue.row.lock().unwrap()=json!({"id":task,"kind":kind,"gameId":game_id,"status":status});
+                assert!(queue.play_lease(&auth,&game).is_some(),"{kind} {status}");
+                assert!(queue.play_lease(&auth,&json!({"id":"different","licenseAccount":"other@example.test"})).is_none());
+                if game_id.is_string() {assert!(queue.play_lease(&auth,&json!({"id":game_id})).is_none());}
+            }
+        }
+        queue.row.lock().unwrap()["cancelling"]=true.into();
+        assert!(queue.play_lease(&auth,&game).is_none());
+        queue.row.lock().unwrap()["cancelling"]=false.into();
+        *queue.live.lock().unwrap()=false;
+        assert!(queue.play_lease(&auth,&game).is_none());
+        *queue.live.lock().unwrap()=true;
+        let play=queue.play_lease(&auth,&game).unwrap();
+        drop(queue);
+        let outsider=File::open(&path).unwrap();
+        assert!(outsider.try_lock().is_err(),"Play keeps the original descriptor locked after transfer exits");
+        drop(play);
+        outsider.try_lock().unwrap();
+    }
+
+    #[test]
+    fn play_loan_protects_future_bundle_stages_during_base_and_early_addon() {
+        use std::os::unix::fs::symlink;
+        let slot=tempfile::tempdir().unwrap();
+        let root=slot.path().canonicalize().unwrap();
+        let lease=std::fs::File::open(&root).unwrap();
+        lease.try_lock().unwrap();
+        let base=root.join("Game Name");
+        let early=root.join("task-AAA000000001");
+        let later=root.join("task-AAA000000002");
+        std::fs::create_dir(&base).unwrap();
+        std::fs::create_dir(&early).unwrap();
+        symlink(&root,root.join("alias")).unwrap();
+        let addon=Addon{product:"AAA000000002".into(),content:"unused".into()};
+        for stage in [&base,&early] {
+            let mut command=std::process::Command::new("unused");
+            command.current_dir(stage);
+            let loan=protect_bundle_stages(crate::core_install::DownloadPlay::capture(&lease,"fixture",stage),&command,"task",std::slice::from_ref(&addon)).unwrap();
+            assert!(loan.check_paths(&[&later.join("prefix")]).is_err());
+            assert!(loan.check_paths(&[&root.join("alias/task-AAA000000002/prefix")]).is_err());
+            assert!(loan.check_paths(&[&root]).is_err());
+            assert!(loan.check_paths(&[&root.join("another-game")]).is_ok());
+        }
+    }
+
     #[test]
     fn content_license_stderr_takes_the_real_install_failure_path() {
         use std::os::unix::fs::{DirBuilderExt,MetadataExt};

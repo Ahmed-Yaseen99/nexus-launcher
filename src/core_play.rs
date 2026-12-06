@@ -451,6 +451,9 @@ impl Session {
         let mut achievement_title = None;
         let mut invite_unavailable = if offline {"offline"} else {"unsupported-runtime"};
         let mut runtime_lease=None;
+        let mut transfer_paths=Vec::new();
+        let mut imported_content=None;
+        let mut native_content=None;
         // Resolved once from the preference and the captured runtime. The
         // account service is independent of the runtime's save provider mode.
         let mut cloud_saves_disabled = false;
@@ -478,8 +481,19 @@ impl Session {
             // never change the prefix or start a half-configured session.
             cloud_saves_disabled = cloud_save_policy(game, &context.runtime)?;
             if let Some(transfer)=download.as_ref() {
-                let content=data_root.join("content");
-                transfer.check_paths(&[&path,&context.paths.compatibility,&context.paths.legacy_wine,&root,&content])?;
+                transfer_paths.extend([path.clone(),context.paths.compatibility.clone(),context.paths.legacy_wine.clone(),root.clone()]);
+                if game["origin"]=="import" {
+                    // Capture once. If optional discovery failed (or found
+                    // nothing), Play will not consume the DLC location.
+                    let content=crate::core_legacy_content::roots(game);
+                    transfer_paths.extend(content.as_ref().ok().and_then(|content|content.protected_bucket.clone()));
+                    imported_content=Some(content);
+                } else {
+                    let (roots,paths)=crate::core_install_state::content_roots(profile,&lease,owner,id)?;
+                    transfer_paths.extend(paths);
+                    native_content=Some(roots);
+                }
+                transfer.check_paths(&transfer_paths.iter().map(PathBuf::as_path).collect::<Vec<_>>())?;
             }
             check()?;
             let vc_required=crate::core_vc_runtime::automatic_prerequisite(&path,&context,download.is_some())?;
@@ -656,7 +670,7 @@ impl Session {
         // Content roots/hints describe validated files, never account ownership.
         // The SDK and runtime still validate each add-on's actual license.
         if game["origin"] == "import" {
-            match crate::core_legacy_content::roots(game) {
+            match imported_content.unwrap_or_else(||crate::core_legacy_content::roots(game)) {
                 Ok(content)=>{
                     if !content.paths.is_empty(){command.env("XODUS_CONTENT_ROOTS",content.paths.join(";"));}
                     if !content.products.is_empty(){command.env("NEXUS_RELATED_PRODUCT_IDS",content.products.join(","));}
@@ -664,7 +678,10 @@ impl Session {
                 Err(_)=>language_warnings.push("Original managed DLC discovery is unavailable. The base game can continue, but some installed content may not appear."),
             }
         } else {
-            let content = crate::core_install_state::content_roots(profile, &lease, owner, id)?;
+            let content = match native_content {
+                Some(roots)=>roots,
+                None=>crate::core_install_state::content_roots(profile,&lease,owner,id)?.0,
+            };
             if !content.is_empty() {
                 command.env("XODUS_CONTENT_ROOTS", content.join(";"));
             }
@@ -680,7 +697,8 @@ impl Session {
         game_path(profile, game)?;
         if let Some(transfer)=download.as_ref() {
             if !transfer.permits_account(&status(profile)?,game) {return Err(invalid("The Store account changed before launch"));}
-            transfer.check_paths(&[&path,&compat,&runtime.path])?;
+            transfer_paths.extend([compat.clone(),runtime.path.clone()]);
+            transfer.check_paths(&transfer_paths.iter().map(PathBuf::as_path).collect::<Vec<_>>())?;
         }
         access.recheck(profile,&lease)?;
         access.apply(&mut command);

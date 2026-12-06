@@ -474,7 +474,7 @@ fn verify_content(profile:&File,owner:u32,stage:&File,row:&Value)->io::Result<Va
     if base["base"]!=row["base"]{return Err(invalid("Content parent identity changed"));}
     crate::core_content_files::verify(&parent_dir,stage,owner,row["base"].as_str().ok_or_else(||invalid("Invalid base"))?,row["offer"].as_str().ok_or_else(||invalid("Invalid add-on"))?,row["family"].as_str().ok_or_else(||invalid("Invalid content family"))?)
 }
-fn content_entries(profile:&Path,dir:&File,owner:u32,parent:&str)->io::Result<Vec<(String,String)>> {
+fn content_entries(profile:&Path,dir:&File,owner:u32,parent:&str)->io::Result<Vec<(PathBuf,String)>> {
     parent_game(dir,owner,parent)?;let mut roots=Vec::new();
     for (i,entry) in fs::read_dir(beneath(dir))?.enumerate(){
         if i>=2048{return Err(invalid("Too many profile entries"));}let entry=entry?;let name=entry.file_name();
@@ -483,14 +483,16 @@ fn content_entries(profile:&Path,dir:&File,owner:u32,parent:&str)->io::Result<Ve
         if row["kind"]!="content"||row["parentInstall"]!=parent||row["state"]!="complete"{continue;}
         let stage=checked_stage(dir,owner,leaf,&row)?;verify_content(dir,owner,&stage,&row)?;
         let root=crate::core_game_libraries::recorded(profile,dir,owner,&row["library"])?;
-        let path=root.path.join(leaf);let path=path.to_str().filter(|s|s.len()+2<260&&!s.contains(';')&&!s.chars().any(char::is_control)).ok_or_else(||invalid("Content path exceeds runtime limits"))?;
-        let product=row["offer"].as_str().filter(|p|product_id(p)).ok_or_else(||invalid("Invalid installed add-on product"))?;roots.push((format!("Z:{}",path.replace('/',"\\")),product.to_owned()));
-        if roots.len()>128||roots.iter().map(|(path,_)|path.len()).sum::<usize>()+roots.len()>16000{return Err(invalid("Content roots exceed runtime limits"));}
+        let path=root.path.join(leaf);let _=path.to_str().filter(|s|s.len()+2<260&&!s.contains(';')&&!s.chars().any(char::is_control)).ok_or_else(||invalid("Content path exceeds runtime limits"))?;
+        let product=row["offer"].as_str().filter(|p|product_id(p)).ok_or_else(||invalid("Invalid installed add-on product"))?;roots.push((path,product.to_owned()));
+        if roots.len()>128||roots.iter().map(|(path,_)|path.as_os_str().len()+2).sum::<usize>()+roots.len()>16000{return Err(invalid("Content roots exceed runtime limits"));}
     }
     Ok(roots)
 }
 
-pub(crate) fn content_roots(profile:&Path,dir:&File,owner:u32,parent:&str)->io::Result<Vec<String>>{Ok(content_entries(profile,dir,owner,parent)?.into_iter().map(|(path,_)|path).collect())}
+pub(crate) fn content_roots(profile:&Path,dir:&File,owner:u32,parent:&str)->io::Result<(Vec<String>,Vec<PathBuf>)>{
+    Ok(content_entries(profile,dir,owner,parent)?.into_iter().map(|(path,_)|(format!("Z:{}",path.to_str().unwrap().replace('/',"\\")),path)).unzip())
+}
 pub(crate) fn content_products(profile:&Path,dir:&File,owner:u32,parent:&str)->io::Result<Vec<String>>{Ok(content_entries(profile,dir,owner,parent)?.into_iter().map(|(_,id)|id).collect())}
 
 fn checked_stage(profile: &File, owner: u32, id: &str, row: &Value) -> io::Result<File> {
@@ -1001,7 +1003,7 @@ mod tests {
         let metadata=json!({"productId":addon_id,"contentId":cid,"parentProductId":base_id,"packageFamilyName":"Fixture.Addon_publisher","title":"Fixture add-on","installable":true});
         Receipt::begin_content(&lease,owner,"addon-fixture","base-fixture",&metadata,"CZ",root.binding().unwrap()).unwrap().finish(done).unwrap();
         let (games,downloads)=projection(profile.path(),&lease,owner).unwrap();assert_eq!(games.len(),1);assert_eq!(downloads.len(),3);assert!(downloads.iter().any(|r|r["productId"]==addon_id&&r["kind"]=="content"&&r["status"]=="completed"));
-        let roots=content_roots(profile.path(),&lease,owner,"base-fixture").unwrap();assert_eq!(roots.len(),1);assert!(roots[0].starts_with("Z:"));
+        let (roots,physical)=content_roots(profile.path(),&lease,owner,"base-fixture").unwrap();assert_eq!(roots.len(),1);assert!(roots[0].starts_with("Z:"));assert!(physical[0].is_dir());
         fs::write(addon.join("MicrosoftGame.config"),addon_xml.replace("CN=Fixture","CN=Other")).unwrap();
         assert!(content_roots(profile.path(),&lease,owner,"base-fixture").is_err());
         let (games,downloads)=projection(profile.path(),&lease,owner).unwrap();assert_eq!(games.len(),1);assert!(downloads.iter().any(|r|r["kind"]=="content"&&r["status"]=="failed"));

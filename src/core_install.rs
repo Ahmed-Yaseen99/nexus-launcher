@@ -33,24 +33,89 @@ pub(crate) struct DownloadPlay {
     pub(crate) account: String,
     destination: PathBuf,
     identity: (u64,u64),
+    additional_paths: Vec<PathBuf>,
 }
+
+fn canonical_uncreated(path: &Path) -> io::Result<PathBuf> {
+    if !path.is_absolute() || path.components().any(|c|c==std::path::Component::ParentDir) {
+        return Err(invalid("Invalid operation path"));
+    }
+    let mut ancestor=path;
+    let mut suffix=Vec::new();
+    loop {
+        match ancestor.canonicalize() {
+            Ok(mut actual)=>{
+                for name in suffix.into_iter().rev(){actual.push(name);}
+                return Ok(actual);
+            }
+            Err(error) if error.kind()==io::ErrorKind::NotFound &&
+                ancestor.symlink_metadata().is_err_and(|e|e.kind()==io::ErrorKind::NotFound)=>{
+                suffix.push(ancestor.file_name().ok_or_else(||invalid("Invalid operation path"))?);
+                ancestor=ancestor.parent().ok_or_else(||invalid("Invalid operation path"))?;
+            }
+            Err(error)=>return Err(error),
+        }
+    }
+}
+
+fn existing_ancestors(path:&Path)->io::Result<Vec<((u64,u64),&Path)>> {
+    let mut result=Vec::new();
+    for ancestor in path.ancestors() {
+        match fs::metadata(ancestor) {
+            Ok(meta)=>result.push(((meta.dev(),meta.ino()),path.strip_prefix(ancestor).unwrap())),
+            Err(error) if error.kind()==io::ErrorKind::NotFound=>(),
+            Err(error)=>return Err(error),
+        }
+    }
+    Ok(result)
+}
+
+fn aliased_overlap(a:&[((u64,u64),&Path)],b:&[((u64,u64),&Path)])->bool {
+    a.iter().any(|(id,left)|b.iter().any(|(other,right)|id==other && (left.starts_with(right) || right.starts_with(left))))
+}
+
 impl DownloadPlay {
     pub(crate) fn capture(lease:&File,account:&str,destination:&Path)->io::Result<Self> {
         if destination.canonicalize()?!=destination || account.is_empty() {return Err(invalid("The current download changed"));}
         let m=fs::symlink_metadata(destination)?;
         if !m.is_dir(){return Err(invalid("The current download folder changed"));}
-        Ok(Self{lease:lease.try_clone()?,account:account.into(),destination:destination.into(),identity:(m.dev(),m.ino())})
+        Ok(Self{lease:lease.try_clone()?,account:account.into(),destination:destination.into(),identity:(m.dev(),m.ino()),additional_paths:Vec::new()})
+    }
+    /// Also cover the DLC parent/publication root and future bundle stages.
+    /// A future stage may not exist, but its immediate parent must be canonical.
+    pub(crate) fn protect_path(mut self, path: &Path) -> io::Result<Self> {
+        let canonical = match path.canonicalize() {
+            Ok(actual) => actual,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && path.symlink_metadata().is_err_and(|e|e.kind()==io::ErrorKind::NotFound) => {
+                path.parent().ok_or_else(||invalid("Invalid download path"))?.canonicalize()?
+                    .join(path.file_name().ok_or_else(||invalid("Invalid download path"))?)
+            }
+            Err(error) => return Err(error),
+        };
+        if canonical != path { return Err(invalid("The download path changed")); }
+        self.additional_paths.push(canonical);
+        Ok(self)
     }
     pub(crate) fn duplicate(&self)->io::Result<Self> {
-        Ok(Self{lease:self.lease.try_clone()?,account:self.account.clone(),destination:self.destination.clone(),identity:self.identity})
+        Ok(Self{lease:self.lease.try_clone()?,account:self.account.clone(),destination:self.destination.clone(),identity:self.identity,additional_paths:self.additional_paths.clone()})
     }
     pub(crate) fn check_paths(&self,protected:&[&Path])->io::Result<()> {
         let m=fs::symlink_metadata(&self.destination)?;
         if !m.is_dir() || (m.dev(),m.ino())!=self.identity || self.destination.canonicalize()?!=self.destination {
             return Err(invalid("The current download folder changed. Wait for the download to finish before playing."));
         }
-        if protected.iter().any(|p|self.destination.starts_with(p)||p.starts_with(&self.destination)) {
-            return Err(invalid("The current download overlaps this game, its saves or its runtime."));
+        for path in protected {
+            let actual=canonical_uncreated(path)?;
+            let ancestors=existing_ancestors(&actual)?;
+            for target in std::iter::once(&self.destination).chain(&self.additional_paths) {
+                if canonical_uncreated(target)? != *target {
+                    return Err(invalid("The download path changed"));
+                }
+                if target.starts_with(&actual) || actual.starts_with(target)
+                    || aliased_overlap(&ancestors,&existing_ancestors(target)?) {
+                    return Err(invalid("The current download overlaps this game, its saves or its runtime."));
+                }
+            }
         }
         Ok(())
     }
@@ -58,6 +123,16 @@ impl DownloadPlay {
         auth["stored"]==true && auth["running"]!=true && auth["username"]==self.account
             && crate::core_saved_accounts::license_account(&game["licenseAccount"]).is_none_or(|bound|bound==self.account)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn download_play_recognizes_overlapping_relative_paths_across_directory_aliases() {
+    let active=[((1,7),Path::new("")),((1,9),Path::new("active"))];
+    assert!(aliased_overlap(&active,&[((1,7),Path::new("new/prefix"))]));
+    let future_stage=[((1,7),Path::new("dlc-stage"))];
+    assert!(aliased_overlap(&future_stage,&[((1,7),Path::new("dlc-stage/prefix"))]));
+    assert!(!aliased_overlap(&future_stage,&[((1,7),Path::new("unrelated/prefix"))]));
 }
 
 fn allow_play_destination(destination:&Path,protected:&[PathBuf;3])->io::Result<()> {
@@ -168,10 +243,11 @@ fn supports_fresh_msixvc2(help: &[u8]) -> bool {
 impl Prepared {
     pub(crate) fn account_matches(&self, account: &str) -> bool { self.account == account }
     pub(crate) fn lend_play(&self,command:&Command)->io::Result<DownloadPlay> {
-        if !self.addons.is_empty(){return Err(invalid("A bundle does not lend the download lock"));}
         let destination=command.get_current_dir().ok_or_else(||invalid("The active download has no destination"))?;
         DownloadPlay::capture(&self.lease,&self.account,destination)
     }
+    pub(crate) fn lease(&self) -> &File { &self.lease }
+    pub(crate) fn account(&self) -> &str { &self.account }
     pub(crate) fn capture(profile: &Path, configured: &str, market: &str, offer: &str, content: &str) -> io::Result<Self> {
         Self::capture_in(profile,configured,market,offer,content,"default")
     }

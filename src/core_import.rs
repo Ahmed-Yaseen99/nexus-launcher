@@ -380,6 +380,7 @@ pub(crate) fn register(profile: &Path, path: &Path, market: Option<&str>) -> io:
 }
 /// An in-place update changes package metadata, not the saved game or preferences.
 pub(crate) fn refresh_after_update(dir: &File, owner: u32, captured: &Value, fresh: &Value) -> io::Result<()> {
+    let _state_write = concurrent_state_write()?;
     let mut state = read_state(dir, owner)?;
     let saved = state["games"].as_array_mut().and_then(|rows| rows.iter_mut().find(|g| g["id"] == captured["id"]))
         .ok_or_else(|| invalid("The updated import is no longer registered"))?;
@@ -387,6 +388,35 @@ pub(crate) fn refresh_after_update(dir: &File, owner: u32, captured: &Value, fre
     for key in ["installedVersion","installState","installMessage","packageName"] { saved[key] = fresh[key].clone(); }
     saved["executable"] = fresh["executable"].clone();
     save(dir, &state)
+}
+
+/// A playing game and a transfer can hold clones of the same exclusive
+/// profile lease. Serialize the two state transactions which can then overlap.
+pub(crate) fn concurrent_state_write() -> io::Result<std::sync::MutexGuard<'static, ()>> {
+    static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    WRITE.lock().map_err(|_| invalid("Could not lock launcher state for update"))
+}
+
+#[test]
+fn imported_update_and_play_history_both_persist_under_shared_profile_lease() {
+    let slot=tempfile::tempdir().unwrap();
+    let dir=File::open(slot.path()).unwrap();
+    dir.try_lock().unwrap();
+    let launch=dir.try_clone().unwrap();
+    let owner=std::fs::metadata("/proc/self").unwrap().uid();
+    let game=json!({"id":"update-target","path":"/tmp/update-target","origin":"import","importIdentity":"fixture","storeId":"AAA000000001","installedVersion":"1.0.0.0"});
+    save(&dir,&json!({"games":[game]})).unwrap();
+    let mut next=game.clone();next["installedVersion"]="2.0.0.0".into();
+    let start=std::sync::Barrier::new(2);
+    std::thread::scope(|s|{
+        let player=s.spawn(||{start.wait();for _ in 0..8{crate::core_game_settings::record_played(&launch,"other-game").unwrap();}});
+        start.wait();
+        for _ in 0..8{refresh_after_update(&dir,owner,&game,&next).unwrap();}
+        player.join().unwrap();
+    });
+    let state=read_state(&dir,owner).unwrap();
+    assert_eq!(state["games"][0]["installedVersion"],"2.0.0.0");
+    assert!(state["gamePreferences"]["other-game"]["lastPlayed"].is_string());
 }
 /// An externally completed update may replace the version, but not the
 /// registered directory, game identity or executable used for launch.

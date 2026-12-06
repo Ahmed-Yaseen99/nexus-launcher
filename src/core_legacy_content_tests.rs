@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{os::unix::fs::symlink, path::PathBuf};
 const BASE: &str = "BASE00000001";
 const ADDON: &str = "ADDON0000001";
@@ -66,6 +67,7 @@ fn legacy_content_completed_markers_supply_only_scoped_discovery_roots() {
     let stamp = fs::read(f.addon.join(MARKER)).unwrap();
     let found = roots(&f.game).unwrap();
     assert_eq!(found.products, vec![ADDON]);
+    assert_eq!(found.protected_bucket.as_deref(), f.addon.parent());
     assert_eq!(
         found.paths,
         vec![format!(
@@ -97,6 +99,18 @@ fn legacy_content_completed_markers_supply_only_scoped_discovery_roots() {
         "Fixture.Content_hash"
     )
     .is_ok());
+}
+
+#[test]
+fn legacy_content_stale_optional_directory_supplies_no_protected_bucket() {
+    let mut f=Fixture::new(SOURCE_LAYOUT,true,&["SRC/data.pak"]);
+    let alternative=f._root.path().join("stale-data");
+    fs::create_dir(&alternative).unwrap();
+    f.game["importedRuntimeContext"]["dataRoot"]=json!(alternative);
+    assert!(roots(&f.game).unwrap().protected_bucket.is_none());
+    fs::write(alternative.join("content"), b"not a directory").unwrap();
+    assert!(roots(&f.game).ok().and_then(|roots|roots.protected_bucket).is_none());
+    f.preserved();
 }
 #[test]
 fn legacy_content_destination_coordinates_do_not_open_host_build_paths() {

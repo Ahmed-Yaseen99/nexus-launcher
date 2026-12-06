@@ -12,6 +12,7 @@ pub(crate) fn install_supported(game:&Value)->bool{(
  ||->io::Result<bool>{if game["origin"]!="import"||game["installState"]!="ready"{return Ok(false);}let base=Dir::base(Path::new(game["path"].as_str().ok_or_else(||invalid("Missing base"))?))?;let root=Dir::open(&Path::new(game["importedRuntimeContext"]["dataRoot"].as_str().ok_or_else(||invalid("Missing data root"))?).canonicalize()?)?;let target=root.path.join("content").join(content_key(game["id"].as_str().ok_or_else(||invalid("Missing base ID"))?,&base.path));Ok(!target.starts_with(&base.path)&&!base.path.starts_with(&target))})().unwrap_or(false)}
 use crate::core::{beneath, descend, directory, invalid, profile_directory, snapshot};
 use crate::core_entitlements::{self as rights, LibraryProof};
+use crate::core_install::DownloadPlay;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -383,7 +384,7 @@ impl Prepared {
         Ok(stage)
     }
 }
-fn content_key(id: &str, path: &Path) -> String {
+pub(crate) fn content_key(id: &str, path: &Path) -> String {
     let mut hash = Sha256::new();
     hash.update(id.as_bytes());
     hash.update([0]);
@@ -457,6 +458,19 @@ impl Stage<'_> {
                 "--progress-json",
             ]);
         Ok(command)
+    }
+    pub(crate) fn lend_play(&self) -> io::Result<DownloadPlay> {
+        let binding = &self.prepared.binding;
+        binding.base.check()?;
+        self.root.check()?;
+        self.dir.check()?;
+        // The stable, pinned per-game directory covers both the verified
+        // stage and its final name without invalidating a disjoint Play.
+        if self.dir.path.parent() != Some(self.root.path.as_path()) {
+            return Err(invalid("Content stage escaped its publication root"));
+        }
+        DownloadPlay::capture(&binding.lease, &self.prepared.account, &self.root.path)?
+            .protect_path(&binding.base.path)
     }
     /// Caller must observe the pinned transfer's successful OS exit and a validated
     /// terminal progress record before invoking this boundary. No base files change.
@@ -562,6 +576,43 @@ mod tests {
         let command=stage.command().unwrap();
         let args=command.get_args().map(|arg|arg.to_str().unwrap()).collect::<Vec<_>>();
         assert!(args.windows(2).any(|args|args==["--parallel","9"]));
+        f.preserved();
+    }
+
+    #[test]
+    fn imported_content_play_loan_protects_base_and_publication_parent() {
+        let f = Fixture::new();
+        let id = f.game["id"].as_str().unwrap();
+        let binding = Reservation::capture(&f.profile, id, ADDON, "CZ").unwrap();
+        let content = Dir::open(&f.data).unwrap().child("content").unwrap();
+        let root = content.child(&content_key(id, &f.base)).unwrap();
+        let sibling = root.child("other-product").unwrap();
+        let other_base = f.base.with_file_name("another-game");
+        let other_bucket = content.path.join(content_key("other-game",&other_base));
+        let dir = root.child("stage-fixture").unwrap();
+        let prepared = Prepared {
+            binding,
+            binary: File::open("/dev/null").unwrap(),
+            metadata: json!({"contentId": CONTENT}),
+            account: "inert".into(),
+        };
+        let stage = Stage {
+            prepared: &prepared,
+            root,
+            dir,
+            id: "fixture".into(),
+            leaf: "stage-fixture".into(),
+            recovered: false,
+            bytes: None,
+        };
+        let loan = stage.lend_play().unwrap();
+        assert!(loan.check_paths(&[stage.path()]).is_err());
+        assert!(loan.check_paths(&[&f.base]).is_err());
+        assert!(loan.check_paths(&[&sibling.path]).is_err());
+        assert!(loan.check_paths(&[&other_bucket]).is_ok());
+        rename_new(stage.path(), &stage.root.path.join(ADDON)).unwrap();
+        assert!(loan.check_paths(&[&other_bucket]).is_ok());
+        assert!(loan.check_paths(&[&stage.root.path.join(ADDON)]).is_err());
         f.preserved();
     }
 

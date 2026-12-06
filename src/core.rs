@@ -2312,7 +2312,8 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                          && matches!(row["status"].as_str(),Some("queued"|"running"|"paused"))) {
                          return Err(invalid("Finish or cancel this game's update before playing."));
                      }
-                     if data["downloads"].as_array().into_iter().flatten().any(|row|row["gameId"]==game_id && row["kind"]=="content" && row["waiting"]==true
+                     if data["downloads"].as_array().into_iter().flatten().any(|row|row["gameId"]==game_id && row["kind"]=="content"
+                         && (row["waiting"]==true || install.as_ref().is_some_and(|job| row["id"].as_str().is_some_and(|task|job.owns(task))))
                          && matches!(row["status"].as_str(),Some("queued"|"running"|"paused"))) {
                          return Err(invalid("Finish or cancel this game's add-on download before playing."));
                      }
@@ -2320,9 +2321,12 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                     let game=data["games"].as_array().and_then(|a|a.iter().find(|g|g["id"]==game_id)).cloned().ok_or_else(||invalid("Game not found in this profile"))?;
                     if offline_check.is_some() || offline_accounts.pending() {
                         return Err(invalid("Wait for the offline-permission check, or refresh your Store account before playing."));
-                    }
-                    let download=install.as_ref().map(|active|active.play_lease(&data["auth"],&game)
-                         .ok_or_else(||invalid("This type of download must finish or be cancelled before playing."))).transpose()?;
+                     }
+                     if paused_handoff.is_some() || parked_update.is_some() {
+                         return Err(invalid("Wait for the paused download to hand off to the queued update, then try Play again."));
+                     }
+                     let download=install.as_ref().map(|active|active.play_lease(&data["auth"],&game)
+                          .ok_or_else(||invalid("This transfer is not ready to share the game session. Wait and try Play again."))).transpose()?;
                      let cancelled_check=game_updates.take().map(|mut check|{
                          let drain=check.preempt(&mut data);
                          preempted=Some(check.request.clone());

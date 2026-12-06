@@ -107,6 +107,7 @@ pub(crate) fn record_played(dir: &std::fs::File, id: &str) -> io::Result<String>
         return Err(invalid("Invalid played game identity"));
     }
     let owner = fs::metadata("/proc/self")?.uid();
+    let _state_write = crate::core_import::concurrent_state_write()?;
     let mut state = read_state(dir, owner)?;
     if state.get("gamePreferences").is_none() {
         state["gamePreferences"] = json!({});

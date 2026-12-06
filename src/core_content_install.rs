@@ -73,18 +73,24 @@ impl Prepared {
         market: &str,
         parent: &str,
         addon: Addon,
+        bundle_lease: Option<&File>,
     ) -> io::Result<Self> {
         if rights::effective_market(configured).as_deref() != Some(market) {
             return Err(invalid("Store market changed"));
         }
         let owner = fs::metadata("/proc/self")?.uid();
-        let lease = profile_directory(profile, owner)?;
+        let lease = match bundle_lease {
+            Some(lease) if rights::lease_owner(profile, lease).ok() == Some(owner) => lease.try_clone()?,
+            Some(_) => return Err(invalid("The bundle no longer owns this profile")),
+            None => {
+                let lease = profile_directory(profile, owner)?;
+                lease.try_lock().map_err(|_| invalid("The launcher profile is busy"))?;
+                lease
+            }
+        };
         if lease.metadata()?.mode() & 0o077 != 0 {
             return Err(invalid("Unsafe profile permissions"));
         }
-        lease
-            .try_lock()
-            .map_err(|_| invalid("The launcher profile is busy"))?;
         let parallel = crate::core_settings::capture_parallel_downloads(&lease, owner)?;
         let (saved, _) = crate::core_install_state::parent_game(&lease, owner, parent)?;
         let base = saved["base"]
@@ -151,6 +157,12 @@ impl Prepared {
         };
         value.current(configured)?;
         Ok(value)
+    }
+    pub(crate) fn lend_play(&self, command: &Command) -> io::Result<crate::core_install::DownloadPlay> {
+        let path = command.get_current_dir().ok_or_else(||invalid("Missing add-on destination"))?;
+        let (_, parent) = crate::core_install_state::parent_game(&self.lease, self.owner, &self.parent)?;
+        crate::core_install::DownloadPlay::capture(&self.lease, &self.account, path)?
+            .protect_path(&fs::read_link(beneath(&parent))?)
     }
     fn current(&self, configured: &str) -> io::Result<()> {
         if crate::core::snapshot(&self.profile)?["settings"]["market"].as_str() != Some(configured)

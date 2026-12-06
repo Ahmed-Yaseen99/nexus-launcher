@@ -2,6 +2,7 @@
 //! the same owned game using its existing recovery files. No separate payload UI.
 use super::*;
 use crate::core::{beneath, profile_directory};
+use crate::core_install::DownloadPlay;
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
@@ -305,10 +306,12 @@ impl Queue {
             configured.to_owned(),
         );
         let live=Arc::new(Mutex::new(false));let transfer=live.clone();
+        let play_loan = Arc::new(Mutex::new(None));
+        let loan = play_loan.clone();
         let worker = thread::Builder::new()
             .name("nexus-game-update".into())
             .spawn(move || {
-                if let Err(error) = run(&profile, &market, &task, binding, recovering, queued_account.as_deref(), &shared, &rx, &transfer)
+                if let Err(error) = run(&profile, &market, &task, binding, recovering, queued_account.as_deref(), &shared, &rx, &transfer, &loan)
                 {
                     let mut row = shared.lock().unwrap();
                     row["status"] = "failed".into();
@@ -322,7 +325,7 @@ impl Queue {
             id,
             row,
             live,
-            play_loan:Arc::new(Mutex::new(None)),
+            play_loan,
             send: Some(send),
             worker: Some(worker),
         })
@@ -339,6 +342,7 @@ fn run(
     row: &Mutex<Value>,
     rx: &mpsc::Receiver<Control>,
     live: &Mutex<bool>,
+    play_loan: &Mutex<Option<DownloadPlay>>,
 ) -> io::Result<()> {
     let market = effective_market(configured)
         .ok_or_else(|| invalid("Choose a Store market before updating"))?;
@@ -401,7 +405,18 @@ fn run(
     if imported::draining_before_spawn(rx) {
         return Ok(());
     }
+    let loan = prepared.lend_play(&command).and_then(|loan| {
+        // Only lend for the recorded directory identity; do not change transfer admission.
+        checked_game(profile, &dir, uid, &completion.binding)?;
+        Ok(loan)
+    }).ok();
+    if let Ok(mut slot) = play_loan.lock() {
+        *slot = loan;
+    }
     let result=drive_with_limit(profile,live,&mut command,|c|Job::spawn_installed_update(c,completion),row,rx);
+    if let Ok(mut slot) = play_loan.lock() {
+        *slot = None;
+    }
     if let Err(error)=&result {
         if crate::core_content_license::Failure::from_io(error)==Some(crate::core_content_license::Failure::PackageMetadata)
             && zip_update_header(&path,uid).unwrap_or(false) {

@@ -3,23 +3,24 @@
 //! This module cannot install, remove, migrate or re-register any content.
 use crate::core::{beneath, descend, directory, invalid};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
 const MARKER: &str = ".nexus-content-complete.json";
 #[derive(Debug)]
 pub(crate) struct Roots {
     pub paths: Vec<String>,
     pub products: Vec<String>,
+    pub protected_bucket: Option<PathBuf>,
 }
 fn empty() -> Roots {
     Roots {
         paths: Vec::new(),
         products: Vec::new(),
+        protected_bucket: None,
     }
 }
 fn marker(dir: &File, owner: u32) -> io::Result<Value> {
@@ -64,6 +65,10 @@ fn owned_root(path: &Path, owner: u32, forbidden: u32) -> io::Result<File> {
     }
     Ok(root)
 }
+fn bucket(id: &str, base_path: &str) -> PathBuf {
+    Path::new("content").join(crate::core_import_content::content_key(id, Path::new(base_path)))
+}
+
 pub(crate) fn roots(game: &Value) -> io::Result<Roots> {
     if game["origin"] != "import" {
         return Ok(empty());
@@ -94,12 +99,7 @@ pub(crate) fn roots(game: &Value) -> io::Result<Roots> {
     }
     let canonical = Path::new(data).canonicalize()?;
     let data = owned_root(&canonical, owner, 0o022)?;
-    let mut hash = Sha256::new();
-    hash.update(id.as_bytes());
-    hash.update([0]);
-    hash.update(base_path.as_bytes());
-    let key = format!("{:x}", hash.finalize())[..32].to_owned();
-    let relative = Path::new("content").join(&key);
+    let relative = bucket(id, base_path);
     let root_path = canonical.join(&relative);
     if root_path.starts_with(base_path) || Path::new(base_path).starts_with(&root_path) {
         return Err(invalid("Content storage overlaps the imported base game"));
@@ -182,6 +182,7 @@ pub(crate) fn roots(game: &Value) -> io::Result<Roots> {
             ));
         }
     }
+    if !result.paths.is_empty() { result.protected_bucket = Some(root_path); }
     Ok(result)
 }
 #[cfg(test)]
