@@ -278,6 +278,29 @@ impl Drop for Queue {
     }
 }
 
+/// A durable pending add-on is recoverable on its own. While the bundle worker
+/// owns the chain, only its later unstarted add-ons are waiting automatically.
+/// This view never creates a waiting request or changes a checkpoint on disk.
+pub(super) fn project_bundle_followups(rows: &mut [Value], current: &Value) -> bool {
+    let (Some(parent), Some(step), Some(count)) = (current["gameId"].as_str(), current["contentStep"].as_u64(), current["contentCount"].as_u64()) else { return false; };
+    if current["kind"] != "content" || step == 0 || step >= count { return false; }
+    let mut changed = false;
+    for row in rows {
+        if row["kind"] != "content" || row["gameId"] != parent || row["pendingContent"] != true
+            || row["status"] != "paused" || row["recovered"] != true
+            || row["contentCount"].as_u64() != Some(count)
+            || !row["contentStep"].as_u64().is_some_and(|next| step < next && next <= count) { continue; }
+        row["status"] = "queued".into();
+        row["phase"] = "addon-waiting".into();
+        row["error"] = Value::Null;
+        row["destination"] = Value::Null;
+        row["recovered"] = false.into();
+        row["canResumeRecovered"] = false.into();
+        changed = true;
+    }
+    changed
+}
+
 fn perform(
     profile: PathBuf,
     configured: &str,
@@ -355,7 +378,7 @@ fn perform(
         let child = format!("{id}-{}", addon.product);
         {
             let mut state = row.lock().unwrap();
-            *state = json!({"id":child,"title":addon.product,"productId":addon.product,"kind":"content","gameId":id,"status":"queued","destination":null,"contentStep":index+1,"contentCount":addons.len()});
+            *state = json!({"id":child,"title":addon.product,"productId":addon.product,"kind":"content","gameId":id,"status":"queued","phase":"addon-preparing","destination":null,"contentStep":index+1,"contentCount":addons.len()});
         }
         let p = crate::core_content_install::Prepared::capture(
             &profile,

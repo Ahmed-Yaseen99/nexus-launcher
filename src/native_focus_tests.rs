@@ -3785,6 +3785,49 @@ fn download_telemetry_compiled_queue_shows_rate_breakdown_and_eta_only_when_know
 }
 
 #[test]
+fn compiled_selected_addons_distinguish_automatic_waiting_from_manual_resume() {
+    use serde_json::json;
+    use slint::Model;
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform { window: window.clone(), clock })).unwrap();
+    let ui = crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(1280, 800));
+    ui.show().unwrap();
+    let mut ctrl = Controller::new(crate::i18n::Lang::new("en"));
+    ctrl.page = "downloads".into();
+    ctrl.implemented.push("resume-download".into());
+    let mut active = json!({"id":"first","title":"First DLC","kind":"content","gameId":"base","status":"queued",
+        "phase":"addon-preparing","contentStep":1,"contentCount":2});
+    let pending = json!({"id":"second","title":"Second DLC","kind":"content","gameId":"base","status":"paused",
+        "phase":"addon-not-started","pendingContent":true,"contentStep":2,"contentCount":2,"recovered":true,"canResumeRecovered":true});
+    let mut rows = vec![pending.clone()];
+    assert!(crate::core_install_queue::project_bundle_followups(&mut rows, &active));
+    let snapshot = |rows| json!({"settings":{"firstRunCompleted":true},"downloads":rows});
+    let find = |id| ui.get_queue_rows().iter().find(|r| r.id == id).unwrap();
+    rows.push(active.clone());
+    ctrl.apply_snapshot(&ui, &snapshot(rows.clone()));
+    assert_eq!(find("first").status, "Preparing add-on installation");
+    let next = find("second");
+    assert_eq!(next.state, "queued");
+    assert_eq!(next.status, "Waiting to install");
+    assert!(!next.show_pause && !next.show_cancel && next.error.is_empty());
+
+    active["phase"] = "downloading".into();
+    active["status"] = "running".into();
+    rows[1] = active;
+    ctrl.apply_snapshot(&ui, &snapshot(rows));
+    assert_eq!(find("first").status, "Downloading and extracting add-on files");
+    assert_eq!(find("second").state, "queued");
+
+    ctrl.apply_snapshot(&ui, &snapshot(vec![pending]));
+    let restored = find("second");
+    assert_eq!(restored.state, "recovered");
+    assert_eq!(restored.status, "Add-on not started. Select Resume to install it.");
+    assert!(restored.show_pause && restored.pause_enabled && restored.error.is_empty());
+}
+
+#[test]
 fn compiled_msixvc2_download_shows_payload_size_and_installed_without_play() {
     use serde_json::json;
     use slint::Model;

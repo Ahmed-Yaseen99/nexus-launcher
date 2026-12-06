@@ -1009,6 +1009,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             // and refreshing the persisted game and queue together.
             let terminal = matches!(row["status"].as_str(), Some("completed" | "cancelled" | "failed"));
             waiting.project(rows);
+            let followups_changed = !finished && crate::core_install_queue::project_bundle_followups(rows, &row);
             let changed = if !finished && terminal { false }
             else if let Some(existing) = rows.iter_mut().find(|existing| existing["id"] == row["id"]) {
                 if finished && existing["preTransferHistory"]==true {
@@ -1019,7 +1020,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                     true
                 } else if *existing == row { false } else { *existing = row; true }
             } else { rows.push(row); true };
-            if finished || changed {
+            if finished || changed || followups_changed {
                 seq += 1;
                 send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;
             }

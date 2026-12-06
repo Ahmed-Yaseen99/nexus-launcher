@@ -1552,10 +1552,14 @@ fn paint_queue(ctrl: &mut Controller, ui: &App) {
         let mut phase = if let Some(error)=&task.error {t.text(error)} else if paused && !task.recovered {
             t.text_cs("Paused","Pozastaveno")
         } else { match task.phase.as_str() {
+            "addon-waiting"=>t.text_cs("Waiting to install","Čeká na instalaci"),
+            "addon-preparing"=>t.text_cs("Preparing add-on installation","Připravuji instalaci doplňku"),
+            "addon-not-started"=>t.text_cs("Add-on not started. Select Resume to install it.","Instalace doplňku nezačala. Spustíte ji tlačítkem Pokračovat."),
             "initializing"=>t.text_cs("Preparing download","Připravuji stahování"),
             "metadata"=>t.text_cs("Reading package metadata","Načítám metadata balíčku"),
             "downloading" if task.msixvc2 => t.text_cs("Downloading game files", "Stahuji soubory hry"),
             "downloading" if task.reused_bytes.is_some()=>t.text_cs("Updating files from local data and downloads","Aktualizuji soubory z místních dat a stahování"),
+            "downloading" if task.kind.as_deref()==Some("content")=>t.text_cs("Downloading and extracting add-on files","Stahuji a rozbaluji doplněk"),
             "downloading"=>t.text_cs("Downloading and extracting game files","Stahuji a rozbaluji soubory hry"),
             "finalizing"|"complete" if !complete=>t.text_cs("Finalizing installation","Dokončuji instalaci"),
             _=>t.text(&task.phase),

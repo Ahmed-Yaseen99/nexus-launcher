@@ -652,7 +652,14 @@ pub(crate) fn projection(profile: &Path, dir: &File, owner: u32) -> io::Result<(
             if let Ok((package,executable))=checked_stage(dir,owner,leaf,&row).and_then(|stage|verified_game(&stage,base,owner)) {
                 completed=true;
                 let addons=crate::core_content_install::Addon::parse(&row["selectedAddons"]).ok_or_else(||invalid("Invalid saved add-on selection"))?;
-                for addon in addons {let child=format!("{leaf}-{}",addon.product);if !valid_leaf(&child){return Err(invalid("Invalid saved add-on stage"));}pending.push(json!({"id":child,"title":addon.product,"productId":addon.product,"baseProductId":base,"kind":"content","gameId":leaf,"status":"paused","downloadedBytes":0,"destination":destination.parent().unwrap().join(&child),"recovered":true,"canResumeRecovered":true,"pendingContent":true,"error":"Selected add-on not started. Resume to install it; the base game is already installed."}));}
+                for (index, addon) in addons.iter().enumerate() {
+                    let child = format!("{leaf}-{}", addon.product);
+                    if !valid_leaf(&child) { return Err(invalid("Invalid saved add-on stage")); }
+                    pending.push(json!({"id":child,"title":addon.product,"productId":addon.product,"baseProductId":base,
+                        "kind":"content","gameId":leaf,"status":"paused","downloadedBytes":0,
+                        "destination":destination.parent().unwrap().join(&child),"recovered":true,"canResumeRecovered":true,
+                        "pendingContent":true,"contentStep":index+1,"contentCount":addons.len(),"phase":"addon-not-started"}));
+                }
                 let interrupted = fs::symlink_metadata(destination.join(".nexus-update-incomplete-v1")).is_ok();
                 let mut game=json!({"id":leaf,"title":title,"path":destination,"storeId":base,"library":row["library"],
                     "offerProductId":offer,"packageName":package,"executable":executable,"installState":if interrupted {"incomplete"} else {"ready"},"updateIncomplete":interrupted});
@@ -933,12 +940,32 @@ mod tests {
         fs::write(base.join("MicrosoftGame.config"),base_xml).unwrap();fs::write(base.join("Game.exe"),b"MZ fixture only").unwrap();fs::write(base.join("appxmanifest.xml"),"<Package/>").unwrap();
         let done=br#"NEXUS_PROGRESS {"schema":1,"event":"progress","sequence":1,"phase":"complete","completedBytes":10,"totalBytes":10}"#;
         let stage = File::open(&base).unwrap();
+        let next_id = "AAA000000003";
         Receipt::begin_named(&lease, owner, "base-fixture", base_id, base_id, cid, "CZ", "Fixture Game", &root,
-            "Fixture-Game", &stage, "inert", &[crate::core_content_install::Addon { product: addon_id.into(), content: cid.into() }])
+            "Fixture-Game", &stage, "inert", &[
+                crate::core_content_install::Addon { product: addon_id.into(), content: cid.into() },
+                crate::core_content_install::Addon { product: next_id.into(), content: "22345678-1234-abcd-9876-123456789abc".into() },
+            ])
             .unwrap().finish(done).unwrap();
         let pending_id=format!("base-fixture-{addon_id}");
         let pending=pending_selection(&lease,owner,&pending_id).unwrap().unwrap();assert_eq!(pending["pendingContent"],true);assert_eq!(pending["parentInstall"],"base-fixture");
-        let (_,waiting)=projection(profile.path(),&lease,owner).unwrap();assert!(waiting.iter().any(|r|r["id"]==pending_id&&r["pendingContent"]==true&&r["status"]=="paused"));
+        let (_, mut waiting) = projection(profile.path(), &lease, owner).unwrap();
+        let paused = waiting.iter().find(|r| r["id"] == pending_id).unwrap();
+        assert_eq!(paused["phase"], "addon-not-started");
+        assert_eq!(paused["canResumeRecovered"], true);
+        assert!(paused["error"].is_null());
+        let active = json!({"id":pending_id,"kind":"content","gameId":"base-fixture","status":"running","contentStep":1,"contentCount":2});
+        assert!(crate::core_install_queue::project_bundle_followups(&mut waiting, &active));
+        let following = waiting.iter().find(|r| r["productId"] == next_id).unwrap();
+        assert_eq!(following["status"], "queued");
+        assert_eq!(following["phase"], "addon-waiting");
+        assert_eq!(following["canResumeRecovered"], false);
+        assert!(following["error"].is_null());
+        assert!(!crate::core_install_queue::project_bundle_followups(&mut waiting, &active));
+        let (_, after_worker) = projection(profile.path(), &lease, owner).unwrap();
+        let persisted = after_worker.iter().find(|r| r["productId"] == next_id).unwrap();
+        assert_eq!(persisted["status"], "paused");
+        assert_eq!(persisted["canResumeRecovered"], true);
         let addon_xml=format!("<Game><Identity Name=\"Fixture.Addon\" Publisher=\"CN=Fixture\" Version=\"1.0.0.0\"/><StoreId>{addon_id}</StoreId><AllowedProducts><AllowedProduct>{base_id}</AllowedProduct></AllowedProducts><DesktopRegistration><MainPackageDependency Name=\"Fixture.Base\"/></DesktopRegistration></Game>");
         fs::write(addon.join("MicrosoftGame.config"),&addon_xml).unwrap();
         fs::write(addon.join("appxmanifest.xml"),"<Package><Identity Name=\"Fixture.Addon\" Publisher=\"CN=Fixture\" Version=\"1.0.0.0\"/><Dependencies><MainPackageDependency Name=\"Fixture.Base\"/></Dependencies></Package>").unwrap();
@@ -946,7 +973,7 @@ mod tests {
         fs::create_dir(addon.join("Data")).unwrap();fs::write(addon.join("Data/content.pak"),b"fixture payload").unwrap();
         let metadata=json!({"productId":addon_id,"contentId":cid,"parentProductId":base_id,"packageFamilyName":"Fixture.Addon_publisher","title":"Fixture add-on","installable":true});
         Receipt::begin_content(&lease,owner,"addon-fixture","base-fixture",&metadata,"CZ",root.binding().unwrap()).unwrap().finish(done).unwrap();
-        let (games,downloads)=projection(profile.path(),&lease,owner).unwrap();assert_eq!(games.len(),1);assert_eq!(downloads.len(),2);assert!(downloads.iter().any(|r|r["kind"]=="content"&&r["status"]=="completed"));
+        let (games,downloads)=projection(profile.path(),&lease,owner).unwrap();assert_eq!(games.len(),1);assert_eq!(downloads.len(),3);assert!(downloads.iter().any(|r|r["productId"]==addon_id&&r["kind"]=="content"&&r["status"]=="completed"));
         let roots=content_roots(profile.path(),&lease,owner,"base-fixture").unwrap();assert_eq!(roots.len(),1);assert!(roots[0].starts_with("Z:"));
         fs::write(addon.join("MicrosoftGame.config"),addon_xml.replace("CN=Fixture","CN=Other")).unwrap();
         assert!(content_roots(profile.path(),&lease,owner,"base-fixture").is_err());
