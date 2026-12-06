@@ -170,11 +170,19 @@ pub(crate) fn library_proof(profile: &std::path::Path, configured: &str) -> Resu
 pub(crate) fn library_display_proof(profile: &std::path::Path, configured: &str,
     cancelled: impl Fn() -> bool,
 ) -> Result<(LibraryProof, Option<String>), VerifyError> {
-    with_verified_display(profile, configured, cancelled, |account, market, payload, entitlements, now|
+    display_proof(profile, configured, true, cancelled)
+}
+
+/// A read admitted alongside an owned operation must not turn into a legacy
+/// or renewal writer if that operation exits halfway through discovery.
+pub(crate) fn display_proof(profile: &std::path::Path, configured: &str,
+    allow_renewal: bool, cancelled: impl Fn() -> bool,
+) -> Result<(LibraryProof, Option<String>), VerifyError> {
+    with_verified_display(profile, configured, allow_renewal, cancelled, |account, market, payload, entitlements, now|
         (project_library(account, market, payload, entitlements, now), store_binding(payload).map(str::to_owned)))
 }
 
-fn store_binding(payload: &Value) -> Option<&str> {
+pub(crate) fn store_binding(payload: &Value) -> Option<&str> {
     let binding = payload["storeBinding"].as_str()?;
     let uuid = binding.strip_prefix("license:")?.strip_suffix(':')?;
     (uuid.len() == 36 && uuid.bytes().enumerate().all(|(index, byte)| {
@@ -251,7 +259,7 @@ fn library_read_only_capability(help: &[u8]) -> Option<bool> {
     (usage && flag == version && binding == version).then_some(version)
 }
 
-fn with_verified_display<T>(profile: &std::path::Path, configured: &str, cancelled: impl Fn() -> bool,
+fn with_verified_display<T>(profile: &std::path::Path, configured: &str, allow_renewal: bool, cancelled: impl Fn() -> bool,
     project: impl FnOnce(&str, &str, &Value, &Entitlements<'_>, DateTime<Utc>) -> T,
 ) -> Result<T, VerifyError> {
     use std::os::unix::fs::MetadataExt;
@@ -271,6 +279,7 @@ fn with_verified_display<T>(profile: &std::path::Path, configured: &str, cancell
     let supports_read_only = library_read_only_capability(&help).ok_or(Unavailable)?;
     if cancelled() { return Err(Unavailable); }
     if !supports_read_only {
+        if !allow_renewal { return Err(ProfileBusy); }
         lock_profile(&profile_fd)?;
         lease_owner(profile, &profile_fd)?;
         let result = with_verified_process(profile, configured, &binary, None, &cancelled, project);
@@ -279,7 +288,7 @@ fn with_verified_display<T>(profile: &std::path::Path, configured: &str, cancell
     }
     let identity = || lease_owner(profile, &profile_fd).map(|_| ());
     identity()?;
-    let value = with_verified_process(profile, configured, &binary, Some(&profile_fd), &cancelled, project);
+    let value = with_verified_process(profile, configured, &binary, Some((&profile_fd, allow_renewal)), &cancelled, project);
     identity()?;
     value
 }
@@ -331,7 +340,7 @@ fn with_verified_locked<T>(profile: &std::path::Path, configured: &str, binary: 
 }
 
 fn with_verified_process<T>(profile: &std::path::Path, configured: &str, binary: &std::fs::File,
-    display_profile: Option<&std::fs::File>, cancelled: impl Fn() -> bool,
+    display_profile: Option<(&std::fs::File, bool)>, cancelled: impl Fn() -> bool,
     project: impl FnOnce(&str, &str, &Value, &Entitlements<'_>, DateTime<Utc>) -> T) -> Result<T, VerifyError> {
     use VerifyError::*;
     let initial = core_account::status_until_cancelled(profile, &cancelled).map_err(|_| Unavailable)?;
@@ -352,9 +361,10 @@ fn with_verified_process<T>(profile: &std::path::Path, configured: &str, binary:
         serde_json::from_slice(&raw).map_err(|_| Unavailable)
     };
     let mut data = read(display_profile.is_some())?;
-    if let Some(lease) = display_profile {
+    if let Some((lease, allow_renewal)) = display_profile {
         let binding = store_binding(&data).ok_or(Unavailable)?.to_owned();
         if data == json!({"schema":1,"state":"needs-profile-lease","storeBinding":binding}) {
+            if !allow_renewal { return Err(ProfileBusy); }
             // Renewal is never attempted while Play/Install owns the profile.
             // The marker is not license evidence: admit a fresh, locked check
             // only for the same durable Store session, on the same profile.

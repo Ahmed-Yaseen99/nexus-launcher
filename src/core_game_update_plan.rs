@@ -7,7 +7,7 @@ use sha2::{Digest,Sha256};
 use std::{fs::{File,OpenOptions},io::{self,Read},os::unix::fs::{MetadataExt,OpenOptionsExt},path::{Path,PathBuf},sync::{Arc,atomic::{AtomicBool,Ordering}},thread::{self,JoinHandle}};
 
 #[derive(Clone)]
-struct Target { game:Value, identity:Value, manifest:String, version:String, package:String }
+pub(super) struct Target { game:Value, identity:Value, manifest:String, pub(super) version:String, package:String, receipt:Option<String> }
 fn manifest_hash(path:&Path,forbidden:u32)->io::Result<String>{
  let dir=directory(path)?;let owner=std::fs::metadata("/proc/self")?.uid();let mut hash=Sha256::new();
  for name in ["MicrosoftGame.config","appxmanifest.xml"]{
@@ -20,15 +20,36 @@ fn manifest_hash(path:&Path,forbidden:u32)->io::Result<String>{
  Ok(format!("{:x}",hash.finalize()))
 }
 impl Target{
- fn capture(profile:&Path,game:&Value)->io::Result<Self>{
+  pub(super) fn capture(profile:&Path,game:&Value)->io::Result<Self>{
   let identity=crate::core_folders::game(profile,game)?;let path=Path::new(game["path"].as_str().ok_or_else(||invalid("Missing saved game directory"))?);let fresh=crate::core_import::inspect(path)?;
   if fresh["installState"]!="ready"||fresh["storeId"]!=game["storeId"]||!fresh["storeId"].as_str().is_some_and(crate::core_entitlements::product_id){return Err(invalid("Refresh a complete Store installation before preparing its update"));}
   let version=fresh["installedVersion"].as_str().filter(|s|crate::core_game_updates::version(s).is_some()).ok_or_else(||invalid("The installed package has no verified version"))?.to_owned();
   let package=fresh["packageName"].as_str().filter(|s|!s.is_empty()).ok_or_else(||invalid("The installed package identity is unavailable"))?.to_owned();
   if game["installedVersion"].as_str().is_some_and(|s|s!=version){return Err(invalid("The installed version changed. Refresh the game first"));}
-  Ok(Self{game:game.clone(),identity,manifest:manifest_hash(path,crate::core::GAME_DATA_FORBIDDEN)?,version,package})
+  Ok(Self{game:game.clone(),identity,manifest:manifest_hash(path,crate::core::GAME_DATA_FORBIDDEN)?,version,package,receipt:None})
  }
- fn assert_current(&self,profile:&Path)->io::Result<()>{let next=Self::capture(profile,&self.game)?;if next.identity!=self.identity||next.manifest!=self.manifest||next.version!=self.version||next.package!=self.package{return Err(invalid("The installed game changed while preparing its update"));}Ok(())}
+  pub(super) fn capture_concurrent(profile:&Path,game:&Value)->io::Result<Self>{
+   let mut target=Self::capture(profile,game)?;
+   if game["origin"]!="import" {
+    let uid=std::fs::metadata("/proc/self")?.uid();
+    let dir=profile_directory(profile,uid)?;
+    let id=game["id"].as_str().ok_or_else(||invalid("Missing saved game id"))?;
+    let before=crate::core_install_state::receipt_version(&dir,uid,id)?;
+    let (path,base)=crate::core_install_state::complete_folder(profile,id)?;
+    let (receipt,parent)=crate::core_install_state::parent_game(&dir,uid,id)?;
+    let inode=|f:&File| f.metadata().map(|m|(m.dev(),m.ino()));
+    if path.to_str()!=game["path"].as_str() || inode(&base)?!=inode(&parent)? || receipt["base"]!=game["storeId"]
+     || before!=crate::core_install_state::receipt_version(&dir,uid,id)? {
+     return Err(invalid("The completed installation receipt changed"));
+    }
+    target.receipt=Some(before);
+   }
+   Ok(target)
+  }
+  pub(super) fn assert_current(&self,profile:&Path)->io::Result<()>{
+   let next=if self.receipt.is_some(){ Self::capture_concurrent(profile,&self.game)? }else{Self::capture(profile,&self.game)?};
+   if next.identity!=self.identity||next.manifest!=self.manifest||next.version!=self.version||next.package!=self.package||next.receipt!=self.receipt{return Err(invalid("The installed game changed while preparing its update"));}Ok(())
+  }
 }
 fn package_choice(plan:&Value)->io::Result<&Value>{let rows=plan["choices"].as_array().ok_or_else(||invalid("The PC update package is unavailable"))?;if rows.len()!=1{return Err(invalid("The update needs an explicit PC package choice"));}let row=&rows[0];if !row["productId"].as_str().is_some_and(crate::core_entitlements::product_id)||!row["contentId"].as_str().is_some_and(crate::core_package_plan::content_id){return Err(invalid("Invalid PC update package identity"));}Ok(row)}
 fn payload(target:&Target,evidence:&Value,choice:&Value,expires:i64)->io::Result<Value>{

@@ -2481,6 +2481,16 @@ fn compiled_dlc_waits_for_owned_transfer_and_never_retries_closed_or_changed_sel
         ctrl.apply_snapshot(&ui,&state(false,account,path));ctrl.advance_content(&ui,&wire);
         assert!(!ui.get_content_open(),"{reason}");assert!(requests.try_recv().is_err(),"{reason}");
     }
+    let mut playing = state(false,"test","/inert");
+    playing["gameOperation"] = json!({"id":"owned-play","status":"running"});
+    ctrl.apply_snapshot(&ui, &playing);
+    intent(&mut ctrl,"content-open");let first=take();busy(&mut ctrl,&first);
+    assert_eq!(ui.get_content_loading_label(),"Add-ons will be checked after you close the game.");
+    ctrl.advance_content(&ui,&wire);assert!(requests.try_recv().is_err());
+    playing["gameOperation"]["status"] = "complete".into();
+    ctrl.apply_snapshot(&ui,&playing);
+    ctrl.advance_content(&ui,&wire);
+    assert_ne!(take(),first);
     eprintln!("[dlc-wait] visible wait, one exact read after owned transfer ends, no outbound retry after close/account/replacement");
 }
 

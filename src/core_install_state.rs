@@ -905,6 +905,33 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_update_rejects_replaced_receipt_even_with_unchanged_files() {
+        let slot=tempfile::Builder::new().prefix("version-receipt-").tempdir_in(crate::core::profiles_root()).unwrap();
+        let profile=slot.path().join("service");fs::create_dir(&profile).unwrap();
+        let lease=File::open(&profile).unwrap();let owner=lease.metadata().unwrap().uid();
+        let p=crate::core_game_libraries::selected(&profile,&lease,owner,"default",true).unwrap();
+        let id="fixture";let base=p.path.join(id);fs::create_dir(&base).unwrap();
+        let product="AAA000000001";let cid="12345678-1234-abcd-9876-123456789abc";
+        let manifest=format!(r#"<Game><Identity Name="Fixture.Base" Publisher="CN=Fixture" Version="1.0.0.0"/><StoreId>{product}</StoreId><ExecutableList><Executable Name="Game.exe" TargetDeviceFamily="PC"/></ExecutableList></Game>"#);
+        fs::write(base.join("MicrosoftGame.config"),&manifest).unwrap();
+        fs::write(base.join("Game.exe"),b"MZ fixture only").unwrap();fs::write(base.join("appxmanifest.xml"),"<Package/>").unwrap();
+        fs::write(base.join(".xodus-streaming.msixvc"),b"inert completed container").unwrap();
+        let done=br#"NEXUS_PROGRESS {"schema":1,"event":"progress","sequence":1,"phase":"complete","completedBytes":10,"totalBytes":10}"#;
+        Receipt::begin_in(&lease,owner,id,product,product,cid,"CZ","Fixture",p.binding().unwrap()).unwrap().finish(done).unwrap();
+        let (games,_) = projection(&profile,&lease,owner).unwrap();
+        let target=crate::core_game_update_plan::Target::capture_concurrent(&profile,&games[0]).unwrap();
+        target.assert_current(&profile).unwrap();
+        let (mut receipt, _) = parent_game(&lease,owner,id).unwrap();
+        receipt["content"]="22345678-1234-abcd-9876-123456789abc".into();
+        save(&lease,id,&receipt,false).unwrap();
+        assert!(target.assert_current(&profile).is_err());
+        assert_eq!(fs::read_to_string(base.join("MicrosoftGame.config")).unwrap(),manifest);
+        receipt["state"]="prepared".into();
+        save(&lease,id,&receipt,false).unwrap();
+        assert!(crate::core_game_update_plan::Target::capture_concurrent(&profile,&games[0]).is_err());
+    }
+
+    #[test]
     fn native_post_install_content_queue_seals_parent_binding() {
         let slot=tempfile::Builder::new().prefix("native-dlc-parent-").tempdir_in(crate::core::profiles_root()).unwrap();
         let profile=slot.path().join("service");fs::create_dir(&profile).unwrap();

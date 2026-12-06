@@ -1991,7 +1991,7 @@ impl Controller {
             if ok && result.get("gameId").and_then(Value::as_str) == Some(self.content.game_id.as_str()) {
                 self.content.plan = Some(Json::from_value(result));
             } else if !ok && error.and_then(|data|data["code"].as_str())==Some(crate::core_game_content::TRANSFER_BUSY)
-                && self.snapshot.flag(crate::core_game_content::INSTALL_ACTIVE)==Some(true) {
+                && self.library_profile_active() {
                 self.content.waiting_for_transfer = true;
             } else {
                 self.content.error = Some(error.and_then(|data| data.get("message")).and_then(Value::as_str)
@@ -2086,7 +2086,7 @@ impl Controller {
             if !ok {
                 let more=self.pending_kind.remove(id).as_deref()==Some("library-more");
                 let code=error.and_then(|value|value["code"].as_str());
-                if code == Some(crate::core::LIBRARY_PROFILE_BUSY) && self.library_install_active() {
+                if code == Some(crate::core::LIBRARY_PROFILE_BUSY) && self.library_profile_active() {
                     self.library.refresh_after_install = true;
                     self.paint(ui);
                     return;
@@ -4093,7 +4093,7 @@ impl Controller {
 
     pub fn can_check_game_updates(&self) -> bool {
         let auth = AuthVm::from_json(&self.snapshot);
-        let game_busy = self.snapshot.child("gameOperation").is_some_and(|op| matches!(op.text("status"), Some("preparing" | "running" | "stopping" | "finalizing")));
+        let game_busy = self.snapshot.child("gameOperation").is_some_and(|op| matches!(op.text("status"), Some("preparing" | "stopping" | "finalizing")));
         self.implemented("check-game-updates") && self.companion_note.is_empty() && auth.stored == Some(true) && !auth.running
             && !self.snapshot.items("games").is_empty() && !game_busy && !self.game_update_checking() && !self.game_update_stopping()
             && !self.pending.values().any(|method|method=="launch-game")
@@ -4102,6 +4102,7 @@ impl Controller {
     fn can_check_game_update(&self, id: &str) -> bool {
         self.can_check_game_updates() && snapshot::game(&self.snapshot, id).is_some_and(|game| {
             game.ready() && game.store_id.is_some()
+                && !self.snapshot.child("gameOperation").is_some_and(|op| op.text("status") == Some("running") && op.text("gameId") == Some(id))
                 && !snapshot::downloads(&self.snapshot).iter().any(|task| task.active() && task.game_id.as_deref() == Some(id))
         })
     }
@@ -4113,9 +4114,14 @@ impl Controller {
         Some(json!([self.library_identity(), game.text("path"), game.text("installedVersion"), update.text("latestVersion"), update.text("checkedAt")]).to_string())
     }
 
+    fn can_preview_game_update(&self, game: &str) -> bool {
+        self.can_check_game_update(game) && !self.library_profile_active() && self.dialog.is_none()
+            && self.update_preview_request.is_none() && self.implemented("game-update-preview")
+            && !self.pending.values().any(|method| method == "update-installed-game")
+    }
+
     fn preview_game_update(&mut self, ui: &App, wire: &Wire, game: &str) {
-        if !self.can_check_game_update(game) || self.dialog.is_some() || self.update_preview_request.is_some()
-            || !self.implemented("game-update-preview") { return; }
+        if !self.can_preview_game_update(game) { return; }
         let Some(scope) = self.update_ui_scope(game) else { return };
         match self.send(ui, wire, "game-update-preview", vec![json!(game)], "game-update-preview") {
             Ok(id) => {
@@ -4239,8 +4245,13 @@ impl Controller {
         self.library_available() && self.library.loaded_identity == self.library_identity()
     }
 
-    fn library_install_active(&self) -> bool {
+    pub(crate) fn library_install_active(&self) -> bool {
         self.snapshot.flag(crate::core_game_content::INSTALL_ACTIVE) == Some(true)
+    }
+
+    fn library_profile_active(&self) -> bool {
+        self.library_install_active() || self.snapshot.child("gameOperation").is_some_and(|op|
+            matches!(op.text("status"), Some("preparing" | "running" | "stopping" | "finalizing")))
     }
 
     pub fn library_searching(&self) -> bool {
@@ -4272,7 +4283,7 @@ impl Controller {
             self.library.refresh_after_install = false;
             self.library.page = None;
         }
-        if self.library.loading || (self.library.refresh_after_install && self.library_install_active()) { return; }
+        if self.library.loading || (self.library.refresh_after_install && self.library_profile_active()) { return; }
         let refresh = std::mem::take(&mut self.library.refresh_after_install) || refresh;
         self.library.loaded_identity = identity;
         self.library.generation += 1;
@@ -4299,7 +4310,7 @@ impl Controller {
     fn ensure_library(&mut self, ui: &App, wire: &Wire) {
         if self.page == "library" && self.library.loaded_identity != self.library_identity() {
             self.library_load(ui, wire, false);
-        } else if self.page == "library" && self.library.refresh_after_install && !self.library_install_active() {
+        } else if self.page == "library" && self.library.refresh_after_install && !self.library_profile_active() {
             self.library_load(ui, wire, true);
         }
     }
@@ -4570,8 +4581,8 @@ impl Controller {
             push("check-update", self.lang.t(if checking { "ui.checking_ec963ff" } else { "ui.check_for_updates_f26f327" }), self.can_check_game_update(id), false);
         }
         if !self.implemented("update-installed-game") && self.implemented("game-update-preview") && self.update_ui_scope(id).is_some() {
-            push("preview-update", self.lang.text(if self.implemented("update-installed-game"){"Review game update"}else{"View update details"}), self.can_check_game_update(id)
-                && self.update_preview_request.is_none() && !self.pending.values().any(|method| method == "update-installed-game"), false);
+            push("preview-update", self.lang.text(if self.implemented("update-installed-game"){"Review game update"}else{"View update details"}),
+                self.can_preview_game_update(id), false);
         }
         push("browse", self.lang.t("ui.browse_game_files_3df9898"), game.is_some()
             && self.folder_available(GAME_FOLDER), false);
@@ -5377,7 +5388,7 @@ impl Controller {
 
     pub(crate) fn advance_content(&mut self,ui:&App,wire:&Wire) {
         if !self.content.open || !self.content.waiting_for_transfer
-            || self.snapshot.flag(crate::core_game_content::INSTALL_ACTIVE)!=Some(false) {return;}
+            || self.library_profile_active() {return;}
         if !self.library_available() || !self.implemented("game-content") {
             self.content=ContentState::default();
             self.paint(ui);

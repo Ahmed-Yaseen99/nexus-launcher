@@ -361,6 +361,7 @@ mod install_preview;
 #[path="core_read_jobs.rs"]
 mod read_jobs;
 pub(crate) use read_jobs::LIBRARY_PROFILE_BUSY;
+pub(crate) use read_jobs::ProfileScope as StoreReadScope;
 #[path = "core_game_removal.rs"]
 pub(crate) mod game_removal;
 #[path="core_game_probe.rs"]
@@ -633,12 +634,23 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 if login.is_some() || crate::core_install_queue::waiting::Waiting::account(&data["auth"])!=Some(verified.owner.as_str()) {
                     return Err(invalid("The account changed during content discovery. Refresh content."));
                 }
+                let configured = data["settings"]["market"].as_str().unwrap_or("neutral");
+                if !verified.visible_in(profile, configured) {
+                    return Err(invalid("The Store profile changed during add-on discovery"));
+                }
+                if let Some(active) = &install {
+                    let row = active.row();
+                    if data["games"].as_array().into_iter().flatten().any(|game|
+                        game["id"] == verified.plan["gameId"] && crate::core_game_content::overlaps_transfer(game, &row)) {
+                        return Err(io::Error::new(io::ErrorKind::WouldBlock,"Wait for this game's transfer before checking add-ons."));
+                    }
+                }
                 if !verified.plan["expiresAtMs"].as_i64().is_some_and(|until|until>chrono::Utc::now().timestamp_millis()) {
                     return Err(invalid("Content license information expired. Refresh content."));
                 }
                 let plan=verified.plan.clone();content.remember(verified);Ok(plan)
             });
-            match result{Ok(result)=>send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":true,"result":result}))?,Err(e)=>send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":false,"error":{"code":"GAME_CONTENT_UNAVAILABLE","message":e.to_string(),"retryable":true}}))?,}
+            match result{Ok(result)=>send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":true,"result":result}))?,Err(e)=>send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":false,"error":{"code":if e.kind()==io::ErrorKind::WouldBlock {crate::core_game_content::TRANSFER_BUSY}else{"GAME_CONTENT_UNAVAILABLE"},"message":e.to_string(),"retryable":true}}))?,}
         }
         if let Some(done)=library_jobs.poll() {
             let read_jobs::LibraryDone{id:request,epoch,market,result,profile:scope,account}=done;
@@ -781,7 +793,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                             else {Ok(())};
                         let granted=permit.is_ok();
                         if reply.send(permit).is_ok()&&granted {
-                            library_jobs.clear();offline_confirmation.clear();
+                            library_jobs.clear();content.invalidate_store();offline_confirmation.clear();
                             data["auth"]["running"]=true.into();
                             data["auth"]["action"]=crate::core_saved_accounts::READ.into();
                             seq+=1;send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;
@@ -875,7 +887,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 crate::core_login::Event::Finished { mut account, library:verified, result } => {
                     let active = login.take().unwrap();
                     account["running"] = false.into();
-                    if let Some(verified) = verified { library_jobs.replace(verified); }
+                    if let Some(verified) = verified { library_jobs.replace(verified); content.invalidate_store(); }
                     if let Err(note) = &result { account["note"] = (*note).into(); }
                     offline_accounts.observe(&account);
                     data["auth"] = account;
@@ -905,7 +917,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                         Ok(update)=>{
                             if let Some(auth)=update.auth {
                                 if auth["username"]!=data["auth"]["username"] || auth["stored"]!=data["auth"]["stored"] {
-                                    library_jobs.clear();offline_confirmation.clear();
+                                    library_jobs.clear();content.invalidate_store();offline_confirmation.clear();
                                 }
                                 offline_accounts.observe(&auth);
                                 data["auth"]=auth;
@@ -1130,7 +1142,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
         let stopping_signal=crate::process_signals::take_close_request();
         if !stopping_signal && !save_import.mutating() && install.is_none() && shutdown_after_install.is_none() && closing_after_launch.is_none() && cancel_download.is_none()
             && login.is_none() && launching.is_none() && vc.is_none() && !components.applying() && !runtime_import.busy()
-            && !content.busy() && runtime_probe.is_none() && !vc_probe.busy() && offline_check.is_none()
+            && !content.blocks_transfer_start() && runtime_probe.is_none() && !vc_probe.busy() && offline_check.is_none()
             && !offline_accounts.pending() && !update_preview.busy() && game_updates.is_none() {
             let configured=data["settings"]["market"].as_str().unwrap_or("neutral");
             let auto_queued=play.is_none() && !steam.busy()
@@ -1304,6 +1316,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                     .map_err(|_|("SIGN_OUT_UNAVAILABLE","Sign-out could not be started.",false))?);
                 if mode==crate::core_logout::Mode::Device {
                     library_jobs.clear();
+                    content.invalidate_store();
                     offline_confirmation.clear();
                 }
                 data["auth"]["running"]=true.into();
@@ -1362,7 +1375,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 } else {false};
                 login=Some(crate::core_login::Login::saved_accounts(profile,id,mode,expected,target.map(str::to_owned))
                     .map_err(|_|("SAVED_ACCOUNTS_UNAVAILABLE","The saved account operation could not be started.",false))?);
-                if reset_store {library_jobs.clear();offline_confirmation.clear();}
+                if reset_store {library_jobs.clear();content.invalidate_store();offline_confirmation.clear();}
                 data["auth"]["running"]=true.into();
                 data["auth"]["action"]=saved::READ.into();
                 Ok(())
@@ -1410,7 +1423,11 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         if shutdown_request{catalog_jobs.cancel_achievements();if let Some(job)=&offline_check{job.cancel();}steam.cancel_owned();components.cancel_owned();components.drop_discovery();runtime_import.cancel_owned();content.cancel_owned();update_preview.cancel();}
-        if crate::core_game_updates::blocks_request(game_updates.is_some(),update_preview.busy(),method.unwrap_or("")){
+        let independent_ui = method == Some("update-settings") && args.is_some_and(|args| args.len() == 1 && crate::core_settings::ui::isolated(&args[0]));
+        let check_control = !update_preview.busy() && game_updates.as_ref().is_some_and(crate::core_game_updates::Check::concurrent)
+            && args.is_some_and(|args| crate::core_game_updates::concurrent_control(method.unwrap_or(""),args,
+                |id| install.as_ref().is_some_and(|worker| worker.owns(id))));
+        if !independent_ui && !check_control && crate::core_game_updates::blocks_request(game_updates.is_some(),update_preview.busy(),method.unwrap_or("")){
             send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"UPDATE_CHECK_BUSY","message":"Finish or stop the current update check before changing its captured inputs.","retryable":true}}))?;continue;
         }
         if matches!(method,Some("check-game-updates"|"stop-game-update-check")){
@@ -1422,20 +1439,32 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                  if background&&(!online||data["settings"]["firstRunCompleted"]!=true||offline_check.is_some()||offline_accounts.pending()) {
                      return Err(invalid("Background game update checks require an idle, online launcher."));
                  }
-                // Read-only overlap is allowed: component plan discovery only reads
-                // release metadata and local pointers, so only a component apply
-                // (and the other captured-input owners) blocks this check.
+                // Manual checks can open a no-write lane alongside an already
+                // owned game/transfer. Automatic checking, Play preparation,
+                // installation admission and the update mutator gates stay put.
+                let concurrent = !background && (play.is_some() || install.is_some());
                 if let Err(reason)=crate::core_game_updates::requestable(update_preview.busy(),game_updates.is_some(),
-                    play.is_some(),launching.is_some(),install.is_some(),vc.is_some(),login.is_some(),cancel_download.is_some(),
+                    play.is_some()&&!concurrent,launching.is_some(),install.is_some()&&!concurrent,vc.is_some(),login.is_some(),cancel_download.is_some(),
                     false,false,steam.busy(),components.applying(),runtime_import.busy(),content.busy()){
                     return Err(invalid(reason));
                 }
                 let owner=crate::core_install_queue::waiting::Waiting::account(&data["auth"]).ok_or_else(||invalid("Sign in before checking game updates"))?.to_owned();
                  let all=data["games"].as_array().ok_or_else(||invalid("Saved game list is unavailable"))?;let target=args.first().and_then(Value::as_str);
-                 let games=if background {crate::core_game_updates::candidate_scope(all,&data["gameUpdates"],chrono::Utc::now())}
-                      else {all.iter().filter(|g|target.is_none_or(|id|g["id"]==id)).cloned().collect::<Vec<_>>()};
+                  let mut games=if background {crate::core_game_updates::candidate_scope(all,&data["gameUpdates"],chrono::Utc::now())}
+                       else {all.iter().filter(|g|target.is_none_or(|id|g["id"]==id)).cloned().collect::<Vec<_>>()};
                   if background && games.is_empty(){return Ok(Some(json!({"cancelled":false})));}
-                 let job=crate::core_game_updates::Check::start(profile,id,&owner,games,&mut data,background)?;game_updates_owner=Some(owner);game_updates=Some(job);Ok(None)
+                  if concurrent {
+                      let transfer = install.as_ref().map(|worker| worker.row());
+                      let running = play.as_ref().and_then(|_| {
+                          let id = data["gameOperation"]["gameId"].as_str()?;
+                          let game = all.iter().find(|row| row["id"] == id)?;
+                          Some(json!({"gameId":id,"productId":game["storeId"],"destination":game["path"]}))
+                      });
+                      if play.is_some() && running.is_none() { return Err(invalid("The running game could not be separated from this update check.")); }
+                      games = crate::core_game_updates::concurrent_targets(games, running.as_ref(), transfer.as_ref());
+                      if games.is_empty() { return Err(invalid("No separate installed game is available to check during this operation.")); }
+                  }
+                  let job=crate::core_game_updates::Check::start(profile,id,&owner,games,&mut data,background,concurrent)?;game_updates_owner=Some(owner);game_updates=Some(job);Ok(None)
             })();match outcome{Ok(Some(result))=>send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":true,"result":result}))?,Ok(None)=>{seq+=1;send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;},Err(error)=>send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"UPDATE_CHECK_UNAVAILABLE","message":error.to_string(),"retryable":false}}))?,}continue;
         }
         if method==Some("game-update-preview"){
@@ -1477,24 +1506,21 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 let game=args.filter(|a|main_request&&a.len()==1).and_then(|a|a[0].as_str()).filter(|s|!s.is_empty()&&s.len()<=128)
                     .ok_or_else(||invalid("Choose a saved game for related content"))?;
                 let configured=data["settings"]["market"].as_str().unwrap_or("neutral");
-                if install.is_some() {
-                    let owner=crate::core_install_queue::waiting::Waiting::account(&data["auth"])
-                        .ok_or_else(||invalid("Sign in to the Store to check related content."))?;
-                    if !data["games"].as_array().into_iter().flatten().any(|row|row["id"]==game && row["installState"]=="ready"
-                        && row["storeId"].as_str().is_some_and(crate::core_entitlements::product_id)) {
-                        return Err(invalid("Choose a saved installed Store game"));
-                    }
-                    return match content.cached(profile,game,configured,owner) {
-                        Some(entry)=>Ok(Some(entry.plan.clone())),
-                        None=>Err(io::Error::new(io::ErrorKind::WouldBlock,"Related content can be checked after the active transfer finishes.")),
-                    };
+                let owner=crate::core_install_queue::waiting::Waiting::account(&data["auth"])
+                    .ok_or_else(||invalid("Sign in to the Store to check related content."))?;
+                let target = data["games"].as_array().into_iter().flatten().find(|row|row["id"]==game && row["installState"]=="ready"
+                    && row["storeId"].as_str().is_some_and(crate::core_entitlements::product_id))
+                    .ok_or_else(||invalid("Choose a saved installed Store game"))?;
+                if install.as_ref().is_some_and(|active| crate::core_game_content::overlaps_transfer(target, &active.row())) {
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock,"Wait for this game's transfer before checking add-ons."));
                 }
-                content.start(profile,id,game,configured)?;Ok(None)
+                let observe_only = install.is_some() || play.is_some() || launching.is_some();
+                content.start(profile,id,game,configured,owner,observe_only)?;Ok(None)
             })();
             match result {
                 Ok(Some(plan))=>send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":true,"result":plan}))?,
                 Ok(None)=>(),
-                Err(e)=>send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":if install.is_some() && e.kind()==io::ErrorKind::WouldBlock {crate::core_game_content::TRANSFER_BUSY}else{"GAME_CONTENT_UNAVAILABLE"},"message":e.to_string(),"retryable":true}}))?,
+                Err(e)=>send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":if e.kind()==io::ErrorKind::WouldBlock {crate::core_game_content::TRANSFER_BUSY}else{"GAME_CONTENT_UNAVAILABLE"},"message":e.to_string(),"retryable":true}}))?,
             }
             continue;
         }
@@ -1990,7 +2016,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 let market = data["settings"]["market"].as_str().unwrap_or("neutral");
                 login = Some(crate::core_login::Login::start(profile, market, id, intent)
                     .map_err(|_|("AUTH_BROWSER_UNAVAILABLE", "The selected installed sign-in browser could not start. No replacement was selected.", true))?);
-                if !player { offline_confirmation.clear(); library_jobs.clear(); }
+                if !player { offline_confirmation.clear(); library_jobs.clear(); content.invalidate_store(); }
                 data["auth"] = current;
                 data["auth"]["running"]=true.into();
                 data["auth"]["note"]=if player {"Starting Xbox player sign-in…"}else{"Starting Microsoft sign-in..."}.into();
@@ -2404,6 +2430,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             };
             if let Some(current) = current.filter(|m| *m != data["settings"]["market"]) {
                 library_jobs.clear();
+                content.invalidate_store();
                 data["settings"]["market"] = current;
                 seq += 1;
                 send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;
@@ -2476,6 +2503,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             if !account.as_ref().is_ok_and(|current| current["stored"] == true
                 && current["username"] == data["auth"]["username"]) {
                 library_jobs.clear();
+                content.invalidate_store();
             }
             if account.as_ref().ok().and_then(crate::core_offline_status::owner)!=crate::core_offline_status::owner(&data["auth"]) {
                 offline_confirmation.clear();

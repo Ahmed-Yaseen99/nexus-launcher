@@ -7,7 +7,7 @@
 use super::RpcError;
 use crate::{core_entitlements, core_library::{Error as LibraryError, Library}};
 use serde_json::{Value, json};
-use std::{fs::File, os::unix::fs::MetadataExt, path::Path};
+use std::{fs::{File, OpenOptions}, os::unix::fs::{MetadataExt, OpenOptionsExt}, path::Path};
 use std::sync::{Arc, Mutex, mpsc, atomic::{AtomicBool, Ordering}};
 use std::thread::{self, JoinHandle};
 
@@ -55,31 +55,78 @@ pub(super) struct LibraryDone {
     pub(super) account: Option<String>,
 }
 
-pub(super) struct ProfileScope {
+pub(crate) struct ProfileScope {
     root: File,
     store: File,
     owner: u32,
+    account: Option<AccountStamp>,
 }
 
 impl ProfileScope {
-    fn capture(profile: &Path) -> Option<Self> {
+    pub(crate) fn capture(profile: &Path) -> Option<Self> {
         let owner = std::fs::metadata("/proc/self").ok()?.uid();
         let root = super::profile_directory(profile, owner).ok()?;
         let store = crate::core_account::existing_store(profile, owner).ok()??;
-        Some(Self { root, store, owner })
+        let mut scope = Self { root, store, owner, account: None };
+        scope.account = match scope.stamp_account() {
+            Ok(stamp) => Some(stamp),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None, // Older encrypted session, still lease-bound.
+            Err(_) => return None,
+        };
+        Some(scope)
     }
 
-    pub(super) fn market_current(&self, profile: &Path, market: &str) -> bool {
+    pub(crate) fn market_current(&self, profile: &Path, market: &str) -> bool {
         let check = || -> std::io::Result<bool> {
             let current = super::profile_directory(profile, self.owner)?;
             let store = crate::core_account::existing_store(profile, self.owner)?.ok_or_else(|| super::invalid("Store profile changed"))?;
             let inode = |dir: &File| dir.metadata().map(|m| (m.dev(), m.ino()));
             if inode(&current)? != inode(&self.root)? || inode(&store)? != inode(&self.store)? { return Ok(false); }
+            if self.account.as_ref().is_some_and(|stamp| !self.account_current(stamp)) { return Ok(false); }
             let state = super::read_state(&current, self.owner)?;
             Ok(crate::core_market::configured(Some(&current), self.owner, &state["settings"])? == market)
         };
         check().unwrap_or(false)
     }
+
+    fn account_record(&self) -> std::io::Result<File> {
+        let cipher = super::descend(self.store.try_clone()?, Path::new("ciphertext"), Some(self.owner))?;
+        let file = OpenOptions::new().read(true).custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(super::beneath(&cipher).join(account_record_name()))?;
+        let m = file.metadata()?;
+        if !m.is_file() || m.uid() != self.owner || m.mode() & 0o077 != 0 || m.nlink() != 1 || m.len() > 128*1024 {
+            return Err(super::invalid("The encrypted Store account record changed"));
+        }
+        Ok(file)
+    }
+
+    fn stamp_account(&self) -> std::io::Result<AccountStamp> {
+        let file = self.account_record()?;
+        let signature = account_signature(&file)?;
+        Ok(AccountStamp { _held: file, signature })
+    }
+
+    fn account_current(&self, expected: &AccountStamp) -> bool {
+        self.account_record().and_then(|current| account_signature(&current)).is_ok_and(|stamp| stamp == expected.signature)
+    }
+
+    pub(crate) fn committed_account(&self) -> bool { self.account.is_some() }
+}
+
+fn account_record_name() -> String {
+    use sha2::{Digest, Sha256};
+    // Portable credentials v1 derives this non-secret name from profile +
+    // record name. This binds the inode without ever accessing plaintext.
+    format!("rec-{:x}", Sha256::digest(b"nexus-portable-credentials/record/v1\0native-test-profile\0user-accounts-v2"))
+}
+
+// Holding the old inode prevents reuse after atomic replacement. ctime/mtime
+// also invalidate in-place edits even if the namespace has not changed.
+type AccountSignature = (u64, u64, u64, i64, i64, i64, i64);
+struct AccountStamp { _held: File, signature: AccountSignature }
+fn account_signature(file: &File) -> std::io::Result<AccountSignature> {
+    let m = file.metadata()?;
+    Ok((m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
 }
 
 type LibraryResult = (Library, Result<Value, LibraryError>, Option<ProfileScope>);
@@ -534,6 +581,21 @@ mod tests {
         crate::core_market::save(&profile, "CZ", "US").unwrap();
         assert!(!scope.market_current(&profile, "CZ"));
         assert!(scope.market_current(&profile, "US"));
+        let account = store.join("ciphertext").join(account_record_name());
+        let write = |path: &Path| {
+            use std::{io::Write, os::unix::fs::OpenOptionsExt};
+            fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).unwrap().write_all(b"ciphertext fixture").unwrap();
+        };
+        write(&account);
+        let new_scope = ProfileScope::capture(&profile).unwrap();
+        assert!(new_scope.committed_account());
+        let stamp = scope.stamp_account().unwrap();
+        assert!(scope.account_current(&stamp));
+        let new_account = account.with_file_name("next-record");
+        write(&new_account);
+        fs::rename(new_account, &account).unwrap();
+        assert!(!scope.account_current(&stamp), "A same-name reauthentication must still change the encrypted account record");
+        assert!(!new_scope.market_current(&profile, "US"));
         fs::rename(&store, store.with_file_name("prior-fixture-store")).unwrap();
         initialize();
         assert!(!scope.market_current(&profile, "US"));

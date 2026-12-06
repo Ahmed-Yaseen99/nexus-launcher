@@ -484,7 +484,9 @@ fn paint_content(ctrl: &mut Controller, ui: &App) {
     ui.set_content_policy(if can_install { String::new() }
         else { t.text_cs("Add-on installation is unavailable.","Instalace doplňků není dostupná.") }.into());
     ui.set_content_loading_label(if content.waiting_for_transfer {
-        t.text_cs("Waiting for the active transfer to finish before checking add-ons.","Doplňky ověříme, jakmile skončí probíhající přenos.")
+        if ctrl.library_install_active() {
+            t.text_cs("Waiting for the active transfer to finish before checking add-ons.","Doplňky ověříme, jakmile skončí probíhající přenos.")
+        } else { t.text_cs("Add-ons will be checked after you close the game.","Doplňky se ověří po ukončení hry.") }
     } else {t.t("ui.checking_account_licenses_and_packages_1ace530")}.into());
     ui.set_content_error(t.text(&content.error.clone().unwrap_or_default()).into());
     ui.set_content_runtime_warning(
@@ -2501,7 +2503,8 @@ fn paint_library(ctrl: &mut Controller, ui: &App, snapshot: &Json, games: &[Game
                 t.text("Account library is unavailable. Installed games remain available.")
             }
         } else if deferred {
-            t.text_cs("Library refresh pending until installation finishes.", "Knihovna se obnoví po dokončení instalace.")
+            if ctrl.library_install_active() { t.text_cs("Library refresh pending until installation finishes.", "Knihovna se obnoví po dokončení instalace.") }
+            else { t.text_cs("Library will refresh after you close the game.", "Knihovna se obnoví po ukončení hry.") }
         } else {
             String::new()
         }
