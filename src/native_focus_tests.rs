@@ -49,8 +49,11 @@ fn gamepad_home_feedback_published_cards_arrows_hints_and_social() {
         c.store.featured=Some(products(200));c.gamepass.shelf=Some(products(400));c.paint(&ui);
     }
     frame();assert!(ctrl.borrow().registry.rect(1060).is_some(),"mouse retains the Social shortcut");
-    ui.set_pad(true);ui.global::<Focus>().set_pad(true);ctrl.borrow_mut().paint(&ui);frame();
+    ctrl.borrow_mut().input_mode_changed(&ui,true);frame();
     assert!(ctrl.borrow().registry.rect(1060).is_none(),"no duplicate Social target in pad mode");
+    ctrl.borrow_mut().input_mode_changed(&ui,false);frame();
+    assert!(ctrl.borrow().registry.rect(1060).is_some(),"mouse target returns without a page repaint");
+    ctrl.borrow_mut().input_mode_changed(&ui,true);ctrl.borrow_mut().paint(&ui);frame();
     let run=|action:PadAction| {
         let effect=ctrl.borrow_mut().pad_action(&ui,&wire,action);
         match effect {
@@ -120,6 +123,7 @@ fn gamepad_home_feedback_published_cards_arrows_hints_and_social() {
     let saved=at();let mut decoder=PadInput::new();let start=std::time::Instant::now();let mut pad=PadFrame::default();
     assert_eq!(decoder.poll(&pad,start,false).0,None);
     pad.buttons[8]=true;run(decoder.poll(&pad,start+Duration::from_millis(16),false).0.unwrap());assert!(ui.get_social_open());
+    ctrl.borrow_mut().focus_moved(&ui,9401);dir(Down);assert_ne!(at(),9401,"Down leaves the Social close button");
     pad.buttons[8]=false;assert_eq!(decoder.poll(&pad,start+Duration::from_millis(32),false).0,None);
     pad.buttons[8]=true;run(decoder.poll(&pad,start+Duration::from_millis(48),false).0.unwrap());assert!(!ui.get_social_open());assert_eq!(at(),saved);
     window.set_size(PhysicalSize::new(800,600));frame();pad_bar();
@@ -178,6 +182,12 @@ fn gamepad_parity_compiled_library_store_and_scroll_layers() {
     action(PadAction::Direction(Direction::Right));assert_eq!(ctrl.borrow().focused,card(0,0).focus_id);
     action(PadAction::Direction(Direction::Right));assert_eq!(ctrl.borrow().focused,wanted.focus_id);
     action(PadAction::Accept);assert!(ui.get_detail_open());assert_eq!(ctrl.borrow().detail.id,wanted.key.as_str());
+    {let mut c=ctrl.borrow_mut();c.detail.achievements_open=true;c.detail.achievements_filter="all".into();c.paint(&ui);}frame();
+    ctrl.borrow_mut().focus_moved(&ui,7420);action(PadAction::Direction(Direction::Down));
+    assert!(matches!(ctrl.borrow().focused,7422|7423),"Down reaches a live filter from Close");
+    if ctrl.borrow().focused==7423{action(PadAction::Direction(Direction::Left));}
+    action(PadAction::Accept);assert_eq!(ctrl.borrow().detail.achievements_filter,"unlocked");
+    action(PadAction::Back);assert!(!ctrl.borrow().detail.achievements_open);
     ctrl.borrow_mut().apply_snapshot(&ui,&data(true));frame();action(PadAction::Back);assert!(!ui.get_detail_open());
     let same=ui.get_library_rows().iter().flat_map(|r|r.cards.iter().collect::<Vec<_>>()).find(|c|c.key==wanted.key).unwrap();
     assert_ne!(same.focus_id,wanted.focus_id,"Fixture must actually move the card");assert_eq!(ctrl.borrow().focused,same.focus_id,"B restores the game, not its reused slot");
@@ -218,6 +228,9 @@ fn gamepad_parity_compiled_library_store_and_scroll_layers() {
     assert!(ui.get_detail_open());assert_eq!(ctrl.borrow().detail.product_id,first.product_id.as_str());
     action(PadAction::Back);assert!(!ui.get_detail_open());assert_eq!(ctrl.borrow().focused,first.focus_id);
     action(PadAction::PreviousPage);assert_eq!(ui.get_page(),"library");assert_eq!(ctrl.borrow().focused,same.focus_id);
+    action(PadAction::Search);assert!(ui.get_editing_search());assert!(!ui.get_search_open());
+    action(PadAction::Back);assert!(!ui.get_editing_search());assert_eq!(ui.get_page(),"library");
+    assert_eq!(ctrl.borrow().focused,same.focus_id,"B leaves the empty search editor, not the Library");
     ctrl.borrow_mut().navigate(&ui,"settings");frame();
     let settings=ui.get_bottom_nav().row_data(0).unwrap().focus_id;
     assert!(ctrl.borrow().registry.rect(settings).is_some(),"actual Settings nav item participates");

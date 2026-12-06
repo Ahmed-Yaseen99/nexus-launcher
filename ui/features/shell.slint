@@ -447,6 +447,7 @@ export component NotificationPanel inherits Rectangle {
 // ---------------------------------------------------------------- topbar
 
 export component GlobalSearch inherits Rectangle {
+    out property <bool> editing: input.has-focus;
     in property <bool> loading: false;
     in property <string> query;
     in property <string> placeholder;
@@ -584,6 +585,7 @@ export component TopStatus inherits Rectangle {
 }
 
 export component Topbar inherits Rectangle {
+    out property <bool> editing-search: search.editing;
     in property <bool> search-loading: false;
     in property <string> query;
     in property <string> placeholder;
@@ -604,7 +606,7 @@ export component Topbar inherits Rectangle {
     callback update-clicked;
 
     background: transparent;
-    GlobalSearch {
+    search := GlobalSearch {
         x: root.narrow ? 24px : (parent.width - max(240px, min(500px, parent.width * 0.52))) / 2;
         y: (parent.height - Tokens.control-height) / 2;
         width: max(0px, min(root.narrow ? parent.width - 90px : max(240px, min(500px, parent.width * 0.52)),

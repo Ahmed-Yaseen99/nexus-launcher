@@ -123,7 +123,7 @@ impl Controller{
   if s.starts_with("dialog:"){return (8800..=8840).contains(&id)||(11898..=12100).contains(&id);}
    if s.starts_with("menu:"){let items=if let Some(m)=&self.menu{m.items.clone()}else{self.detail_menu_specs()};return items.iter().any(|i|i.focus_id==id&&i.enabled);}
   if s=="gallery"{return (7100..=7102).contains(&id)||(7300..7400).contains(&id);}
-  if s=="achievements"{return (7420..=7423).contains(&id)||(7700..7900).contains(&id);}
+   if s=="achievements"{return id==7420||(self.pad_mode&&(7421..=7423).contains(&id))||(7700..7900).contains(&id);}
   if s.starts_with("content:"){return (10100..=10191).contains(&id);}
   if matches!(s,"notifications"|"search")||s.starts_with("social:"){return self.focus_front_ids.contains(&id);}
   if s=="wizard"{return (8000..8200).contains(&id);}
@@ -165,6 +165,19 @@ impl Controller{
     }
    self.paint_generation=self.paint_generation%1_000_000_000+1;self.geometry.set_route(&self.focus_scope);
    self.registry.invalidate(self.paint_generation,&self.focus_scope);
+   }
+  pub(super) fn restore_search_origin(&mut self){
+    if self.focus_scope.starts_with("page:") && self.focused==1010 {
+      self.focused=self.focus_page_memory.get(&self.focus_scope).map(|a|self.focus_layout.resolve(a))
+        .filter(|&id|self.input_allows(id)).unwrap_or(self.focus_layout.active_sidebar);
+    }
+  }
+  /// Input handoff changes which Slint controls exist even without a page paint.
+  pub(crate) fn input_mode_changed(&mut self,ui:&App,pad:bool){
+    self.pad_mode=pad;ui.set_pad(pad);ui.global::<crate::generated::Focus>().set_pad(pad);
+    self.focus_view_ids=self.collect_view_focus(ui);
+    self.focus_front_ids=self.collect_foreground_focus(ui);
+    for (id,_) in self.registry.candidates(0,0){if !self.input_allows(id){self.registry.unregister(id);}}
   }
  pub(crate) fn finish_input_frame(&self,ui:&App){ui.global::<crate::generated::Focus>().set_generation(self.paint_generation as i32);ui.global::<crate::generated::Focus>().set_focused(self.focused);}
  pub(crate) fn keyboard_field_allowed(&self,ui:&App,id:i32)->bool{
@@ -215,7 +228,12 @@ impl Controller{
            let index=candidates.iter().position(|(id,_)|*id==self.focused)?;
            let step=if direction==crate::input::Direction::Up{-1}else{1};
            Some(candidates[(index as i32+step).rem_euclid(candidates.len()as i32)as usize].0)
-       } else if self.pad_mode {crate::input::navigation_target(from,&others,direction)}
+        } else if self.pad_mode {crate::input::navigation_target(from,&others,direction).or_else(||{
+            // Close is right-aligned; the next row of filters/tabs starts at
+            // the left. A strict vertical beam alone strands the controller.
+            (self.focus_scope=="achievements"||self.focus_scope.starts_with("social:"))
+                .then(||crate::input::grid_navigation_target(from,&others,direction)).flatten()
+        })}
        else {crate::input::grid_navigation_target(from,&others,direction)}
    }else{candidates.first().map(|(id,_)|*id)}?;
    self.focused=next;self.remember_page_focus();Some(next)

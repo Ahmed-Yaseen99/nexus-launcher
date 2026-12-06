@@ -109,6 +109,7 @@ export component App inherits Window {
     in property <string> close-label;
 
     // Topbar and search.
+    out property <bool> editing-search;
     in property <string> query;
     in property <string> search-placeholder;
     in property <bool> search-open;
@@ -1488,6 +1489,8 @@ export component App inherits Window {
 
             // Search suggestions must paint and receive input above page cards.
             Topbar {
+                changed editing-search => { root.editing-search = self.editing-search; }
+                init => { root.editing-search = false; }
                 x: 0px;
                 y: 0px;
                 width: parent.width;

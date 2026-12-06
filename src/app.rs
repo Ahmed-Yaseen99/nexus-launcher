@@ -349,7 +349,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
             let keyboard_pressed=matches!(event,winit::event::WindowEvent::KeyboardInput{event,..} if event.state.is_pressed());
             if mouse_handoff||keyboard_pressed {
-                if let Some(ui)=input_ui.upgrade(){ui.set_pad(false);ui.global::<crate::generated::Focus>().set_pad(false);if mouse_handoff{ui.global::<crate::generated::Focus>().set_keyboard(false);}}
+                if let Some(ui)=input_ui.upgrade(){
+                    if ui.get_pad(){if let Some(host)=recording_host.borrow().upgrade(){host.controller.borrow_mut().input_mode_changed(&ui,false);}}
+                    if mouse_handoff{ui.global::<crate::generated::Focus>().set_keyboard(false);}
+                }
             }
             slint::winit_030::EventResult::Propagate
         });
@@ -1438,18 +1441,22 @@ impl Host {
         self.controller.borrow_mut().set_pad_capability(pads.capability());
         if frames.is_empty() && state.pad_mode {
             // Only the device backend knows an unplug; idle pads still have a frame.
-            state.pad_mode=false;ui.set_pad(false);ui.global::<crate::generated::Focus>().set_pad(false);
-            self.controller.borrow_mut().pad_mode=false;
+            state.pad_mode=false;self.controller.borrow_mut().input_mode_changed(ui,false);
         }
         let selected=state.decode(frames,now,interactive,text_entry);
         let use_pad=selected.is_some();
         if use_pad{state.pad_mode=true;}
         PADS.with(|slot|slot.borrow_mut().replace(owned));
         let Some((action,stick))=selected else{return;};
-        // An OSK Back dismisses the edit only; it cannot also close the page.
-        if text_entry {if action==Some(crate::input::PadAction::Back){self.end_keyboard(ui);}return;}
-        ui.set_pad(true);ui.global::<crate::generated::Focus>().set_pad(true);
-        let effect={let mut c=self.controller.borrow_mut();c.pad_mode=true;action.and_then(|action|c.pad_action(ui,&self.wire,action))};
+        // Back exits the search editor even before a query has suggestions.
+        // Other keyboard sessions still consume Back without closing a layer.
+        if text_entry {
+            if action!=Some(crate::input::PadAction::Back){return;}
+            let search=self.keyboard.borrow().field()==Some(1010) && ui.get_editing_search();
+            self.end_keyboard(ui);
+            if !search{return;}
+        }
+        let effect={let mut c=self.controller.borrow_mut();if !ui.get_pad(){c.input_mode_changed(ui,true);}action.and_then(|action|c.pad_action(ui,&self.wire,action))};
         self.apply_input_from(ui,effect,true);
         if stick!=0. && elapsed>0. {self.controller.borrow().scroll_pad_view(ui,stick*elapsed*750.);}
     }

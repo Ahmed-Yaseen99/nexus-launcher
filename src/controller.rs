@@ -983,10 +983,7 @@ impl Controller {
         if let Some(outcome)=self.browser_chooser.as_mut().and_then(|(chooser,_)|chooser.poll()) {
             let (_,args)=self.browser_chooser.take().unwrap();
             match outcome {
-                Ok(Some(choice)) => match crate::core_login_browser::from_choice(&choice) {
-                    Ok(id) => self.save_signin_browser(ui,wire,&id,args),
-                    Err(reason) => self.toast(ui,"error",&self.lang.text(reason)),
-                },
+                Ok(Some(id)) => self.save_signin_browser(ui,wire,&id,args),
                 Ok(None) => (),
                 Err(reason) => self.toast(ui,"error",&self.lang.text(reason)),
             }
@@ -6907,6 +6904,7 @@ impl Controller {
 
     /// B: topmost layer first (picker → menu → dialog → detail/search → page).
     fn back(&mut self,ui:&App,_wire:&Wire){
+        use slint::ComponentHandle;
         if self.picker.is_some(){self.picker=None;}
         else if ui.get_install_content_open() && ui.get_install_location_step() && ui.get_install_library_dropdown_open(){
             ui.set_install_library_dropdown_open(false);
@@ -6920,7 +6918,13 @@ impl Controller {
         else if self.content.open{if self.content.pending.is_some(){return;}self.content=ContentState::default();}
         else if self.notifications_open{self.notifications_open=false;}
         else if self.social_open{if ui.get_social_in_detail(){self.social_step_back(ui);return;}self.expanded_profile=false;self.social_open=false;}
-        else if self.search_open||!self.search.is_empty(){self.search.clear();self.search_open=false;}
+        else if self.search_open||!self.search.is_empty()||ui.get_editing_search(){
+            self.search.clear();self.search_open=false;self.global_suggestions=None;
+            self.global_suggest_after=None;self.global_suggest_request=None;
+            self.text_entry_active=false;ui.global::<crate::generated::Focus>().set_text_entry(false);
+            ui.invoke_focus_navigation();
+            self.restore_search_origin();
+        }
         else if self.detail.open{self.detail.close();}
         else if self.page!="home"{self.page="home".into();}
         self.paint(ui);

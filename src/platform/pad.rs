@@ -238,6 +238,13 @@ impl Pads {
                 .map(|(i, axis)| (AbsoluteAxisCode(i as u16), (axis.minimum, axis.maximum)))
                 .collect();
             let mut sample = Sample::new(ranges);
+            // xpad reports the historical BTN_X/BTN_Y aliases, which are
+            // reversed relative to the positional BTN_WEST/BTN_NORTH names.
+            // Other drivers (notably PlayStation) use the positional scheme.
+            sample.xpad_face_buttons = path.file_name().and_then(|event|
+                std::path::Path::new("/sys/class/input").join(event).join("device").canonicalize().ok()
+            ).is_some_and(|device| device.ancestors().any(|parent|
+                parent.join("driver").read_link().is_ok_and(|driver| driver.file_name()==Some("xpad".as_ref()))));
             if let Some(axes) = absolute {
                 for (index, axis) in axes
                     .iter()
@@ -338,6 +345,7 @@ impl Pad {
 
 struct Sample {
     frame: PadFrame,
+    xpad_face_buttons: bool,
     axis_ranges: HashMap<AbsoluteAxisCode, (i32, i32)>,
     right_y: Option<AbsoluteAxisCode>,
     dpad_keys: [bool; 4],
@@ -370,6 +378,7 @@ impl Sample {
         };
         Self {
             frame: PadFrame::default(),
+            xpad_face_buttons: false,
             axis_ranges,
             right_y,
             dpad_keys: [false; 4],
@@ -407,8 +416,8 @@ impl Sample {
         let index = match code {
             KeyCode::BTN_SOUTH => 0,
             KeyCode::BTN_EAST => 1,
-            KeyCode::BTN_WEST => 2,
-            KeyCode::BTN_NORTH => 3,
+            KeyCode::BTN_WEST => if self.xpad_face_buttons {3} else {2},
+            KeyCode::BTN_NORTH => if self.xpad_face_buttons {2} else {3},
             KeyCode::BTN_TL => 4,
             KeyCode::BTN_TR => 5,
             KeyCode::BTN_BACK | KeyCode::BTN_SELECT => 8,
@@ -454,6 +463,18 @@ impl Sample {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gamepad_regression_xpad_aliases_and_positional_drivers() {
+        for (xpad,x,y) in [(true,KeyCode::BTN_NORTH,KeyCode::BTN_WEST),(false,KeyCode::BTN_WEST,KeyCode::BTN_NORTH)] {
+            let mut sample=Sample::new(HashMap::new()); sample.xpad_face_buttons=xpad;
+            let mut input=PadInput::new(); let now=Instant::now();
+            for (key,expected) in [(x,PadAction::Options),(y,PadAction::Search),(KeyCode::BTN_EAST,PadAction::Back)] {
+                input.poll(&sample.frame,now,false); sample.key(key,true);
+                assert_eq!(input.poll(&sample.frame,now,false).0,Some(expected)); sample.key(key,false);
+            }
+        }
+    }
 
     #[test]
     fn gamepad_regression_quiet_ticks_preserve_decoder_and_held_scroll() {
