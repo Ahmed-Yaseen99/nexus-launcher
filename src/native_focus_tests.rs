@@ -779,6 +779,74 @@ fn quiet_launcher_library_recovers_one_expired_cursor_and_stops_on_failure() {
 }
 
 #[test]
+fn compiled_library_defers_busy_profile_until_install_finishes() {
+    use crate::domain::json::Fields;
+    use serde_json::{json, Value};
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform { window, clock })).unwrap();
+    let ui = crate::generated::App::new().unwrap();
+    let (wire, requests) = crate::wire::Wire::capturing_for_tests();
+    let mut ctrl = Controller::new(crate::i18n::Lang::new("en"));
+    ctrl.page = "library".into();
+    ctrl.implemented.push("account-library".into());
+    let snapshot = |active, account| json!({(crate::core_game_content::INSTALL_ACTIVE):active,
+        "settings":{"firstRunCompleted":true,"market":"CZ"}, "auth":{"stored":true,"username":account},
+        "credentialStore":{"provider":"portable"}});
+    let take = |refresh| {
+        let msg: Value = serde_json::from_slice(&requests.try_recv().unwrap()[4..]).unwrap();
+        assert_eq!(msg["method"], "account-library");
+        assert_eq!(msg["args"], json!(["all", null, refresh, null]));
+        msg["id"].as_str().unwrap().to_owned()
+    };
+    let busy = json!({"code":crate::core::LIBRARY_PROFILE_BUSY,"message":"Profile busy"});
+    ctrl.apply_snapshot(&ui, &snapshot(false, "inert"));
+    ctrl.settle(&ui, &wire);
+    let first = take(false);
+    wire.complete_request(&first);
+    ctrl.response(&ui, &wire, &first, true, &json!({"products":[{"productId":"AAA000000001"}],"cursor":"old"}), None);
+
+    ctrl.apply_snapshot(&ui, &snapshot(true, "inert"));
+    ctrl.settle(&ui, &wire);
+    ctrl.library_load(&ui, &wire, true);
+    let refresh = take(true);
+    wire.complete_request(&refresh);
+    ctrl.response(&ui, &wire, &refresh, false, &Value::Null, Some(&busy));
+    assert!(ui.get_library_error().is_empty());
+    assert_eq!(ui.get_library_unavailable_note(), "Library refresh pending until installation finishes.");
+    assert_eq!(ctrl.library.page.as_ref().unwrap().items("products").len(), 1);
+    assert!(!ui.get_library_refresh_enabled() && !ui.get_library_has_more());
+    ctrl.library_load(&ui, &wire, true);
+    ctrl.apply_snapshot(&ui, &snapshot(true, "inert"));
+    ctrl.settle(&ui, &wire);
+    assert!(requests.try_recv().is_err());
+
+    ctrl.apply_snapshot(&ui, &snapshot(false, "inert"));
+    ctrl.settle(&ui, &wire);
+    let auto = take(true);
+    assert!(ui.get_library_unavailable_note().is_empty());
+    wire.complete_request(&auto);
+    let failure = json!({"code":"LIBRARY_UNAVAILABLE","message":"Microsoft account licenses could not be verified."});
+    ctrl.response(&ui, &wire, &auto, false, &Value::Null, Some(&failure));
+    ctrl.settle(&ui, &wire);
+    assert_eq!(ui.get_library_error(), failure["message"].as_str().unwrap());
+    assert!(ui.get_library_refresh_enabled());
+    assert!(requests.try_recv().is_err());
+
+    ctrl.apply_snapshot(&ui, &snapshot(true, "inert"));
+    ctrl.library_load(&ui, &wire, true);
+    let second = take(true);
+    wire.complete_request(&second);
+    ctrl.response(&ui, &wire, &second, false, &Value::Null, Some(&busy));
+    ctrl.apply_snapshot(&ui, &snapshot(false, "different"));
+    ctrl.settle(&ui, &wire);
+    let new_account = take(false);
+    assert!(ctrl.library.page.is_none());
+    assert!(!ctrl.library.refresh_after_install);
+    wire.complete_request(&new_account);
+}
+
+#[test]
 fn compiled_party_voice_control_requires_explicit_click_and_current_snapshot() {
     use serde_json::{json,Value};
     use slint::{Model,platform::{PointerEventButton,WindowEvent}};

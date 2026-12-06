@@ -359,6 +359,7 @@ mod library_filters;
 mod install_preview;
 #[path="core_read_jobs.rs"]
 mod read_jobs;
+pub(crate) use read_jobs::LIBRARY_PROFILE_BUSY;
 #[path = "core_game_removal.rs"]
 pub(crate) mod game_removal;
 #[path="core_game_probe.rs"]
@@ -376,7 +377,7 @@ fn access_error(error: crate::core_entitlements::VerifyError) -> RpcError {
     match error {
         NotSignedIn => ("NOT_SIGNED_IN", "Sign in before checking Store access.", false),
         MarketRequired => ("MARKET_REQUIRED", "Select a Store market before checking account licenses.", false),
-        Unavailable => ("LIBRARY_UNAVAILABLE", "Microsoft account licenses could not be verified.", true),
+        ProfileBusy | Unavailable => ("LIBRARY_UNAVAILABLE", "Microsoft account licenses could not be verified.", true),
     }
 }
 

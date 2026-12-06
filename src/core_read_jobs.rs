@@ -13,6 +13,8 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
+pub(crate) const LIBRARY_PROFILE_BUSY: &str = "LIBRARY_PROFILE_BUSY";
+
 pub(super) fn library_error(error: LibraryError) -> RpcError {
     use crate::core_library::Error::*;
     match error {
@@ -35,6 +37,11 @@ pub(super) fn library_error(error: LibraryError) -> RpcError {
         Catalog => (
             "LIBRARY_UNAVAILABLE",
             "Microsoft Store game details could not be loaded.",
+            true,
+        ),
+        Verify(crate::core_entitlements::VerifyError::ProfileBusy) => (
+            LIBRARY_PROFILE_BUSY,
+            "The launcher profile is busy. Try refreshing the Library again.",
             true,
         ),
         Verify(error) => super::access_error(error),
@@ -341,6 +348,27 @@ mod tests {
         assert!(!jobs.busy());
         assert!(!jobs.cached(), "an abandoned page must not keep its cursor proof");
         release.send(()).unwrap();
+    }
+
+    #[test]
+    fn library_profile_lock_contention_is_not_a_license_failure() {
+        use serde_json::json;
+        use std::{fs, os::unix::fs::{DirBuilderExt, MetadataExt}};
+        let slot = tempfile::Builder::new().prefix("library-profile-busy-").tempdir_in(crate::core::profiles_root()).unwrap();
+        let profile = slot.path().join("service");
+        fs::DirBuilder::new().mode(0o700).create(&profile).unwrap();
+        let owner = fs::metadata("/proc/self").unwrap().uid();
+        let held = crate::core::profile_directory(&profile, owner).unwrap();
+        held.try_lock().unwrap();
+        let mut jobs = LibraryJobs::new(Library::default());
+        let args = [json!("all"), Value::Null, json!(true), Value::Null];
+        let error = jobs.start(&profile, "CZ", &args, "library").unwrap_err();
+        assert_eq!(library_error(error).0, LIBRARY_PROFILE_BUSY);
+        assert!(!jobs.busy());
+        assert!(!jobs.cached());
+        assert_eq!(library_error(LibraryError::Verify(crate::core_entitlements::VerifyError::Unavailable)).0, "LIBRARY_UNAVAILABLE");
+        drop(held);
+        crate::core::profile_directory(&profile, owner).unwrap().try_lock().unwrap();
     }
 
     #[test]

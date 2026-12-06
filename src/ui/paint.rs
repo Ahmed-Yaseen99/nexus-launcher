@@ -2486,7 +2486,9 @@ fn paint_library(ctrl: &mut Controller, ui: &App, snapshot: &Json, games: &[Game
     ui.set_library_query(state.query.clone().into());
     ui.set_library_refresh_label(t.t("ui.refresh_library_c628c56").into());
     let available = ctrl.library_available();
-    ui.set_library_refresh_enabled(available && !state.loading);
+    let current = ctrl.library_page_current();
+    let deferred = current && state.refresh_after_install;
+    ui.set_library_refresh_enabled(available && !state.loading && !deferred);
     ui.set_library_refresh_busy(state.loading);
     ui.set_library_busy(state.loading);
     ui.set_library_unavailable_note(
@@ -2498,12 +2500,13 @@ fn paint_library(ctrl: &mut Controller, ui: &App, snapshot: &Json, games: &[Game
             } else {
                 t.text("Account library is unavailable. Installed games remain available.")
             }
+        } else if deferred {
+            t.text_cs("Library refresh pending until installation finishes.", "Knihovna se obnoví po dokončení instalace.")
         } else {
             String::new()
         }
         .into(),
     );
-    let current = ctrl.library_page_current();
     ui.set_library_error(if current { state.error.clone().unwrap_or_default() } else { String::new() }.into());
     let page = state.page.as_deref().filter(|_| current);
     ui.set_library_skipped_note(
@@ -2520,7 +2523,7 @@ fn paint_library(ctrl: &mut Controller, ui: &App, snapshot: &Json, games: &[Game
     ui.set_library_load_more(t.t("ui.load_more_games_e0e4528").into());
     ui.set_library_loading_games(t.t("ui.loading_games_578df84").into());
     ui.set_library_searching_games(t.t("ui.searching_all_library_games_69f22cc").into());
-    ui.set_library_has_more(state.play_state != "installed" && page.and_then(|page| page.text("cursor")).is_some());
+    ui.set_library_has_more(!deferred && state.play_state != "installed" && page.and_then(|page| page.text("cursor")).is_some());
     let query = state.query.trim().to_lowercase();
     let searching = ctrl.library_searching();
     ui.set_library_searching(searching);

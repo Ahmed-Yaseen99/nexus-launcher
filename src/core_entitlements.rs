@@ -116,7 +116,7 @@ impl<'a> Entitlements<'a> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum VerifyError { NotSignedIn, MarketRequired, Unavailable }
+pub enum VerifyError { NotSignedIn, MarketRequired, ProfileBusy, Unavailable }
 
 pub(crate) struct LibraryProof {
     pub account: String,
@@ -191,7 +191,10 @@ fn with_verified<T>(profile: &std::path::Path, configured: &str,
     let lease = core::profile_directory(profile, owner).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound { NotSignedIn } else { Unavailable }
     })?;
-    lease.try_lock().map_err(|_| Unavailable)?;
+    lease.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => ProfileBusy,
+        std::fs::TryLockError::Error(_) => Unavailable,
+    })?;
     let binary = core_account::cli(owner).map_err(|_| Unavailable)?;
     with_verified_locked(profile, configured, &binary, project)
 }
@@ -290,7 +293,7 @@ mod tests {
         let owner = std::fs::metadata("/proc/self").unwrap().uid();
         let held = core::profile_directory(&profile, owner).unwrap();
         held.try_lock().unwrap();
-        assert_eq!(store_access(&profile, "US", &[]), Err(VerifyError::Unavailable));
+        assert_eq!(store_access(&profile, "US", &[]), Err(VerifyError::ProfileBusy));
         let mut library = crate::core_library::Library::default();
         let first = library.after_login(&profile, "US", &held).unwrap();
         assert_eq!(first["kind"], "all");

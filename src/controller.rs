@@ -677,6 +677,7 @@ pub struct LibraryState {
     pub page: Option<std::rc::Rc<Json>>,
     pub loaded_identity: String,
     pub loading: bool,
+    pub refresh_after_install: bool,
     pub error: Option<String>,
     pub selected: Option<String>,
     /// A page request may be in flight; its generation guards late answers.
@@ -695,6 +696,7 @@ impl LibraryState {
             page: None,
             loaded_identity: String::new(),
             loading: false,
+            refresh_after_install: false,
             error: None,
             selected: None,
             generation: 0,
@@ -2084,6 +2086,11 @@ impl Controller {
             if !ok {
                 let more=self.pending_kind.remove(id).as_deref()==Some("library-more");
                 let code=error.and_then(|value|value["code"].as_str());
+                if code == Some(crate::core::LIBRARY_PROFILE_BUSY) && self.library_install_active() {
+                    self.library.refresh_after_install = true;
+                    self.paint(ui);
+                    return;
+                }
                 if more && code==Some("LIBRARY_CURSOR_EXPIRED") && !self.library.cursor_recovered {
                     self.library.cursor_recovered=true;
                     self.load_library_page(ui,wire,true);
@@ -4227,8 +4234,12 @@ impl Controller {
         self.library_available() && self.library.loaded_identity == self.library_identity()
     }
 
+    fn library_install_active(&self) -> bool {
+        self.snapshot.flag(crate::core_game_content::INSTALL_ACTIVE) == Some(true)
+    }
+
     pub fn library_searching(&self) -> bool {
-        self.library_page_current() && self.library.play_state != "installed"
+        self.library_page_current() && !self.library.refresh_after_install && self.library.play_state != "installed"
             && !self.library.query.trim().is_empty() && self.library.error.is_none()
             && (self.library.loading || self.library.page.as_ref().and_then(|page| page.text("cursor")).is_some())
     }
@@ -4253,9 +4264,11 @@ impl Controller {
             self.library.cursor_recovered=false;
             self.library_request = None;
             self.library.loading = false;
+            self.library.refresh_after_install = false;
             self.library.page = None;
         }
-        if self.library.loading { return; }
+        if self.library.loading || (self.library.refresh_after_install && self.library_install_active()) { return; }
+        let refresh = std::mem::take(&mut self.library.refresh_after_install) || refresh;
         self.library.loaded_identity = identity;
         self.library.generation += 1;
         self.library.error = None;
@@ -4281,6 +4294,8 @@ impl Controller {
     fn ensure_library(&mut self, ui: &App, wire: &Wire) {
         if self.page == "library" && self.library.loaded_identity != self.library_identity() {
             self.library_load(ui, wire, false);
+        } else if self.page == "library" && self.library.refresh_after_install && !self.library_install_active() {
+            self.library_load(ui, wire, true);
         }
     }
 
