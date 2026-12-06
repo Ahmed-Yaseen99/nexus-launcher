@@ -284,7 +284,7 @@ mod stream_tests {
         let parallel=crate::core_settings::capture_parallel_downloads(&lease,owner).unwrap();
         let path=slot.path().join("games");fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
         fs::DirBuilder::new().mode(0o700).create(path.join("stage")).unwrap();
-        let root=Location{id:"inert".into(),dir:File::open(&path).unwrap(),path};
+        let root=Location{id:"inert".into(),dir:File::open(&path).unwrap(),path,marker:None};
         let plan=Prepared { profile, owner, lease, parallel, root, binary:File::open("/dev/null").unwrap(),
             parent:"inert".into(),base:"AAA000000001".into(),market:"US".into(),account:"inert".into(),title:"Inert DLC".into(),
             addon:Addon {product:"AAA000000002".into(),content:"12345678-1234-abcd-9876-123456789abc".into()},

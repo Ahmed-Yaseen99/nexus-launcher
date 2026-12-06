@@ -387,7 +387,7 @@ mod tests {
         fs::create_dir(&path).unwrap();
         let dir = File::open(&path).unwrap();
         let owner = dir.metadata().unwrap().uid();
-        let library = Location { id: "fixture".into(), path: path.clone(), dir };
+        let library = Location { id: "fixture".into(), path: path.clone(), dir, marker: None };
         let title = "Forza Horizon 5";
         let product = "AAA000000001";
         let installed = path.join("forza-horizon-5");
@@ -416,7 +416,7 @@ mod tests {
         let path = slot.path().canonicalize().unwrap();
         let dir = File::open(&path).unwrap();
         let owner = dir.metadata().unwrap().uid();
-        let library = Location { id: "fixture".into(), path, dir };
+        let library = Location { id: "fixture".into(), path, dir, marker: None };
         let (forza, _) = reserve_install_folder(&library, owner, "Forza Horizon 5", "AAA000000001", &[]).unwrap();
         assert_eq!(forza, "Forza-Horizon-5");
         let title = "夏".repeat(200);

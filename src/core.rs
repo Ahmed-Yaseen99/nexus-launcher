@@ -423,6 +423,9 @@ fn shutdown_consent<'a>(main:bool,args:Option<&[Value]>,active:Option<&'a str>)-
 pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
     crate::app_paths::admit_profile(profile)?;
     crate::core_managed_backend::initialize(profile);
+    if crate::core_game_libraries::upgrade_legacy(profile).is_err() {
+        eprintln!("[nexus] Legacy game-library markers could not be saved");
+    }
     let mut data = snapshot(profile)?;
     if data["settings"]["defaultRuntimeRoot"].is_string() {
         if crate::app_paths::ensure_default_runtime(std::fs::metadata("/proc/self")?.uid()).is_err() {
@@ -2550,7 +2553,8 @@ mod account_capability_tests {
         let state=snapshot(&profile).unwrap();
         assert_eq!(state["settings"]["firstRunCompleted"],true);assert_eq!(state["settings"]["installRoot"],json!(profile.join("Games")));
         assert_eq!(crate::core_game_libraries::recorded(&profile,&lease,owner,&binding).unwrap().path,folder);
-        assert_eq!(std::fs::read(marker).unwrap(),b"fixture only");assert_eq!(folder.read_dir().unwrap().count(),1);
+        assert_eq!(std::fs::read(marker).unwrap(),b"fixture only");assert_eq!(folder.read_dir().unwrap().count(),2);
+        assert!(binding["marker"].is_string());
         eprintln!("[first-run-library] selected-default-persisted=true legacy-default-restored=true existing-receipt-keeps-folder=true no-game-or-auth-writes=true");
     }
 

@@ -1,5 +1,6 @@
 //! Configured installation roots. Removing a location never removes its games.
 use crate::core::{beneath, directory, ensure_profile_directory, invalid};
+use crate::core_install_state::evidence::mount_id;
 use nix::fcntl::OFlag;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -9,18 +10,23 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
 const FILE: &str = ".nexus-game-libraries-v1.json";
+const MARKER: &str = ".nexus-library-id-v1";
 const LIMIT: u64 = 65536;
 const MAX: usize = 16;
+const MAX_LEGACY: usize = 128;
 
 pub(crate) struct Location {
     pub id: String,
     pub path: PathBuf,
     pub dir: File,
+    pub(crate) marker: Option<String>,
 }
 impl Location {
     pub fn binding(&self) -> io::Result<Value> {
         let m = self.dir.metadata()?;
-        Ok(json!({"id":self.id,"path":self.path,"device":m.dev(),"inode":m.ino()}))
+        let mut row = json!({"id":self.id,"path":self.path,"device":m.dev(),"inode":m.ino()});
+        if let Some(marker) = &self.marker { row["marker"] = json!(marker); }
+        Ok(row)
     }
 }
 fn id(path: &Path) -> String {
@@ -92,6 +98,47 @@ fn open(p: &Path, owner: u32) -> io::Result<File> {
     }
     Ok(dir)
 }
+fn valid_marker(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn marker_value(value: &Value) -> Option<&str> {
+    value.as_str().filter(|s| valid_marker(s))
+}
+fn read_marker(dir: &File, owner: u32) -> io::Result<Option<String>> {
+    let mut file = match OpenOptions::new().read(true)
+        .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+        .open(beneath(dir).join(MARKER)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let m = file.metadata()?;
+    if !m.is_file() || m.uid() != owner || m.mode() & 0o077 != 0 || m.nlink() != 1
+        || m.len() != 32 || mount_id(&file)? != mount_id(dir)? {
+        return Err(invalid("Unsafe game-library marker"));
+    }
+    let mut text = String::new();
+    Read::by_ref(&mut file).take(33).read_to_string(&mut text)?;
+    if !valid_marker(&text) { return Err(invalid("Invalid game-library marker")); }
+    Ok(Some(text))
+}
+fn enroll_marker(dir: &File, owner: u32) -> io::Result<String> {
+    // Keep an existing safe marker when another profile adds the same folder.
+    // Never truncate an existing path, even if it is not one of our markers.
+    if let Some(marker) = read_marker(dir, owner)? { return Ok(marker); }
+    let mut random = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut random)?;
+    let token = format!("{:032x}", u128::from_be_bytes(random));
+    let mut temporary = tempfile::NamedTempFile::new_in(beneath(dir))?;
+    temporary.write_all(token.as_bytes())?;
+    temporary.as_file().sync_all()?;
+    match temporary.persist_noclobber(beneath(dir).join(MARKER)) {
+        Ok(_) => dir.sync_all()?,
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e.error),
+    }
+    read_marker(dir, owner)?.ok_or_else(|| invalid("The game-library marker disappeared"))
+}
 fn empty() -> Value {
     json!({"schema":1,"default":"default","libraries":[]})
 }
@@ -128,14 +175,29 @@ fn load(dir: &File, owner: u32) -> io::Result<Value> {
         .filter(|r| r.len() <= MAX)
         .ok_or_else(|| invalid("Invalid game libraries"))?;
     let mut ids = std::collections::HashSet::new();
-    for row in rows {
+    let validate_row = |row: &Value| -> io::Result<PathBuf> {
         let p = path(&row["path"])?;
         if row["id"] != id(&p)
-            || !ids.insert(id(&p))
             || row["device"].as_u64().is_none()
             || row["inode"].as_u64().is_none()
+            || row.get("marker").is_some_and(|v| marker_value(v).is_none())
         {
             return Err(invalid("Invalid game-library identity"));
+        }
+        Ok(p)
+    };
+    for row in rows {
+        if !ids.insert(id(&validate_row(row)?)) { return Err(invalid("Duplicate game-library identity")); }
+    }
+    if let Some(legacy) = state.get("legacyBindings") {
+        let rows = legacy.as_array().filter(|rows| rows.len() <= MAX_LEGACY)
+            .ok_or_else(|| invalid("Invalid legacy game-library bindings"))?;
+        let mut seen = std::collections::HashSet::new();
+        for row in rows {
+            let p = validate_row(row)?;
+            if marker_value(&row["marker"]).is_none() || !seen.insert((p, row["device"].as_u64(), row["inode"].as_u64())) {
+                return Err(invalid("Invalid legacy game-library identity"));
+            }
         }
     }
     if state["schema"] != 1
@@ -180,23 +242,43 @@ fn capacity(dir: &File) -> Value {
     }
     value
 }
-fn external(profile: &Path, row: &Value, owner: u32) -> io::Result<Location> {
+fn external(profile: &Path, row: &Value, owner: u32, legacy: Option<&File>) -> io::Result<Location> {
     let p = path(&row["path"])?;
     safe_external(&p, profile)?;
-    if row["id"] != id(&p) {
+    if row["id"] != id(&p) || row["path"].as_str() != p.to_str() {
         return Err(invalid("Invalid library identity"));
     }
     let dir = open(&p, owner)?;
     let m = dir.metadata()?;
-    if row["device"].as_u64() != Some(m.dev()) || row["inode"].as_u64() != Some(m.ino()) {
-        return Err(invalid(
-            "The library drive or folder changed; add it again explicitly",
-        ));
+    if row["inode"].as_u64() != Some(m.ino()) || row["device"].as_u64().is_none() {
+        return Err(invalid("The library drive or folder changed; add it again explicitly"));
+    }
+    let mut marker = marker_value(&row["marker"]).map(str::to_owned);
+    if marker.is_none() && row.get("marker").is_some() {
+        return Err(invalid("Invalid game-library marker"));
+    }
+    let same_device = row["device"].as_u64() == Some(m.dev());
+    if marker.is_none() {
+        // A pre-upgrade receipt has no marker. Trust only a private profile
+        // anchor associated with this exact historical (path, dev, ino).
+        // Once enrolled, check the marker even if Linux reuses the old number.
+        if let Some(lease) = legacy {
+            let state = load(lease, owner)?;
+            marker = state["legacyBindings"].as_array().and_then(|rows| rows.iter().find(|r| {
+                r["id"] == row["id"] && r["path"] == row["path"] && r["device"] == row["device"] && r["inode"] == row["inode"]
+            })).and_then(|r| marker_value(&r["marker"])).map(str::to_owned);
+        }
+    }
+    match marker.as_deref() {
+        Some(expected) if read_marker(&dir, owner)?.as_deref() == Some(expected) => (),
+        None if same_device => (),
+        _ => return Err(invalid("The game-library identity could not be verified; reconnect the original drive or select its folder again in Settings")),
     }
     Ok(Location {
         id: id(&p),
         path: p,
         dir,
+        marker,
     })
 }
 pub(crate) fn selected(
@@ -227,6 +309,7 @@ pub(crate) fn selected(
             id: "default".into(),
             path: p,
             dir,
+            marker: None,
         })
     } else {
         let state = load(lease, owner)?;
@@ -236,7 +319,7 @@ pub(crate) fn selected(
             .iter()
             .find(|r| r["id"].as_str() == Some(key))
             .ok_or_else(|| invalid("The chosen library is no longer configured"))?;
-        external(profile, row, owner)
+        external(profile, row, owner, None)
     }
 }
 /// New installs must use a listed location. Historical receipts may still
@@ -257,11 +340,8 @@ pub(crate) fn recorded(
     if binding.is_null() {
         return selected(profile, lease, owner, "default", false);
     }
-    let location = if binding["id"] == "default" {
-        selected(profile, lease, owner, "default", false)?
-    } else {
-        external(profile, binding, owner)?
-    };
+    if binding["id"] != "default" { return external(profile, binding, owner, Some(lease)); }
+    let location = selected(profile, lease, owner, "default", false)?;
     let m = location.dir.metadata()?;
     if binding["path"].as_str() != location.path.to_str()
         || binding["device"].as_u64() != Some(m.dev())
@@ -314,7 +394,7 @@ pub(crate) fn projection_with_setup(profile:&Path,lease:Option<&File>,owner:u32)
                 .and_then(|s| s.to_str())
                 .unwrap_or("Game library");
             let mut item = json!({"id":row["id"],"path":p,"name":name,"default":row["id"]==state["default"],"removable":true,"available":false});
-            if let Ok(l) = external(profile, row, owner) {
+            if let Ok(l) = external(profile, row, owner, None) {
                 item["available"] = true.into();
                 let stats = capacity(&l.dir);
                 for k in ["availableBytes", "totalBytes"] {
@@ -333,7 +413,7 @@ pub(crate) fn projection_with_setup(profile:&Path,lease:Option<&File>,owner:u32)
     }
     Ok((json!({"defaultId":state["default"],"locations":rows,"builtinHidden":state["builtinHidden"]==true}),state["setupCompleted"]==true))
 }
-fn add_external(state:&mut Value,p:&Path,dir:&File)->io::Result<()> {
+fn add_external(state:&mut Value,p:&Path,dir:&File,owner:u32)->io::Result<()> {
     let rows=state["libraries"].as_array_mut().unwrap();
     if rows.iter().any(|row|row["path"].as_str().is_some_and(|s|{
         let other=Path::new(s);p.starts_with(other) || other.starts_with(p)
@@ -343,7 +423,62 @@ fn add_external(state:&mut Value,p:&Path,dir:&File)->io::Result<()> {
     let probe=tempfile::NamedTempFile::new_in(beneath(dir))?;
     probe.close()?;
     let m=dir.metadata()?;
-    rows.push(json!({"id":id(p),"path":p,"device":m.dev(),"inode":m.ino()}));
+    let marker = enroll_marker(dir, owner)?;
+    assert_current(p, dir, owner)?;
+    rows.push(json!({"id":id(p),"path":p,"device":m.dev(),"inode":m.ino(),"marker":marker}));
+    Ok(())
+}
+
+fn assert_current(path: &Path, dir: &File, owner: u32) -> io::Result<()> {
+    let a = dir.metadata()?;
+    let current = open(path, owner)?;
+    let b = current.metadata()?;
+    if (a.dev(), a.ino()) != (b.dev(), b.ino()) || mount_id(dir)? != mount_id(&current)? {
+        return Err(invalid("The selected game folder changed"));
+    }
+    Ok(())
+}
+
+fn enroll_legacy(state: &mut Value, index: usize, p: &Path, dir: &File, owner: u32) -> io::Result<()> {
+    let mut row = state["libraries"][index].clone();
+    if row.get("marker").is_some() || row["inode"].as_u64() != Some(dir.metadata()?.ino()) {
+        return Err(invalid("The saved library folder changed"));
+    }
+    if state.get("legacyBindings").is_none() { state["legacyBindings"] = json!([]); }
+    let anchors = state["legacyBindings"].as_array_mut().unwrap();
+    if anchors.len() >= MAX_LEGACY { return Err(invalid("Too many legacy game-library bindings")); }
+    let marker = enroll_marker(dir, owner)?;
+    assert_current(p, dir, owner)?;
+    row["marker"] = json!(marker);
+    if let Some(old) = anchors.iter().find(|r| r["path"] == row["path"] && r["device"] == row["device"] && r["inode"] == row["inode"]) {
+        if *old != row { return Err(invalid("Conflicting legacy game-library identity")); }
+    } else {
+        anchors.push(row.clone());
+    }
+    state["libraries"][index] = row;
+    Ok(())
+}
+
+/// Upgrade only legacy libraries that still pass their original device and
+/// inode checks. A drive that has already renumbered needs explicit selection.
+pub(crate) fn upgrade_legacy(profile: &Path) -> io::Result<()> {
+    let owner = fs::metadata("/proc/self")?.uid();
+    let lease = match crate::core::profile_directory(profile, owner) {
+        Ok(lease) => lease,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if lease.try_lock().is_err() { return Ok(()); }
+    let mut state = load(&lease, owner)?;
+    let mut changed = false;
+    for i in 0..state["libraries"].as_array().unwrap().len() {
+        let row = &state["libraries"][i];
+        if row.get("marker").is_some() { continue; }
+        if let Ok(location) = external(profile, row, owner, None) {
+            changed |= enroll_legacy(&mut state, i, &location.path, &location.dir, owner).is_ok();
+        }
+    }
+    if changed { save(&lease, &state)?; }
     Ok(())
 }
 
@@ -361,18 +496,18 @@ pub(crate) fn check_setup_folder(profile:&Path,raw:&str,owner:u32)->io::Result<S
 pub(crate) fn finish_setup(profile:&Path,lease:&File,owner:u32,folder:SetupFolder)->io::Result<()> {
     let mut state=load(lease,owner)?;
     if state["setupCompleted"]==true {return Err(invalid("Setup is already complete. Change the default in Settings."));}
-    let SetupFolder{path,external}=folder;
-    let default=if let Some(captured)=external {
+    let SetupFolder{path,external:captured}=folder;
+    let default=if let Some(captured)=captured {
         let current=open(&path,owner)?.metadata()?;
         let captured_info=captured.metadata()?;
         if (current.dev(),current.ino())!=(captured_info.dev(),captured_info.ino()) {return Err(invalid("The selected game folder changed"));}
         let key=id(&path);
-        if let Some(row)=state["libraries"].as_array().unwrap().iter().find(|row|row["id"]==key) {
-            if row["device"].as_u64()!=Some(current.dev()) || row["inode"].as_u64()!=Some(current.ino()) {
-                return Err(invalid("The selected game folder changed"));
-            }
+        if let Some(row)=state["libraries"].as_array().unwrap().iter().position(|row|row["id"]==key) {
+            if state["libraries"][row].get("marker").is_none() {
+                enroll_legacy(&mut state,row,&path,&captured,owner)?;
+            } else { external(profile,&state["libraries"][row],owner,None)?; }
             tempfile::NamedTempFile::new_in(beneath(&captured))?.close()?;
-        } else {add_external(&mut state,&path,&captured)?;}
+        } else {add_external(&mut state,&path,&captured,owner)?;}
         let current=open(&path,owner)?.metadata()?;
         if (current.dev(),current.ino())!=(captured_info.dev(),captured_info.ino()) {return Err(invalid("The selected game folder changed"));}
         key
@@ -409,7 +544,13 @@ fn change_locked(
             let p=path(&json!(value))?;
             safe_external(&p,profile)?;
             let folder=open(&p,owner)?;
-            add_external(&mut state,&p,&folder)?;
+            if let Some(i) = state["libraries"].as_array().unwrap().iter().position(|row| row["id"] == id(&p) && row.get("marker").is_none()) {
+                // Explicit re-selection recovers an already-renumbered legacy
+                // folder only when its configured path and inode still agree.
+                enroll_legacy(&mut state, i, &p, &folder, owner)?;
+            } else {
+                add_external(&mut state,&p,&folder,owner)?;
+            }
         }
         "set-default-game-library" => {
             if value != "default"
@@ -457,6 +598,125 @@ fn change_locked(
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn marker_survives_device_renumbering_for_library_and_completed_games() {
+        let profile = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let lease = directory(profile.path()).unwrap();
+        let owner = lease.metadata().unwrap().uid();
+        let key = id(library.path());
+        let p = library.path().to_str().unwrap();
+        change_locked(profile.path(), &lease, owner, "add-game-library", p).unwrap();
+        let root = selected(profile.path(), &lease, owner, &key, false).unwrap();
+        let marker = read_marker(&root.dir, owner).unwrap().unwrap();
+        assert_eq!(root.binding().unwrap()["marker"], marker);
+        let package = library.path().join("test-game");
+        fs::DirBuilder::new().mode(0o700).create(&package).unwrap();
+        fs::write(package.join("MicrosoftGame.config"), br#"<Game><Identity Name="Fixture.Game"/><StoreId>AAA000000001</StoreId><ExecutableList><Executable TargetDeviceFamily="PC" Name="Game.exe"/></ExecutableList></Game>"#).unwrap();
+        fs::write(package.join("appxmanifest.xml"), b"<Package/>").unwrap();
+        fs::write(package.join("Game.exe"), b"MZ inert fixture").unwrap();
+        let receipt = crate::core_install_state::Receipt::begin_in(&lease, owner, "test-game",
+            "AAA000000001", "AAA000000001", "12345678-1234-abcd-9876-123456789abc", "CZ", "Fixture", root.binding().unwrap()).unwrap();
+        receipt.finish(br#"NEXUS_PROGRESS {"schema":1,"event":"progress","sequence":1,"phase":"complete","completedBytes":10,"totalBytes":10}"#).unwrap();
+        // Simulate the records from the previous boot, not a change to the
+        // filesystem. The live directory handles still supply all real checks.
+        let old_dev = if root.dir.metadata().unwrap().dev() == 66311 { 66307 } else { 66311 };
+        let mut state = load(&lease, owner).unwrap();
+        state["libraries"][0]["device"] = json!(old_dev);
+        save(&lease, &state).unwrap();
+        let receipt_path = profile.path().join("rust-install-test-game.json");
+        let mut row: Value = serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+        row["device"] = json!(old_dev);
+        row["library"]["device"] = json!(old_dev);
+        let write_receipt = |row: &Value| fs::write(&receipt_path, serde_json::to_vec(row).unwrap()).unwrap();
+        write_receipt(&row);
+        let games = || crate::core_install_state::projection(profile.path(), &lease, owner).unwrap().0;
+        assert_eq!(projection(profile.path(), Some(&lease), owner).unwrap()["locations"][1]["available"], true);
+        assert_eq!(games()[0]["path"], package.to_str().unwrap());
+        row["device"] = json!(package.metadata().unwrap().dev());
+        write_receipt(&row);
+        assert!(games().is_empty(), "even an exact child device cannot bypass the historical same-mount check");
+        row["device"] = json!(old_dev);
+        write_receipt(&row);
+        change_locked(profile.path(), &lease, owner, "remove-game-library", &key).unwrap();
+        assert_eq!(games().len(), 1, "saved installs retain the marker after removal from Settings");
+        fs::write(library.path().join(MARKER), b"00000000000000000000000000000000").unwrap();
+        assert!(games().is_empty(), "the wrong marker cannot authorize a remount");
+        assert_eq!(fs::read(package.join("Game.exe")).unwrap(), b"MZ inert fixture");
+    }
+
+    #[test]
+    fn legacy_renumbering_requires_explicit_reselection_and_preserves_receipt_binding() {
+        let profile = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let lease = directory(profile.path()).unwrap();
+        let owner = lease.metadata().unwrap().uid();
+        let p = library.path();
+        let key = id(p);
+        let info = p.metadata().unwrap();
+        let old_dev = if info.dev() == 66311 { 66307 } else { 66311 };
+        let binding = json!({"id":key,"path":p,"device":old_dev,"inode":info.ino()});
+        let mut state = empty();
+        state["libraries"] = json!([binding]);
+        save(&lease, &state).unwrap();
+        assert!(selected(profile.path(), &lease, owner, &key, false).is_err());
+        assert!(recorded(profile.path(), &lease, owner, &binding).is_err());
+        assert!(!p.join(MARKER).exists());
+
+        let mut wrong = state.clone();
+        wrong["libraries"][0]["inode"] = json!(info.ino().wrapping_add(1));
+        save(&lease, &wrong).unwrap();
+        assert!(change_locked(profile.path(), &lease, owner, "add-game-library", p.to_str().unwrap()).is_err());
+        assert!(!p.join(MARKER).exists());
+
+        save(&lease, &state).unwrap();
+        change_locked(profile.path(), &lease, owner, "add-game-library", p.to_str().unwrap()).unwrap();
+        assert_eq!(load(&lease, owner).unwrap()["libraries"][0]["device"], old_dev);
+        assert!(recorded(profile.path(), &lease, owner, &binding).unwrap().marker.is_some());
+        change_locked(profile.path(), &lease, owner, "remove-game-library", &key).unwrap();
+        assert!(recorded(profile.path(), &lease, owner, &binding).is_ok());
+        fs::set_permissions(p.join(MARKER), fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(recorded(profile.path(), &lease, owner, &binding).is_err());
+    }
+
+    #[test]
+    fn startup_enrolls_only_verified_legacy_libraries_and_never_clobbers_markers() {
+        let slot = tempfile::Builder::new().prefix("library-marker-").tempdir_in(crate::core::profiles_root()).unwrap();
+        let profile = slot.path().join("service");
+        fs::DirBuilder::new().mode(0o700).create(&profile).unwrap();
+        let lease = directory(&profile).unwrap();
+        let owner = lease.metadata().unwrap().uid();
+        let library = tempfile::tempdir().unwrap();
+        let unavailable = tempfile::tempdir().unwrap();
+        let row = |p: &Path, dev: u64| json!({"id":id(p),"path":p,"device":dev,"inode":p.metadata().unwrap().ino()});
+        let mut state = empty();
+        state["libraries"] = json!([row(library.path(), library.path().metadata().unwrap().dev()),
+            row(unavailable.path(), unavailable.path().metadata().unwrap().dev().wrapping_add(1))]);
+        save(&lease, &state).unwrap();
+
+        let protected = slot.path().join("outside");
+        fs::write(&protected, b"unrelated contents").unwrap();
+        symlink(&protected, library.path().join(MARKER)).unwrap();
+        upgrade_legacy(&profile).unwrap();
+        assert_eq!(fs::read(&protected).unwrap(), b"unrelated contents");
+        assert_eq!(load(&lease, owner).unwrap(), state);
+        fs::remove_file(library.path().join(MARKER)).unwrap();
+
+        upgrade_legacy(&profile).unwrap();
+        let updated = load(&lease, owner).unwrap();
+        assert!(marker_value(&updated["libraries"][0]["marker"]).is_some());
+        assert_eq!(updated["libraries"][1], state["libraries"][1]);
+        assert_eq!(updated["legacyBindings"][0], updated["libraries"][0]);
+        assert!(!unavailable.path().join(MARKER).exists());
+        upgrade_legacy(&profile).unwrap();
+        assert_eq!(load(&lease, owner).unwrap(), updated);
+        let binding = &state["libraries"][0];
+        assert!(recorded(&profile, &lease, owner, binding).unwrap().marker.is_some());
+        change_locked(&profile, &lease, owner, "remove-game-library", binding["id"].as_str().unwrap()).unwrap();
+        fs::remove_file(library.path().join(MARKER)).unwrap();
+        assert!(recorded(&profile, &lease, owner, binding).is_err(), "enrolled receipts still need the marker on an unchanged device");
+    }
 
     #[test]
     fn setup_and_settings_accept_group_writable_owned_library_without_changing_it() {
@@ -665,6 +925,7 @@ mod tests {
             .unwrap();
         fs::rename(&game, parent.path().join("original-library")).unwrap();
         fs::create_dir(&game).unwrap();
+        fs::copy(parent.path().join("original-library").join(MARKER), game.join(MARKER)).unwrap();
         assert!(selected(profile.path(), &lease, owner, &key, false).is_err());
         assert!(recorded(profile.path(), &lease, owner, &binding).is_err());
         assert!(

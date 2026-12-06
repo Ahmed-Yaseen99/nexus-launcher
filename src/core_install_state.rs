@@ -499,13 +499,27 @@ fn checked_stage(profile: &File, owner: u32, id: &str, row: &Value) -> io::Resul
     // An active transfer/checkpoint is launcher-controlled. A completed game
     // tree is ordinary library data, still tied to its exact recorded inode.
     let dir = if row["state"] == "complete" {
-        descend_game_data(location.dir, Path::new(leaf), owner)?
+        descend_game_data(location.dir.try_clone()?, Path::new(leaf), owner)?
     } else {
-        descend(location.dir, Path::new(leaf), Some(owner))?
+        descend(location.dir.try_clone()?, Path::new(leaf), Some(owner))?
     };
     let info = dir.metadata()?;
-    if row["device"].as_u64()!=Some(info.dev()) || row["inode"].as_u64()!=Some(info.ino()) { return Err(invalid("The install directory was replaced")); }
-    if row["schema"] == NAMED_BASE_SCHEMA && fs::read_link(beneath(&dir))? != location.path.join(leaf) {
+    let root_device = location.dir.metadata()?.dev();
+    let library_remounted = row["library"].is_object() && row["library"]["device"].as_u64() != Some(root_device);
+    // The marker verified the original library mount, not arbitrary mounts
+    // below it. Only accept a renumbered child on that same current mount.
+    let device_matches = if library_remounted {
+        location.marker.is_some() && row["device"].as_u64().is_some()
+            && row["device"] == row["library"]["device"]
+            && info.dev() == root_device && evidence::mount_id(&dir)? == evidence::mount_id(&location.dir)?
+    } else {
+        row["device"].as_u64() == Some(info.dev())
+    };
+    if row["inode"].as_u64() != Some(info.ino()) || !device_matches {
+        return Err(invalid("The install directory was replaced"));
+    }
+    if (row["schema"] == NAMED_BASE_SCHEMA || library_remounted)
+        && fs::read_link(beneath(&dir))? != location.path.join(leaf) {
         return Err(invalid("The install directory changed"));
     }
     Ok(dir)
@@ -911,7 +925,7 @@ mod tests {
         use std::os::unix::fs::DirBuilderExt;
         let profile=tempfile::tempdir().unwrap();let library=tempfile::tempdir().unwrap();
         let lease=File::open(profile.path()).unwrap();let owner=lease.metadata().unwrap().uid();
-        let root=crate::core_game_libraries::Location{id:format!("library-{:x}",Sha256::digest(library.path().as_os_str().as_encoded_bytes())),path:library.path().into(),dir:File::open(library.path()).unwrap()};
+        let root=crate::core_game_libraries::Location{id:format!("library-{:x}",Sha256::digest(library.path().as_os_str().as_encoded_bytes())),path:library.path().into(),dir:File::open(library.path()).unwrap(),marker:None};
         let base_id="AAA000000001";let addon_id="AAA000000002";let cid="12345678-1234-abcd-9876-123456789abc";
         let base=library.path().join("Fixture-Game");let addon=library.path().join("addon-fixture");
         for path in [&base,&addon]{fs::DirBuilder::new().mode(0o700).create(path).unwrap();}
