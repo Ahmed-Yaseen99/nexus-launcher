@@ -847,6 +847,41 @@ fn compiled_library_defers_busy_profile_until_install_finishes() {
 }
 
 #[test]
+fn quiet_launcher_store_access_is_not_reused_after_same_name_signin() {
+    use serde_json::{json, Value};
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform { window, clock })).unwrap();
+    let ui = crate::generated::App::new().unwrap();
+    let (wire, requests) = crate::wire::Wire::capturing_for_tests();
+    let mut ctrl = Controller::new(crate::i18n::Lang::new("en"));
+    ctrl.implemented.push("store-access".into());
+    ctrl.implemented.push("account-library".into());
+    let mut state = json!({"settings":{"firstRunCompleted":true,"market":"CZ"},"auth":{"stored":true,"username":"inert"},
+        "credentialStore":{"provider":"portable"}});
+    let product = "AAA000000001";
+    ctrl.apply_snapshot(&ui, &state);
+    ctrl.request_store_access(&ui, &wire, &[product.to_owned()]);
+    let request: Value = serde_json::from_slice(&requests.try_recv().unwrap()[4..]).unwrap();
+    assert_eq!(request["method"], "store-access");
+    let id = request["id"].as_str().unwrap();
+    wire.complete_request(id);
+    let proof = json!({"account":"inert","configuredMarket":"CZ","expiresAtMs":chrono::Utc::now().timestamp_millis()+30000,
+        "accessByProductId":{(product):"owned"}});
+    ctrl.response(&ui, &wire, id, true, &proof, None);
+    assert_eq!(ctrl.product_access(product).as_deref(), Some("owned"));
+    state["auth"]["running"] = true.into();
+    ctrl.apply_snapshot(&ui, &state);
+    assert!(ctrl.product_access(product).is_none());
+    state["auth"]["running"] = false.into();
+    ctrl.apply_snapshot(&ui, &state);
+    assert!(ctrl.product_access(product).is_none());
+    ctrl.request_store_access(&ui, &wire, &[product.to_owned()]);
+    let new_request: Value = serde_json::from_slice(&requests.try_recv().unwrap()[4..]).unwrap();
+    assert_eq!(new_request["method"], "store-access");
+}
+
+#[test]
 fn compiled_party_voice_control_requires_explicit_click_and_current_snapshot() {
     use serde_json::{json,Value};
     use slint::{Model,platform::{PointerEventButton,WindowEvent}};

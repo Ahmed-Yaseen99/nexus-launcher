@@ -102,17 +102,6 @@ impl<'a> Entitlements<'a> {
         None
     }
 
-    fn project(&self, account: &str, market: &str, ids: &[&str], now: DateTime<Utc>) -> Value {
-        let mut expiry = self.expiry;
-        let mut results = Map::new();
-        for &id in ids {
-            if let Some((access, until)) = self.access(id, now) {
-                expiry = expiry.min(until);
-                results.insert(id.to_owned(), Value::from(access));
-            }
-        }
-        json!({"account": account, "configuredMarket": market, "expiresAtMs": expiry.timestamp_millis(), "accessByProductId": results})
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -140,12 +129,20 @@ pub(crate) fn locale_market(locale: &str) -> Option<String> {
     market_code(&region).then_some(region)
 }
 
-pub fn store_access(profile: &std::path::Path, configured: &str, ids: &[&str]) -> Result<Value, VerifyError> {
-    with_verified(profile, configured, |account, market, payload, entitlements, now| {
-        let mut result=entitlements.project(account, configured, ids, now);
-        let proof=project_library(account,market,payload,entitlements,now);
-        let missing:Vec<_>=ids.iter().copied().filter(|id| !proof.entries.contains_key(*id)).collect();
-        if let Ok(members)=crate::core_library::bundles::resolve(&proof,&missing,None,now,crate::core_library::catalog_metadata) {
+/// Build Store badges from the freshly verified display proof. Only this public
+/// catalog phase may run outside the cancellable backend-helper gate.
+pub(crate) fn project_store_access(proof: &LibraryProof, configured: &str, ids: &[&str], now: DateTime<Utc>) -> Value {
+        let mut expiry = proof.expiry;
+        let mut results = Map::new();
+        for &id in ids {
+            if let Some(&(access, until)) = proof.entries.get(id).filter(|(_, until)| *until > now) {
+                expiry = expiry.min(until);
+                results.insert(id.to_owned(), Value::from(access));
+            }
+        }
+        let missing:Vec<_>=ids.iter().copied().filter(|id| !results.contains_key(*id)).collect();
+        let mut result=json!({"account":proof.account,"configuredMarket":configured,"expiresAtMs":expiry.timestamp_millis(),"accessByProductId":results});
+        if let Ok(members)=crate::core_library::bundles::resolve(proof,&missing,None,now,crate::core_library::catalog_metadata) {
             let mut checks=Map::new();
             let mut expires=result["expiresAtMs"].as_i64().unwrap_or(0);
             for (id,member) in members {
@@ -153,7 +150,7 @@ pub fn store_access(profile: &std::path::Path, configured: &str, ids: &[&str]) -
             }
             if !checks.is_empty() {result["bundleInstallByProductId"]=checks.into();result["expiresAtMs"]=expires.into();}
         }
-        if let Ok(routes)=crate::core_library::bundles::subscription_base_routes(&proof,&missing,now,crate::core_library::catalog_metadata) {
+        if let Ok(routes)=crate::core_library::bundles::subscription_base_routes(proof,&missing,now,crate::core_library::catalog_metadata) {
             let mut bases=Map::new();
             let mut expires=result["expiresAtMs"].as_i64().unwrap_or(0);
             for (offer,(base,until)) in routes {
@@ -162,11 +159,47 @@ pub fn store_access(profile: &std::path::Path, configured: &str, ids: &[&str]) -
             if !bases.is_empty() {result["subscriptionBaseByOffer"]=bases.into();result["expiresAtMs"]=expires.into();}
         }
         result
-    })
 }
 
 pub(crate) fn library_proof(profile: &std::path::Path, configured: &str) -> Result<LibraryProof, VerifyError> {
     with_verified(profile, configured, project_library)
+}
+
+/// Library display may use a positively identified read-only backend. This is
+/// not used by sign-in, Play or installation authorization.
+pub(crate) fn library_display_proof(profile: &std::path::Path, configured: &str,
+    cancelled: impl Fn() -> bool,
+) -> Result<(LibraryProof, Option<String>), VerifyError> {
+    with_verified_display(profile, configured, cancelled, |account, market, payload, entitlements, now|
+        (project_library(account, market, payload, entitlements, now), store_binding(payload).map(str::to_owned)))
+}
+
+fn store_binding(payload: &Value) -> Option<&str> {
+    let binding = payload["storeBinding"].as_str()?;
+    let uuid = binding.strip_prefix("license:")?.strip_suffix(':')?;
+    (uuid.len() == 36 && uuid.bytes().enumerate().all(|(index, byte)| {
+        if matches!(index, 8 | 13 | 18 | 23) { byte == b'-' }
+        else { byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase() }
+    })).then_some(binding)
+}
+
+pub(crate) fn display_binding_current(profile: &std::path::Path, expected: &str, cancelled: impl Fn() -> bool) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let read = || -> std::io::Result<Value> {
+        let owner = std::fs::metadata("/proc/self")?.uid();
+        let binary = core_account::cli(owner)?;
+        let mut command = core_account::portable_command(profile, &binary);
+        let bytes = core_account::read_bounded_until_cancelled(command.args(["library", "--json", "--read-only", "--binding-only"]),
+            1024, Duration::from_secs(6), cancelled)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    };
+    read().is_ok_and(|reply| reply == json!({"schema":1,"storeBinding":expected}))
+}
+
+pub(crate) fn display_account_current(profile: &std::path::Path, account: &str, binding: Option<&str>, cancelled: impl Fn() -> bool) -> bool {
+    core_account::status_until_cancelled(profile, &cancelled).is_ok_and(|state|
+        state["stored"] == true && state["username"].as_str() == Some(account))
+        && binding.is_none_or(|binding| display_binding_current(profile, binding, cancelled))
 }
 
 pub(crate) fn library_proof_locked(profile: &std::path::Path, configured: &str, binary: &std::fs::File) -> Result<LibraryProof, VerifyError> {
@@ -191,12 +224,64 @@ fn with_verified<T>(profile: &std::path::Path, configured: &str,
     let lease = core::profile_directory(profile, owner).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound { NotSignedIn } else { Unavailable }
     })?;
+    lock_profile(&lease)?;
+    let binary = core_account::cli(owner).map_err(|_| Unavailable)?;
+    with_verified_locked(profile, configured, &binary, project)
+}
+
+fn lock_profile(lease: &std::fs::File) -> Result<(), VerifyError> {
+    use VerifyError::*;
     lease.try_lock().map_err(|error| match error {
         std::fs::TryLockError::WouldBlock => ProfileBusy,
         std::fs::TryLockError::Error(_) => Unavailable,
+    })
+}
+
+fn library_read_only_capability(help: &[u8]) -> Option<bool> {
+    let text = std::str::from_utf8(help).ok()?;
+    let mut usage = false;
+    let mut flag = false;
+    let mut version = false;
+    for line in text.lines() {
+        usage |= matches!(line, "Usage: xodus-cli library [OPTIONS]" | "Usage: library [OPTIONS]");
+        flag |= line.split_whitespace().next() == Some("--read-only");
+        version |= line == "Nexus capabilities: library-read-only-v1";
+    }
+    let binding = text.lines().any(|line| line.split_whitespace().next() == Some("--binding-only"));
+    (usage && flag == version && binding == version).then_some(version)
+}
+
+fn with_verified_display<T>(profile: &std::path::Path, configured: &str, cancelled: impl Fn() -> bool,
+    project: impl FnOnce(&str, &str, &Value, &Entitlements<'_>, DateTime<Utc>) -> T,
+) -> Result<T, VerifyError> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::process::CommandExt;
+    use VerifyError::*;
+    if cancelled() { return Err(Unavailable); }
+    let owner = std::fs::metadata("/proc/self").map_err(|_| Unavailable)?.uid();
+    let profile_fd = core::profile_directory(profile, owner).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound { NotSignedIn } else { Unavailable }
     })?;
     let binary = core_account::cli(owner).map_err(|_| Unavailable)?;
-    with_verified_locked(profile, configured, &binary, project)
+    let mut capability = core_account::portable_command(profile, &binary);
+    // Keep descriptor-pinned execution but stabilize Clap's help banner.
+    capability.arg0("xodus-cli");
+    let help = core_account::read_bounded_until_cancelled(capability.args(["library", "--help"]),
+        16 * 1024, Duration::from_secs(3), &cancelled).map_err(|_| Unavailable)?;
+    let supports_read_only = library_read_only_capability(&help).ok_or(Unavailable)?;
+    if cancelled() { return Err(Unavailable); }
+    if !supports_read_only {
+        lock_profile(&profile_fd)?;
+        lease_owner(profile, &profile_fd)?;
+        let result = with_verified_process(profile, configured, &binary, None, &cancelled, project);
+        lease_owner(profile, &profile_fd)?;
+        return result;
+    }
+    let identity = || lease_owner(profile, &profile_fd).map(|_| ());
+    identity()?;
+    let value = with_verified_process(profile, configured, &binary, Some(&profile_fd), &cancelled, project);
+    identity()?;
+    value
 }
 
 pub(crate) fn install_proof_locked(profile: &std::path::Path, market: &str, binary: &std::fs::File,
@@ -242,20 +327,48 @@ pub(crate) fn confirm_license_login_locked(profile: &std::path::Path, configured
 
 fn with_verified_locked<T>(profile: &std::path::Path, configured: &str, binary: &std::fs::File,
     project: impl FnOnce(&str, &str, &Value, &Entitlements<'_>, DateTime<Utc>) -> T) -> Result<T, VerifyError> {
+    with_verified_process(profile, configured, binary, None, || false, project)
+}
+
+fn with_verified_process<T>(profile: &std::path::Path, configured: &str, binary: &std::fs::File,
+    display_profile: Option<&std::fs::File>, cancelled: impl Fn() -> bool,
+    project: impl FnOnce(&str, &str, &Value, &Entitlements<'_>, DateTime<Utc>) -> T) -> Result<T, VerifyError> {
     use VerifyError::*;
-    let initial = core_account::status(profile).map_err(|_| Unavailable)?;
+    let initial = core_account::status_until_cancelled(profile, &cancelled).map_err(|_| Unavailable)?;
     let account = initial["username"].as_str().filter(|_| initial["stored"] == true).ok_or(NotSignedIn)?;
     let market = effective_market(configured).ok_or(MarketRequired)?;
     let confirm = || {
-        let current = core_account::status(profile).map_err(|_| Unavailable)?;
+        let current = core_account::status_until_cancelled(profile, &cancelled).map_err(|_| Unavailable)?;
         if current["stored"] != true || current["username"].as_str() != Some(account) { return Err(Unavailable); }
         Ok(())
     };
-    let mut command = core_account::portable_command(profile, binary);
-    let raw = core_account::read_bounded(command.args(["library", "--json", "--market", &market]), LIMIT, Duration::from_secs(50))
-        .map_err(|_| Unavailable)?;
-    confirm()?;
-    let data: Value = serde_json::from_slice(&raw).map_err(|_| Unavailable)?;
+    let read = |read_only| -> Result<Value, VerifyError> {
+        let mut command = core_account::portable_command(profile, binary);
+        command.args(["library", "--json", "--market", &market]);
+        if read_only { command.arg("--read-only"); }
+        let raw = core_account::read_bounded_until_cancelled(&mut command, LIMIT, Duration::from_secs(50), &cancelled)
+            .map_err(|_| Unavailable)?;
+        confirm()?;
+        serde_json::from_slice(&raw).map_err(|_| Unavailable)
+    };
+    let mut data = read(display_profile.is_some())?;
+    if let Some(lease) = display_profile {
+        let binding = store_binding(&data).ok_or(Unavailable)?.to_owned();
+        if data == json!({"schema":1,"state":"needs-profile-lease","storeBinding":binding}) {
+            // Renewal is never attempted while Play/Install owns the profile.
+            // The marker is not license evidence: admit a fresh, locked check
+            // only for the same durable Store session, on the same profile.
+            lease_owner(profile, lease)?;
+            if cancelled() { return Err(Unavailable); }
+            lock_profile(lease)?;
+            lease_owner(profile, lease)?;
+            if !display_account_current(profile, account, Some(&binding), &cancelled) { return Err(Unavailable); }
+            data = read(false)?;
+            lease_owner(profile, lease)?;
+            if !display_account_current(profile, account, Some(&binding), &cancelled) { return Err(Unavailable); }
+            data.as_object_mut().ok_or(Unavailable)?.insert("storeBinding".to_owned(), binding.into());
+        }
+    }
     let now = DateTime::<Utc>::from(SystemTime::now());
     let entitlements = Entitlements::parse(&data, account, &market, now).ok_or(Unavailable)?;
     let result=project(account, &market, &data, &entitlements, now);
@@ -266,6 +379,20 @@ fn with_verified_locked<T>(profile: &std::path::Path, configured: &str, binary: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_backend_help_and_store_binding_are_fail_closed() {
+        const OLD: &[u8] = b"Usage: xodus-cli library [OPTIONS]\r\n\r\nOptions:\r\n  --json\r\n";
+        const NEW: &[u8] = b"Usage: xodus-cli library [OPTIONS]\n  --read-only\n  --binding-only\nNexus capabilities: library-read-only-v1\n";
+        assert_eq!(library_read_only_capability(OLD), Some(false));
+        assert_eq!(library_read_only_capability(NEW), Some(true));
+        assert_eq!(library_read_only_capability(b"network error"), None);
+        assert_eq!(library_read_only_capability(b"Usage: xodus-cli library [OPTIONS]\n  --read-only\n"), None);
+        let binding = "license:12345678-9abc-4def-8123-456789abcdef:";
+        assert_eq!(store_binding(&json!({"storeBinding":binding})), Some(binding));
+        assert!(store_binding(&json!({"storeBinding":binding.replace("license", "xbox")})).is_none());
+    }
+
     fn row(id: &str, parent: Option<&str>) -> Value {
         json!({"productId":id,"status":"Active","isTrial":false,"sharingSource":"None","special":false,
             "isPositron":false,"endDate":"2026-11-20T20:00:20Z","satisfiedByProductId":parent})
@@ -293,7 +420,7 @@ mod tests {
         let owner = std::fs::metadata("/proc/self").unwrap().uid();
         let held = core::profile_directory(&profile, owner).unwrap();
         held.try_lock().unwrap();
-        assert_eq!(store_access(&profile, "US", &[]), Err(VerifyError::ProfileBusy));
+        assert!(matches!(library_proof(&profile, "US"), Err(VerifyError::ProfileBusy)));
         let mut library = crate::core_library::Library::default();
         let first = library.after_login(&profile, "US", &held).unwrap();
         assert_eq!(first["kind"], "all");
@@ -371,7 +498,8 @@ mod tests {
         assert!(Entitlements::parse(&input,"fixture","US",now).is_none());
         assert!(Entitlements::parse(&input,"fixture","CZ",now + chrono::Duration::seconds(55)).is_none());
         assert!(Entitlements::parse(&input,"fixture","CZ",now - chrono::Duration::seconds(66)).is_none());
-        let projected = Entitlements::parse(&input,"fixture","CZ",now).unwrap().project("fixture","CZ",&[DIRECT],now);
+        let proof = project_library("fixture", "CZ", &input, &Entitlements::parse(&input,"fixture","CZ",now).unwrap(), now);
+        let projected = project_store_access(&proof, "CZ", &[DIRECT], now);
         assert_eq!(projected["accessByProductId"], json!({(DIRECT):"owned"}));
         assert_eq!(projected["expiresAtMs"], timestamp("2026-11-20T20:00:20Z").unwrap().timestamp_millis());
         input["entitlements"][0]["endDate"] = "2026-11-20T21:00:00+01:00".into();

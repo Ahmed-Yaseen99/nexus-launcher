@@ -280,7 +280,8 @@ fn snapshot_view(profile: &Path, include_hidden: bool) -> io::Result<Value> {
     let default_runtime=if settings["runtimeRoot"].is_null() {
         crate::app_paths::existing_default_runtime(owner).or_else(|| needs_managed_default.then(crate::app_paths::default_runtime_path).flatten())
     } else {None};
-    let language = settings.get("interfaceLanguage").and_then(Value::as_str)
+    let ui_preferences = crate::core_settings::ui::view(directory.as_ref(), owner);
+    let language = ui_preferences.get("interfaceLanguage").or_else(|| settings.get("interfaceLanguage")).and_then(Value::as_str)
         .filter(|value| value.len() <= 32 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).unwrap_or("system");
     let market = crate::core_market::configured(directory.as_ref(), owner, settings)?;
     let limit = crate::core_download_limit::configured(directory.as_ref(), owner, settings);
@@ -290,7 +291,7 @@ fn snapshot_view(profile: &Path, include_hidden: bool) -> io::Result<Value> {
         || directory.as_ref().map(|d|setup_completed(d,owner)).transpose()?.unwrap_or(false);
     Ok(json!({
         "settings": { "firstRunCompleted":completed, "installRoot":install_root,
-            "interfaceLanguage": language, "market": market, "closeToTray":settings["closeToTray"].as_bool().unwrap_or(false),
+            "interfaceLanguage": language, "market": market, "closeToTray":ui_preferences.get("closeToTray").or_else(|| settings.get("closeToTray")).and_then(Value::as_bool).unwrap_or(false),
             (crate::core_settings::AUTO_STEAM):settings[crate::core_settings::AUTO_STEAM].as_bool().unwrap_or(false),
             "parallelDownloads":crate::core_settings::parallel_downloads(settings),
             (crate::core_settings::AUTO_GAME_UPDATES):crate::core_settings::auto_game_updates(settings),
@@ -640,21 +641,39 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             match result{Ok(result)=>send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":true,"result":result}))?,Err(e)=>send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":false,"error":{"code":"GAME_CONTENT_UNAVAILABLE","message":e.to_string(),"retryable":true}}))?,}
         }
         if let Some(done)=library_jobs.poll() {
-            let read_jobs::LibraryDone{id:request,epoch,market,result}=done;
-            let outcome=(if epoch!=library_jobs.epoch() {
+            let read_jobs::LibraryDone{id:request,epoch,market,result,profile:scope,account}=done;
+            let invalid_scope = scope.as_ref().is_some_and(|scope| !scope.market_current(profile, &market));
+            let outcome=(if epoch!=library_jobs.epoch() || login.is_some() || invalid_scope {
+                if epoch == library_jobs.epoch() && invalid_scope { library_jobs.clear(); }
                 Err(read_jobs::library_error(crate::core_library::Error::Expired))
             } else {
-                match result {
-                    Ok(page)=>library_jobs.finish(profile).map(|()|page).map_err(read_jobs::library_error),
-                    Err(error)=>Err(read_jobs::library_error(error)),
-                }
+                result.map_err(read_jobs::library_error)
             }).and_then(|page| {
-                if snapshot(profile).is_ok_and(|latest|latest["settings"]["market"].as_str()==Some(market.as_str())) {Ok(page)}
+                if scope.is_some() && account.as_deref().is_some_and(|expected|
+                    crate::core_install_queue::waiting::Waiting::account(&data["auth"]) == Some(expected)) {Ok(page)}
                 else {library_jobs.clear();Err(read_jobs::library_error(crate::core_library::Error::Expired))}
             });
             match outcome {
                 Ok(page)=>send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":true,"result":page}))?,
                 Err((code,message,retryable))=>send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":false,"error":{"code":code,"message":message,"retryable":retryable}}))?,
+            }
+        }
+        if let Some(read_jobs::LibraryDone { id, epoch, market, result, profile: scope, account }) = library_jobs.poll_access() {
+            let invalid_scope = scope.as_ref().is_some_and(|scope| !scope.market_current(profile, &market));
+            let outcome = if epoch != library_jobs.epoch() || login.is_some() || invalid_scope {
+                Err(read_jobs::library_error(crate::core_library::Error::Expired))
+            } else {
+                result.map_err(read_jobs::library_error).and_then(|result| {
+                    if scope.is_some()
+                        && account.as_deref().is_some_and(|expected|
+                            crate::core_install_queue::waiting::Waiting::account(&data["auth"]) == Some(expected))
+                        && result["expiresAtMs"].as_i64().is_some_and(|until| until > chrono::Utc::now().timestamp_millis())
+                    { Ok(result) } else { Err(read_jobs::library_error(crate::core_library::Error::Expired)) }
+                })
+            };
+            match outcome {
+                Ok(result)=>send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":true,"result":result}))?,
+                Err((code,message,retryable))=>send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":code,"message":message,"retryable":retryable}}))?,
             }
         }
         if let Some((request,result))=save_import.poll(){
@@ -813,7 +832,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                         // This close succeeds immediately. Give any pending
                         // Library page its terminal reply before the early
                         // return below; the normal loop polls are not reached.
-                        if let Some(response)=library_jobs.abandon_reply(){send(response)?;}
+                        for response in library_jobs.abandon_replies(){send(response)?;}
                         send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":true,"result":{"stopped":true}}))?;
                         return Ok(());
                     }
@@ -1062,7 +1081,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
         }
         if play.is_none() && !save_import.mutating() && !party.busy() && !update_preview.busy() && game_updates.is_none() && install.is_none() && login.is_none() && vc.is_none() && diagnostic_save.is_none() && !steam.busy() && !components.busy() && !runtime_import.busy() && !content.busy() && offline_check.is_none() {
             if let Some(id) = shutdown_after_install.take() {
-                if let Some(response)=library_jobs.abandon_reply(){send(response)?;}
+                for response in library_jobs.abandon_replies(){send(response)?;}
                 send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":true,
                     "result":{"stopping":true,"pending":[],"saved":true}}))?;
                 return Ok(());
@@ -1734,7 +1753,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
         if shutdown_request&&play.is_none()&&launching.is_none()&&data["gameOperation"]["cloudSaveWarning"].is_string()&&data["cloudSaveWarningAcknowledged"]!=true{
             send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"CLOUD_SAVE_WARNING","message":"Review the cloud-save warning before closing. Local progress was preserved; upload completion was not confirmed.","retryable":false}}))?;continue;
         }
-        if launching.is_some()&&["login","import-game","update-game","update-settings","start-install","install-game-content","resume-download","pause-download","cancel-download","add-game-library","set-default-game-library","remove-game-library","set-store-market"].contains(&method.unwrap_or("")){
+        if launching.is_some()&&["login","import-game","update-game","start-install","install-game-content","resume-download","pause-download","cancel-download","add-game-library","set-default-game-library","remove-game-library","set-store-market"].contains(&method.unwrap_or("")){
             send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"GAME_BUSY","message":"Wait for the current game preparation to finish or cancel it first.","retryable":true}}))?;continue;
         }
         if shutdown_request&&launching.is_some(){
@@ -1807,8 +1826,10 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
         }
         if method==Some("update-settings"){
             let outcome=(||->io::Result<Value>{
-                if login.is_some()||install.is_some()||play.is_some(){return Err(invalid("Finish the current operation before saving preferences"));}
                 let patch=args.filter(|a|main_request&&a.len()==1).map(|a|&a[0]).ok_or_else(||invalid("Invalid preferences request"))?;
+                if !crate::core_settings::ui::isolated(patch) && (launching.is_some()||login.is_some()||install.is_some()||play.is_some()){
+                    return Err(invalid("Finish the current operation before saving game and download preferences"));
+                }
                 if patch.get("runtimeRoot").is_some()&&(play.is_some()||launching.is_some()||install.is_some()||login.is_some()||cancel_download.is_some()){return Err(invalid("Finish the active operation before changing its runtime folder"));}
                 crate::core_settings::update(profile,patch)?;
                 Ok(snapshot(profile)?["settings"].clone())
@@ -1966,12 +1987,10 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 } else if offline_accounts.pending() || !social.close_for_account_change() {
                     return Err(("PROFILE_BUSY","Finish the active account operation before changing the Xbox player.",true));
                 }
-                let fresh=matches!(intent,crate::core_login::Intent::Store(false));
                 let market = data["settings"]["market"].as_str().unwrap_or("neutral");
                 login = Some(crate::core_login::Login::start(profile, market, id, intent)
                     .map_err(|_|("AUTH_BROWSER_UNAVAILABLE", "The selected installed sign-in browser could not start. No replacement was selected.", true))?);
-                if !player {offline_confirmation.clear();}
-                if fresh {library_jobs.clear();}
+                if !player { offline_confirmation.clear(); library_jobs.clear(); }
                 data["auth"] = current;
                 data["auth"]["running"]=true.into();
                 data["auth"]["note"]=if player {"Starting Xbox player sign-in…"}else{"Starting Microsoft sign-in..."}.into();
@@ -2311,19 +2330,12 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
         if method == Some("store-access") {
             let ids = args.filter(|args| main_request && args.len() == 1).and_then(|args| args[0].as_array())
                 .filter(|ids| ids.len() <= 24).and_then(|ids| {
-                    ids.iter().map(|value| value.as_str().filter(|id| crate::core_entitlements::product_id(id))).collect::<Option<Vec<_>>>()
+                    ids.iter().map(|value| value.as_str().filter(|id| crate::core_entitlements::product_id(id)).map(str::to_owned)).collect::<Option<Vec<_>>>()
                 });
             let market = data["settings"]["market"].as_str().unwrap_or("neutral");
-            let outcome = match ids {
-                None => Err(("BAD_ARGUMENTS", "Invalid Store product list.", false)),
-                Some(ids) => crate::core_entitlements::store_access(profile, market, &ids).map_err(access_error).and_then(|result| {
-                    if snapshot(profile).is_ok_and(|latest| latest["settings"]["market"].as_str() == Some(market)) { Ok(result) }
-                    else { Err(("LIBRARY_CHANGED", "The account market changed. Refresh Store access.", true)) }
-                }),
-            };
-            match outcome {
-                Ok(result) => send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":true,"result":result}))?,
-                Err((code,message,retryable)) => send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":code,"message":message,"retryable":retryable}}))?,
+            if let Err((code,message,retryable)) = ids.ok_or(("BAD_ARGUMENTS", "Invalid Store product list.", false))
+                .and_then(|ids| library_jobs.start_access(profile, market, ids, id)) {
+                send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":code,"message":message,"retryable":retryable}}))?;
             }
             continue;
         }
@@ -2446,10 +2458,8 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
             if update_preview.busy(){update_preview.cancel();shutdown_after_install=Some(id.to_owned());continue;}
-            // The public Library worker has no lease or backend child. Give its
-            // pending request a terminal result and detach the HTTP tail so
-            // shutdown does not wait for catalog graph work.
-            if let Some(response)=library_jobs.abandon_reply(){send(response)?;}
+            // Cancel and reap backend helpers; detach only pure catalog work.
+            for response in library_jobs.abandon_replies(){send(response)?;}
             if let Some(active)=game_updates.as_ref(){active.cancel();shutdown_after_install=Some(id.to_owned());continue;}
             if let Some(active)=vc.as_ref(){active.cancel();shutdown_after_install=Some(id.to_owned());continue;}
             if party.busy(){party.leave_for_quit();shutdown_after_install=Some(id.to_owned());continue;}

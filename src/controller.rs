@@ -2851,6 +2851,11 @@ impl Controller {
         let next = Json::from_value(value);
         let before_auth=AuthVm::from_json(&self.snapshot);
         let next_auth=AuthVm::from_json(&next);
+        if before_auth.username != next_auth.username || before_auth.stored != next_auth.stored
+            || before_auth.running != next_auth.running || previous_settings.market != SettingsVm::from_json(&next).market {
+            self.store_access = None;
+            self.store_access_attempt = None;
+        }
         if before_auth.username!=next_auth.username || before_auth.stored!=next_auth.stored
             || (before_auth.saved_accounts_enabled.is_some() && next_auth.saved_accounts_enabled.is_none() && !next_auth.running) {
             self.saved_list_attempted=false;

@@ -328,14 +328,18 @@ impl<'a> Request<'a> {
 }
 
 #[derive(Default)]
-pub(crate) struct Library { generation: u64, current: Option<LibraryProof>, recent_ids: Option<Vec<String>> }
+pub(crate) struct Library { generation: u64, current: Option<LibraryProof>, recent_ids: Option<Vec<String>>, display_binding: Option<String> }
 
 impl Library {
-    pub(crate) fn clear(&mut self) { self.current = None; self.recent_ids = None; }
+    pub(crate) fn clear(&mut self) { self.current = None; self.recent_ids = None; self.display_binding = None; }
+    pub(crate) fn current_account(&self) -> Option<&str> {
+        self.current.as_ref().map(|proof| proof.account.as_str())
+    }
 
     fn replace(&mut self, proof: LibraryProof) -> Result<(), Error> {
         self.generation = self.generation.checked_add(1).ok_or(Error::Expired)?;
         self.recent_ids = None;
+        self.display_binding = None;
         self.current = Some(proof);
         Ok(())
     }
@@ -353,19 +357,31 @@ impl Library {
     }
 
     pub(crate) fn prepare(&mut self, profile: &Path, market: &str, args: &[Value]) -> Result<(), Error> {
+        self.prepare_with(profile, market, args, || false, |profile, market| library_proof(profile, market).map(|proof| (proof, None)))
+    }
+
+    pub(crate) fn prepare_display(&mut self, profile: &Path, market: &str, args: &[Value], cancelled: impl Fn() -> bool) -> Result<(), Error> {
+        self.prepare_with(profile, market, args, &cancelled, |profile, market|
+            crate::core_entitlements::library_display_proof(profile, market, &cancelled))
+    }
+
+    fn prepare_with(&mut self, profile: &Path, market: &str, args: &[Value], cancelled: impl Fn() -> bool,
+        proof: impl FnOnce(&Path, &str) -> Result<(LibraryProof, Option<String>), VerifyError>,
+    ) -> Result<(), Error> {
         let request = Request::parse(args)?;
+        if cancelled() { return Err(Error::Expired); }
         let now = DateTime::<Utc>::from(SystemTime::now());
         if request.refresh || self.current.as_ref().is_some_and(|entry| entry.expiry <= now || effective_market(market).as_deref() != Some(&entry.market)) {
             self.clear();
         }
         if self.current.is_none() {
             if request.cursor.is_some() { return Err(Error::CursorExpired); }
-            // The proof is the short profile-lease phase; the Core calls this
-            // on its own thread, then serves the public metadata off-thread.
-            self.replace(library_proof(profile, market).map_err(Error::Verify)?)?;
+            let (proof, binding) = proof(profile, market).map_err(Error::Verify)?;
+            self.replace(proof)?;
+            self.display_binding = binding;
         }
         if let Some(proof) = self.current.as_ref() {
-            if !same_account(profile, &proof.account) {
+            if !same_display_account(profile, &proof.account, self.display_binding.as_deref(), cancelled) {
                 self.clear();
                 return Err(Error::Expired);
             }
@@ -381,11 +397,14 @@ impl Library {
         self.page_rows(request, true)
     }
 
-    /// Recheck the account and proof expiry on the Core thread after the public
-    /// metadata worker returns, before its page is released.
     pub(crate) fn finish(&mut self, profile: &Path) -> Result<(), Error> {
+        self.finish_display(profile, || false)
+    }
+
+    /// Recheck the account and proof expiry after fetching public metadata.
+    pub(crate) fn finish_display(&mut self, profile: &Path, cancelled: impl Fn() -> bool) -> Result<(), Error> {
         let Some(proof) = self.current.as_ref() else { return Err(Error::Expired) };
-        if !same_account(profile, &proof.account)
+        if !same_display_account(profile, &proof.account, self.display_binding.as_deref(), cancelled)
             || proof.expiry <= DateTime::<Utc>::from(SystemTime::now())
         {
             self.clear();
@@ -451,7 +470,15 @@ impl Library {
 }
 
 fn same_account(profile: &Path, account: &str) -> bool {
-    core_account::status(profile).is_ok_and(|state| state["stored"] == true && state["username"].as_str() == Some(account))
+    same_account_until(profile, account, || false)
+}
+
+fn same_account_until(profile: &Path, account: &str, cancelled: impl Fn() -> bool) -> bool {
+    core_account::status_until_cancelled(profile, cancelled).is_ok_and(|state| state["stored"] == true && state["username"].as_str() == Some(account))
+}
+
+fn same_display_account(profile: &Path, account: &str, binding: Option<&str>, cancelled: impl Fn() -> bool) -> bool {
+    crate::core_entitlements::display_account_current(profile, account, binding, cancelled)
 }
 
 fn offset(cursor: Option<&str>, generation: u64, kind: &str, length: usize) -> Result<usize, Error> {

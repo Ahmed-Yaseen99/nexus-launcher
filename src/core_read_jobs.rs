@@ -1,16 +1,14 @@
 //! Off-thread public Library page work.
 //!
-//! The Core thread still owns the short proof/lease phase and the cursor
-//! generation. Only the account readback and public catalog metadata run in
-//! the worker, so an install preview or other lease-taking request is never
-//! blocked by the cold Library graph. Clear and login replacement stay queued
-//! in submission order, and every page still replies exactly once.
+//! The Core thread owns the cursor generation, not network or backend I/O.
+//! Clear and login replacement stay queued in submission order, and every
+//! page still replies exactly once.
 
 use super::RpcError;
-use crate::core_library::{Error as LibraryError, Library};
-use serde_json::Value;
-use std::path::Path;
-use std::sync::mpsc;
+use crate::{core_entitlements, core_library::{Error as LibraryError, Library}};
+use serde_json::{Value, json};
+use std::{fs::File, os::unix::fs::MetadataExt, path::Path};
+use std::sync::{Arc, Mutex, mpsc, atomic::{AtomicBool, Ordering}};
 use std::thread::{self, JoinHandle};
 
 pub(crate) const LIBRARY_PROFILE_BUSY: &str = "LIBRARY_PROFILE_BUSY";
@@ -53,7 +51,38 @@ pub(super) struct LibraryDone {
     pub(super) epoch: u64,
     pub(super) market: String,
     pub(super) result: Result<Value, LibraryError>,
+    pub(super) profile: Option<ProfileScope>,
+    pub(super) account: Option<String>,
 }
+
+pub(super) struct ProfileScope {
+    root: File,
+    store: File,
+    owner: u32,
+}
+
+impl ProfileScope {
+    fn capture(profile: &Path) -> Option<Self> {
+        let owner = std::fs::metadata("/proc/self").ok()?.uid();
+        let root = super::profile_directory(profile, owner).ok()?;
+        let store = crate::core_account::existing_store(profile, owner).ok()??;
+        Some(Self { root, store, owner })
+    }
+
+    pub(super) fn market_current(&self, profile: &Path, market: &str) -> bool {
+        let check = || -> std::io::Result<bool> {
+            let current = super::profile_directory(profile, self.owner)?;
+            let store = crate::core_account::existing_store(profile, self.owner)?.ok_or_else(|| super::invalid("Store profile changed"))?;
+            let inode = |dir: &File| dir.metadata().map(|m| (m.dev(), m.ino()));
+            if inode(&current)? != inode(&self.root)? || inode(&store)? != inode(&self.store)? { return Ok(false); }
+            let state = super::read_state(&current, self.owner)?;
+            Ok(crate::core_market::configured(Some(&current), self.owner, &state["settings"])? == market)
+        };
+        check().unwrap_or(false)
+    }
+}
+
+type LibraryResult = (Library, Result<Value, LibraryError>, Option<ProfileScope>);
 
 enum LibraryAction {
     Clear,
@@ -64,7 +93,41 @@ struct LibraryWorker {
     id: String,
     epoch: u64,
     market: String,
-    worker: JoinHandle<(Library, Result<Value, LibraryError>)>,
+    io: Arc<IoGate>,
+    worker: JoinHandle<LibraryResult>,
+}
+
+struct AccessWorker {
+    id: String,
+    epoch: u64,
+    market: String,
+    io: Arc<IoGate>,
+    worker: JoinHandle<(Result<Value, LibraryError>, Option<ProfileScope>)>,
+}
+
+#[derive(Default)]
+struct IoGate {
+    cancelled: AtomicBool,
+    local_io: Mutex<()>,
+}
+
+impl IoGate {
+    fn cancelled(&self) -> bool { self.cancelled.load(Ordering::Acquire) }
+    fn cancel(&self) { self.cancelled.store(true, Ordering::Release); }
+    fn check(&self) -> Result<(), LibraryError> {
+        if self.cancelled() { Err(LibraryError::Expired) } else { Ok(()) }
+    }
+    fn local<T>(&self, action: impl FnOnce() -> Result<T, LibraryError>) -> Result<T, LibraryError> {
+        let _owned_io = self.local_io.lock().map_err(|_| LibraryError::Expired)?;
+        self.check()?;
+        action()
+    }
+    fn settle(&self) {
+        self.cancel();
+        // The helper polls cancellation and reaps its child. Do not join the
+        // public HTTP tail, which never holds this mutex or the profile lease.
+        drop(self.local_io.lock());
+    }
 }
 
 /// Owns the cursor generation and proof while one page's public metadata runs
@@ -74,6 +137,7 @@ struct LibraryWorker {
 pub(super) struct LibraryJobs {
     library: Option<Library>,
     active: Option<LibraryWorker>,
+    access: Option<AccessWorker>,
     deferred: Vec<LibraryAction>,
     epoch: u64,
 }
@@ -83,6 +147,7 @@ impl LibraryJobs {
         Self {
             library: Some(library),
             active: None,
+            access: None,
             deferred: Vec::new(),
             epoch: 0,
         }
@@ -98,7 +163,9 @@ impl LibraryJobs {
 
     pub(super) fn clear(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
-        if self.active.is_some() {
+        if let Some(active) = &self.access { active.io.cancel(); }
+        if let Some(active) = &self.active {
+            active.io.cancel();
             self.deferred.push(LibraryAction::Clear);
         } else if let Some(library) = self.library.as_mut() {
             library.clear();
@@ -107,15 +174,16 @@ impl LibraryJobs {
 
     pub(super) fn replace(&mut self, library: Library) {
         self.epoch = self.epoch.wrapping_add(1);
-        if self.active.is_some() {
+        if let Some(active) = &self.access { active.io.cancel(); }
+        if let Some(active) = &self.active {
+            active.io.cancel();
             self.deferred.push(LibraryAction::Replace(Box::new(library)));
         } else {
             self.library = Some(library);
         }
     }
 
-    /// Prepare the proof on the calling (Core) thread, then serve the public
-    /// metadata in one worker. The worker holds no profile lease.
+    /// The worker obtains the proof, then serves public metadata without a lease.
     pub(super) fn start(
         &mut self,
         profile: &Path,
@@ -126,33 +194,34 @@ impl LibraryJobs {
         if self.active.is_some() {
             return Err(LibraryError::Expired);
         }
-        {
-            let Some(library) = self.library.as_mut() else {
-                return Err(LibraryError::Expired);
-            };
-            library.prepare(profile, market, args)?;
-        }
         let args = args.to_vec();
-        self.spawn_with(id, market, move |mut library| {
-            let result = library.serve(&args);
-            (library, result)
+        let profile = profile.to_path_buf();
+        let configured = market.to_owned();
+        self.spawn_with_io(id, market, move |mut library, io| {
+            let scope = ProfileScope::capture(&profile);
+            let result = (|| {
+                io.local(|| library.prepare_display(&profile, &configured, &args, || io.cancelled()))?;
+                if scope.as_ref().is_none_or(|scope| !scope.market_current(&profile, &configured)) {
+                    return Err(LibraryError::Expired);
+                }
+                io.check()?;
+                let page = library.serve(&args)?;
+                io.local(|| library.finish_display(&profile, || io.cancelled()))?;
+                Ok(page)
+            })();
+            // A failed catalog phase must not leave the newly fetched proof in
+            // circulation without the post-metadata account check.
+            if result.as_ref().is_err_and(|e| !matches!(e, LibraryError::Arguments | LibraryError::CursorExpired)) {
+                library.clear();
+            }
+            (library, result, scope)
         })
     }
 
-    /// Recheck the account and proof expiry on the Core thread after the page
-    /// returns. The worker itself never reads the profile or starts a helper.
-    pub(super) fn finish(&mut self, profile: &Path) -> Result<(), LibraryError> {
-        self.library
-            .as_mut()
-            .ok_or(LibraryError::Expired)?
-            .finish(profile)
-    }
-
-    /// Detach a running page on explicit shutdown. The worker holds no lease
-    /// or backend child, so it can finish its public HTTP work unobserved; the
-    /// caller still sends the pending request a terminal result.
+    /// Reap any local helper, detach public HTTP and send a terminal response.
     pub(super) fn abandon(&mut self) -> Option<String> {
         let active = self.active.take()?;
+        active.io.settle();
         self.deferred.clear();
         if self.library.is_none() {
             self.library = Some(Library::default());
@@ -162,13 +231,80 @@ impl LibraryJobs {
 
     pub(super) fn abandon_reply(&mut self) -> Option<Value> {
         let id = self.abandon()?;
-        Some(serde_json::json!({"v":crate::wire::VERSION,"kind":"response","id":id,"ok":false,
+        Some(json!({"v":crate::wire::VERSION,"kind":"response","id":id,"ok":false,
             "error":{"code":"SHUTTING_DOWN","message":"The Library page was cancelled because the launcher is closing.","retryable":false}}))
     }
 
+    pub(super) fn abandon_replies(&mut self) -> impl Iterator<Item=Value> {
+        let library = self.abandon_reply();
+        let access = self.access.take().map(|active| {
+            active.io.settle();
+            json!({"v":crate::wire::VERSION,"kind":"response","id":active.id,"ok":false,
+                "error":{"code":"SHUTTING_DOWN","message":"The Store access check was cancelled because the launcher is closing.","retryable":false}})
+        });
+        library.into_iter().chain(access)
+    }
+
+    pub(super) fn start_access(&mut self, profile: &Path, market: &str, ids: Vec<String>, id: &str) -> Result<(), RpcError> {
+        if self.access.is_some() {
+            return Err(("PROFILE_BUSY", "Store access is already being checked.", true));
+        }
+        let profile = profile.to_owned();
+        let configured = market.to_owned();
+        self.spawn_access(id, market, move |io| {
+            let scope = ProfileScope::capture(&profile);
+            let result = (|| {
+                let (proof, binding) = io.local(|| core_entitlements::library_display_proof(&profile, &configured, || io.cancelled()).map_err(LibraryError::Verify))?;
+                if scope.as_ref().is_none_or(|scope| !scope.market_current(&profile, &configured)) {
+                    return Err(LibraryError::Expired);
+                }
+                let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
+                io.check()?;
+                let result = core_entitlements::project_store_access(&proof, &configured, &ids, chrono::Utc::now());
+                io.local(|| {
+                    if !core_entitlements::display_account_current(&profile, &proof.account, binding.as_deref(), || io.cancelled())
+                        || !result["expiresAtMs"].as_i64().is_some_and(|until| until > chrono::Utc::now().timestamp_millis())
+                    { return Err(LibraryError::Expired); }
+                    Ok(result)
+                })
+            })();
+            (result, scope)
+        })
+    }
+
+    fn spawn_access(&mut self, id: &str, market: &str,
+        compute: impl FnOnce(&IoGate) -> (Result<Value, LibraryError>, Option<ProfileScope>) + Send + 'static,
+    ) -> Result<(), RpcError> {
+        let io = Arc::new(IoGate::default());
+        let work_io = io.clone();
+        let worker = thread::Builder::new().name("nexus-store-access".into()).spawn(move || compute(&work_io))
+            .map_err(|_| ("LIBRARY_UNAVAILABLE", "The Store access check could not start.", true))?;
+        self.access = Some(AccessWorker { id: id.into(), epoch: self.epoch, market: market.into(), io, worker });
+        Ok(())
+    }
+
+    pub(super) fn poll_access(&mut self) -> Option<LibraryDone> {
+        if !self.access.as_ref().is_some_and(|active| active.worker.is_finished()) { return None; }
+        let active = self.access.take()?;
+        let (result, profile) = active.worker.join().unwrap_or((Err(LibraryError::Expired), None));
+        let account = result.as_ref().ok().and_then(|value| value["account"].as_str()).map(str::to_owned);
+        Some(LibraryDone { id: active.id, epoch: active.epoch, market: active.market, result, profile, account })
+    }
+
+    #[cfg(test)]
     fn spawn_with<F>(&mut self, id: &str, market: &str, compute: F) -> Result<(), LibraryError>
     where
         F: FnOnce(Library) -> (Library, Result<Value, LibraryError>) + Send + 'static,
+    {
+        self.spawn_with_io(id, market, move |library, _| {
+            let (library, result) = compute(library);
+            (library, result, None)
+        })
+    }
+
+    fn spawn_with_io<F>(&mut self, id: &str, market: &str, compute: F) -> Result<(), LibraryError>
+    where
+        F: FnOnce(Library, &IoGate) -> LibraryResult + Send + 'static,
     {
         if self.active.is_some() {
             return Err(LibraryError::Expired);
@@ -180,13 +316,15 @@ impl LibraryJobs {
         // Hand the Library over after a successful spawn so a thread-creation
         // failure can restore the exact cursor state instead of discarding it.
         let (send, receive) = mpsc::channel::<Library>();
+        let io = Arc::new(IoGate::default());
+        let worker_io = io.clone();
         let worker = thread::Builder::new()
             .name("nexus-library".into())
             .spawn(move || {
                 let Ok(library) = receive.recv() else {
-                    return (Library::default(), Err(LibraryError::Expired));
+                    return (Library::default(), Err(LibraryError::Expired), None);
                 };
-                compute(library)
+                compute(library, &worker_io)
             });
         let worker = match worker {
             Ok(worker) => worker,
@@ -204,6 +342,7 @@ impl LibraryJobs {
             id: id.to_owned(),
             epoch,
             market: market.to_owned(),
+            io,
             worker,
         });
         Ok(())
@@ -214,10 +353,11 @@ impl LibraryJobs {
             return None;
         }
         let active = self.active.take()?;
-        let (mut library, result) = active
+        let (mut library, result, profile) = active
             .worker
             .join()
-            .unwrap_or_else(|_| (Library::default(), Err(LibraryError::Expired)));
+            .unwrap_or_else(|_| (Library::default(), Err(LibraryError::Expired), None));
+        let account = library.current_account().map(str::to_owned);
         for action in self.deferred.drain(..) {
             match action {
                 LibraryAction::Clear => library.clear(),
@@ -230,6 +370,8 @@ impl LibraryJobs {
             epoch: active.epoch,
             market: active.market,
             result,
+            profile,
+            account,
         })
     }
 
@@ -243,11 +385,7 @@ impl LibraryJobs {
 
 impl Drop for LibraryJobs {
     fn drop(&mut self) {
-        // The worker has no profile path, lease or backend child. Explicit
-        // shutdown abandons it with a terminal reply before acknowledging; a
-        // stdin close detaches the bounded public HTTP tail instead of
-        // stalling process exit.
-        let _ = self.active.take();
+        let _ = self.abandon_replies();
     }
 }
 
@@ -351,6 +489,57 @@ mod tests {
     }
 
     #[test]
+    fn pending_store_access_does_not_block_library_and_is_cancelled_once_on_close() {
+        let mut jobs = LibraryJobs::new(Library::default());
+        let (entered, entered_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let (stopped, stopped_rx) = mpsc::channel();
+        jobs.spawn_access("store-read", "CZ", move |io| {
+            entered.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            stopped.send(io.cancelled()).unwrap();
+            (io.check().map(|()| Value::Null), None)
+        }).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(jobs.poll_access().is_none());
+        assert_eq!(jobs.start_access(Path::new("/unused"), "CZ", vec![], "second").unwrap_err().0, "PROFILE_BUSY");
+        jobs.spawn_with("other-page", "CZ", |library| (library, Ok(Value::Null))).unwrap();
+        assert_eq!(wait_library(&mut jobs).unwrap().id, "other-page");
+        let replies: Vec<_> = jobs.abandon_replies().collect();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["id"], "store-read");
+        assert_eq!(replies[0]["error"]["code"], "SHUTTING_DOWN");
+        assert!(jobs.abandon_replies().next().is_none());
+        release.send(()).unwrap();
+        assert!(stopped_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+    }
+
+    #[test]
+    fn delayed_scope_refuses_replaced_store_and_changed_region() {
+        use std::{fs, os::unix::fs::DirBuilderExt};
+        let slot = tempfile::Builder::new().prefix("library-profile-scope-").tempdir_in(crate::core::profiles_root()).unwrap();
+        let profile = slot.path().join("service");
+        let store = profile.join("portable-sdk/sdk/state/xodus/credential-profiles/native-test-profile");
+        let initialize = || {
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(store.join("ciphertext")).unwrap();
+            for name in ["profile.marker", "identity.key", "store.lock"] {
+                use std::os::unix::fs::OpenOptionsExt;
+                fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(store.join(name)).unwrap();
+            }
+        };
+        initialize();
+        crate::core_market::save(&profile, "neutral", "CZ").unwrap();
+        let scope = ProfileScope::capture(&profile).unwrap();
+        assert!(scope.market_current(&profile, "CZ"));
+        crate::core_market::save(&profile, "CZ", "US").unwrap();
+        assert!(!scope.market_current(&profile, "CZ"));
+        assert!(scope.market_current(&profile, "US"));
+        fs::rename(&store, store.with_file_name("prior-fixture-store")).unwrap();
+        initialize();
+        assert!(!scope.market_current(&profile, "US"));
+    }
+
+    #[test]
     fn library_profile_lock_contention_is_not_a_license_failure() {
         use serde_json::json;
         use std::{fs, os::unix::fs::{DirBuilderExt, MetadataExt}};
@@ -362,7 +551,8 @@ mod tests {
         held.try_lock().unwrap();
         let mut jobs = LibraryJobs::new(Library::default());
         let args = [json!("all"), Value::Null, json!(true), Value::Null];
-        let error = jobs.start(&profile, "CZ", &args, "library").unwrap_err();
+        jobs.start(&profile, "CZ", &args, "library").unwrap();
+        let error = wait_library(&mut jobs).unwrap().result.unwrap_err();
         assert_eq!(library_error(error).0, LIBRARY_PROFILE_BUSY);
         assert!(!jobs.busy());
         assert!(!jobs.cached());

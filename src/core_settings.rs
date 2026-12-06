@@ -8,6 +8,8 @@ use std::{
     os::unix::fs::MetadataExt,
     path::Path,
 };
+#[path = "core_ui_preferences.rs"]
+pub(crate) mod ui;
 pub(crate) const AUTO_STEAM: &str = "autoAddGamesToSteam";
 /// Opt-in automatic installed-game updates. Default false: without an explicit
 /// opt-in nothing is queued and automatic checks stay read-only.
@@ -35,17 +37,11 @@ pub(crate) fn update(profile: &Path, patch: &Value) -> io::Result<()> {
         .as_object()
         .filter(|o| !o.is_empty() && o.len() <= KEYS.len())
         .ok_or_else(|| invalid("Invalid settings request"))?;
+    if ui::isolated(patch) { return ui::save(profile, fields); }
+    if ui::contains(fields) { return Err(invalid("Save interface preferences separately from game and download settings")); }
     for (key, value) in fields {
         match key.as_str() {
-            "interfaceLanguage" => {
-                let value = value
-                    .as_str()
-                    .ok_or_else(|| invalid("Choose an interface language"))?;
-                if value != "system" && !crate::i18n::interface_languages().contains(&value) {
-                    return Err(invalid("Choose a supported interface language"));
-                }
-            }
-            "closeToTray" | "verboseLogs" | AUTO_STEAM | AUTO_GAME_UPDATES if value.is_boolean() => (),
+            "verboseLogs" | AUTO_STEAM | AUTO_GAME_UPDATES if value.is_boolean() => (),
             "parallelDownloads" => {
                 if !value.as_i64().is_some_and(valid_parallel_downloads) {
                     return Err(invalid("Choose a whole number from 1 to 16 for parallel streams"));
