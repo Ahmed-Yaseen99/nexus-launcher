@@ -509,6 +509,9 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut login: Option<crate::core_login::Login> = None;
     let mut cancel_download: Option<(String, std::sync::mpsc::Receiver<bool>, Option<(String,String)>)> = None;
     let mut shutdown_after_install: Option<String> = None;
+    let mut paused_handoff: Option<crate::core_install_queue::PausedHandoff> = None;
+    let mut attempted_handoff: Option<(String, String)> = None;
+    let mut parked_update: Option<String> = None;
     let (tx, rx) = std::sync::mpsc::sync_channel(8);
     std::thread::spawn(move || {
         let mut input = io::stdin().lock();
@@ -1027,6 +1030,13 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 drop(install.take());
                 data[crate::core_game_content::INSTALL_ACTIVE] = false.into();
                 waiting.finish_worker(Some(&row));
+                if let Some(handoff) = paused_handoff.take() {
+                    if row["parkedForUpdate"] == true {
+                        if handoff.kept(profile,&row) { parked_update = Some(handoff.update); }
+                        else { waiting.hold_after_failed_handoff(); }
+                    }
+                }
+                attempted_handoff = None;
                 data["waitingInstallQueueUnavailable"]=waiting.unavailable().into();
                 published_install_task=None;
                 let fresh = snapshot(profile)?;
@@ -1140,19 +1150,43 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
         }
         install_previews.retain_scope(crate::core_install_queue::waiting::Waiting::account(&data["auth"]),data["settings"]["market"].as_str().unwrap_or("neutral"));
         let stopping_signal=crate::process_signals::take_close_request();
-        if !stopping_signal && !save_import.mutating() && install.is_none() && shutdown_after_install.is_none() && closing_after_launch.is_none() && cancel_download.is_none()
+        let queue_available = !stopping_signal && !save_import.mutating() && shutdown_after_install.is_none() && closing_after_launch.is_none() && cancel_download.is_none()
             && login.is_none() && launching.is_none() && vc.is_none() && !components.applying() && !runtime_import.busy()
             && !content.blocks_transfer_start() && runtime_probe.is_none() && !vc_probe.busy() && offline_check.is_none()
-            && !offline_accounts.pending() && !update_preview.busy() && game_updates.is_none() {
+            && !offline_accounts.pending() && !update_preview.busy() && game_updates.is_none();
+        if paused_handoff.is_none() && install.as_ref().is_some_and(|active| !active.paused_for_handoff()) {
+            attempted_handoff = None;
+        }
+        if queue_available && play.is_none() && paused_handoff.is_none() {
+            if let Some(active) = &install {
+                let configured = data["settings"]["market"].as_str().unwrap_or("neutral");
+                if let Some((id,target)) = waiting.paused_update_head(active,configured,&data["auth"]) {
+                    let pair = (active.id.clone(),id.to_owned());
+                    if attempted_handoff.as_ref() != Some(&pair) {
+                        attempted_handoff = Some(pair);
+                        if let Some(market) = crate::core_entitlements::effective_market(configured) {
+                            paused_handoff = active.park_for_update(profile,id,target,&market);
+                        }
+                    }
+                }
+            }
+        }
+        if queue_available && install.is_none() {
             let configured=data["settings"]["market"].as_str().unwrap_or("neutral");
-            let auto_queued=play.is_none() && !steam.busy()
+            let auto_queued=parked_update.is_none() && play.is_none() && !steam.busy()
                 && crate::core_auto_game_updates::idle(&data,online,!waiting.has_ready_work())
                 && update_owner.as_ref().is_some_and(|account|crate::core_auto_game_updates::schedule(profile,&data,
                     crate::core_auto_game_updates::Ready{configured,account,rows:data["downloads"].as_array().map(Vec::as_slice).unwrap_or(&[])},
                     &mut waiting,&mut auto_game_updates,chrono::Utc::now()));
-            let (next, changed)=match play.as_ref() {
-                None=>waiting.pump(profile,configured,&data["auth"]),
-                Some(session)=>session.transfer_lease(&data["auth"]).map_or((None,false),|transfer|
+            let (next, changed)=match (play.as_ref(), parked_update.as_deref()) {
+                (None,Some(id))=>{
+                    let result=waiting.pump_parked(profile,configured,&data["auth"],id);
+                    parked_update=None;
+                    result
+                }
+                (Some(_),Some(_))=>(None,false),
+                (None,None)=>waiting.pump(profile,configured,&data["auth"]),
+                (Some(session),None)=>session.transfer_lease(&data["auth"]).map_or((None,false),|transfer|
                     waiting.pump_during_play(profile,configured,&data["auth"],transfer)),
             };
             if changed || auto_queued {

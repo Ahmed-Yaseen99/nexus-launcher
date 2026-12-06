@@ -80,7 +80,49 @@ enum Control {
     Pause(bool, mpsc::Sender<bool>),
     Limit(u32, mpsc::Sender<bool>),
     Cancel(mpsc::Sender<bool>),
+    Park,
     Drain,
+}
+
+/// A handoff protects the exact prepared receipt and keeps the original
+/// transfer resumable. It does not lend a lease to the queued update.
+pub(super) struct PausedHandoff {
+    pub update: String,
+    transfer: String,
+    checkpoint: (Value, String, String),
+    stage: std::fs::File,
+    target: Value,
+}
+
+fn distinct_update(checkpoint: &Value, target: &Value) -> bool {
+    let update = &target["productId"];
+    if !update.as_str().is_some_and(product_id) || update == &checkpoint["productId"]
+        || update == &checkpoint["baseProductId"] { return false; }
+    let paths = checkpoint["destination"].as_str().zip(target["destination"].as_str());
+    let Some((stage, destination)) = paths.map(|(a,b)| (Path::new(a),Path::new(b))) else { return false; };
+    // Include inode comparisons to reject aliases through a different mount.
+    let inode = |path: &Path| crate::core::directory(path).and_then(|d| d.metadata()).map(|m| (m.dev(),m.ino()));
+    let overlaps = |a: &Path,b: &Path| -> io::Result<bool> {
+        if !a.is_absolute() || a.canonicalize()? != a || !b.is_absolute() || b.canonicalize()? != b { return Ok(true); }
+        let id = inode(a)?;
+        for parent in b.ancestors() { if inode(parent)? == id { return Ok(true); } }
+        Ok(false)
+    };
+    overlaps(stage,destination).is_ok_and(|yes| !yes) && overlaps(destination,stage).is_ok_and(|yes| !yes)
+}
+
+impl PausedHandoff {
+    pub(super) fn kept(&self, profile: &Path, row: &Value) -> bool {
+        if row["id"] != self.transfer || row["status"] != "cancelled"
+            || !Queue::checkpoint(profile,&self.transfer).is_ok_and(|current| current == self.checkpoint)
+            || !distinct_update(&self.checkpoint.0,&self.target) { return false; }
+        let same_stage = || -> io::Result<bool> {
+            let (_, stage) = crate::core_install_state::folder(profile,&self.transfer)?;
+            let (before,after) = (self.stage.metadata()?,stage.metadata()?);
+            Ok((before.dev(),before.ino()) == (after.dev(),after.ino()))
+        };
+        same_stage().unwrap_or(false)
+    }
 }
 pub(crate) struct Queue {
     pub id: String,
@@ -255,6 +297,24 @@ impl Queue {
         self.send.as_ref()?.try_send(Control::Cancel(send)).ok()?;
         Some(receive)
     }
+
+    pub(super) fn paused_for_handoff(&self) -> bool {
+        let row = self.row.lock().unwrap();
+        row["kind"] == "install" && row["gameId"].is_null() && row["status"] == "paused" && row["phase"] == "downloading"
+            && row["canCancel"] == true && row["controlPending"] != true && row["cancelling"] != true
+    }
+
+    pub(super) fn park_for_update(&self, profile: &Path, update: &str, target: &Value, market: &str) -> Option<PausedHandoff> {
+        if !self.paused_for_handoff() { return None; }
+        let checkpoint = Self::checkpoint(profile,&self.id).ok()?;
+        let selection = crate::core_install_state::recovery_selection(profile,&self.id).ok()?;
+        if checkpoint.2 != market || checkpoint.0["kind"] != "install" || !checkpoint.0["gameId"].is_null()
+            || !selection["parentInstall"].is_null() || !Addon::parse(&selection["selectedAddons"]).is_some_and(|addons| addons.is_empty())
+            || checkpoint.0["destination"] != self.row()["destination"] || !distinct_update(&checkpoint.0,target) { return None; }
+        let (_, stage) = crate::core_install_state::folder(profile,&self.id).ok()?;
+        self.send.as_ref()?.try_send(Control::Park).ok()?;
+        Some(PausedHandoff {update:update.into(),transfer:self.id.clone(),checkpoint,stage,target:target.clone()})
+    }
     /// Normal shutdown settles the current transfer without resuming a paused
     /// download or starting new add-on transfers.
     pub(crate) fn drain(&self) {
@@ -370,6 +430,7 @@ fn perform(
         while let Ok(control) = rx.try_recv() {
             match control {
                 Control::Drain => return Ok(()),
+                Control::Park => (),
                 Control::Limit(_, r) => { let _=r.send(true); }
                 Control::Pause(_, r) | Control::Cancel(r) => {
                     let _ = r.send(false);
@@ -434,6 +495,15 @@ mod tests {
 
     #[test]
     fn quit_does_not_resume_a_paused_download_and_keeps_its_checkpoint() {
+        paused_worker_checkpoint(false);
+    }
+
+    #[test]
+    fn update_handoff_parks_only_a_different_target_and_keeps_checkpoint() {
+        paused_worker_checkpoint(true);
+    }
+
+    fn paused_worker_checkpoint(park: bool) {
         use std::{fs, os::unix::fs::DirBuilderExt, process::Command};
         let slot = tempfile::Builder::new().prefix("quit-paused-").tempdir_in(crate::core::profiles_root()).unwrap();
         let profile = slot.path().join("service");
@@ -457,11 +527,40 @@ mod tests {
             exit 42
         "#).arg("inert-downloader").arg(&unexpected_control);
         let (tx, rx) = mpsc::sync_channel(4);
-        tx.send(Control::Drain).unwrap();
-        let row = Mutex::new(json!({"kind":"install","status":"paused"}));
-        assert!(!drive(Job::spawn(&mut child, receipt).unwrap(), &row, &rx).unwrap());
+        let row = Arc::new(Mutex::new(json!({"id":"inert","kind":"install","status":"running","destination":stage})));
+        let mut job = Job::spawn(&mut child, receipt).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        while !job.paused() {
+            assert_ne!(job.poll().unwrap(), Progress::Failed);
+            assert!(std::time::Instant::now() < until, "inert Pause acknowledgement missing");
+            thread::yield_now();
+        }
+        job.update_row(&mut row.lock().unwrap());
+        let queue = Queue{id:"inert".into(),row:row.clone(),live:Arc::new(Mutex::new(true)),play_loan:Arc::new(Mutex::new(None)),send:Some(tx.clone()),worker:None};
+        let handoff = if park {
+            let other = slot.path().join("other-installation");
+            let child = stage.join("nested");
+            fs::create_dir(&other).unwrap();
+            fs::create_dir(&child).unwrap();
+            assert!(queue.park_for_update(&profile,"update",&json!({"productId":"AAA000000001","destination":other}),"CZ").is_none());
+            assert!(queue.park_for_update(&profile,"update",&json!({"productId":"AAA000000002","destination":child}),"CZ").is_none());
+            row.lock().unwrap()["controlPending"] = true.into();
+            let target = json!({"productId":"AAA000000002","destination":other});
+            assert!(queue.park_for_update(&profile,"update",&target,"CZ").is_none());
+            row.lock().unwrap()["controlPending"] = false.into();
+            Some(queue.park_for_update(&profile,"update",&target,"CZ").unwrap())
+        } else {
+            tx.send(Control::Drain).unwrap();
+            None
+        };
+        assert!(!drive(job, &row, &rx).unwrap());
         assert!(!unexpected_control.exists(), "Quit must not instruct the downloader to resume");
-        assert_eq!(row.into_inner().unwrap()["status"], "cancelled");
+        let result=queue.row();
+        assert_eq!(result["status"], "cancelled");
+        if let Some(handoff) = handoff {
+            assert_eq!(result["parkedForUpdate"], true);
+            assert!(handoff.kept(&profile,&result));
+        }
         assert_eq!(crate::core_install_state::receipt_version(&dir, uid, "inert").unwrap(), stamp);
         assert_eq!(fs::read(checkpoint).unwrap(), b"untouched inert checkpoint");
         assert_eq!(Queue::checkpoint(&profile, "inert").unwrap().0["status"], "paused");
@@ -592,6 +691,7 @@ fn drive(mut job: Job<'_>, row: &Mutex<Value>, rx: &mpsc::Receiver<Control>) -> 
     let mut draining = false;
     let update = row.lock().unwrap()["kind"] == "update";
     let mut interrupted_on_close = false;
+    let mut parked = false;
     loop {
         let progress = job.poll().inspect_err(|_| job.settle_telemetry(&mut row.lock().unwrap()))?;
         match progress {
@@ -631,13 +731,13 @@ fn drive(mut job: Job<'_>, row: &Mutex<Value>, rx: &mpsc::Receiver<Control>) -> 
         // A paused stream already holds an owned recoverable stage. Stop it
         // through the existing keep-files path; resume would turn Quit into
         // waiting for the entire download, and could start writing again.
-        if draining && (update || job.paused()) && !interrupted_on_close && cancel_reply.is_none()
+        if draining && !parked && (update || job.paused()) && !interrupted_on_close && cancel_reply.is_none()
             && !job.control_pending() && job.cancel_keep().is_ok() {
             interrupted_on_close = true;
         }
         match rx.recv_timeout(Duration::from_millis(30)) {
             Ok(Control::Pause(paused, reply)) => {
-                let accepted = !draining && job.set_paused(paused).is_ok();
+                let accepted = !draining && !parked && job.set_paused(paused).is_ok();
                 if accepted {
                     job.update_row(&mut row.lock().unwrap());
                 }
@@ -645,6 +745,7 @@ fn drive(mut job: Job<'_>, row: &Mutex<Value>, rx: &mpsc::Receiver<Control>) -> 
             }
             Ok(Control::Cancel(reply)) => {
                 if !draining
+                    && !parked
                     && cancel_reply.is_none()
                     && !job.control_pending()
                     && job.cancel_keep().is_ok()
@@ -660,8 +761,19 @@ fn drive(mut job: Job<'_>, row: &Mutex<Value>, rx: &mpsc::Receiver<Control>) -> 
                 }
             }
             Ok(Control::Limit(kib,reply)) => {
-                let accepted=!draining && cancel_reply.is_none() && job.set_limit(kib).is_ok();
+                let accepted=!draining && !parked && cancel_reply.is_none() && job.set_limit(kib).is_ok();
                 let _=reply.send(accepted);
+            }
+            Ok(Control::Park) => {
+                if !draining && !parked && cancel_reply.is_none() && !job.control_pending() && job.paused()
+                    && job.cancel_keep().is_ok() {
+                    parked = true;
+                    let mut state = row.lock().unwrap();
+                    state["parkedForUpdate"] = true.into();
+                    state["cancelling"] = true.into();
+                    state["canCancel"] = false.into();
+                    state["canPause"] = false.into();
+                }
             }
             Ok(Control::Drain) => draining = true,
             Err(mpsc::RecvTimeoutError::Timeout) => (),

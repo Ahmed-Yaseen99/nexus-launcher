@@ -254,6 +254,7 @@ pub(crate) struct Waiting {
     terminal: VecDeque<Terminal>,
     journal: Option<Journal>,
     unavailable: bool,
+    handoff_needs_action: bool,
 }
 
 impl Waiting {
@@ -292,7 +293,43 @@ impl Waiting {
     pub(crate) fn unavailable(&self)->bool {self.unavailable}
 
     pub(crate) fn has_ready_work(&self)->bool {
-        self.unavailable || self.dispatched.is_some() || self.jobs.iter().any(|job|job.ready)
+        self.unavailable || self.handoff_needs_action || self.dispatched.is_some() || self.jobs.iter().any(|job|job.ready)
+    }
+
+    // No queue jump: only the first ready update may take a paused standalone
+    // base transfer's slot, and only with the same captured Store context.
+    pub(crate) fn paused_update_head(&self, active: &Queue, configured: &str, auth: &Value) -> Option<(&str,&Value)> {
+        let owner = account_key(Self::account(auth)?);
+        if self.unavailable || !active.paused_for_handoff() { return None; }
+        let old = self.dispatched.as_ref()?;
+        let next = self.jobs.iter().find(|job| job.ready)?;
+        if old.saved.id != active.id || next.checkpoint.is_some()
+            || [old,next].iter().any(|job| job.saved.configured != configured || job.saved.account_key != owner) { return None; }
+        if let Some(recovered) = &old.checkpoint {
+            // The resumed job may have rebound its original receipt. Park
+            // must read that current receipt again and rule out bundled DLC.
+            if recovered.row["kind"] != "install" || recovered.row["destination"] != active.row()["destination"]
+                || super::effective_market(configured).as_deref() != old.saved.selection["selectionMarket"].as_str() { return None; }
+        } else {
+            let Work::Base(base) = old.saved.work(configured)? else {return None;};
+            if base.parent.is_some() || !base.addons.is_empty() || super::effective_market(configured).as_deref() != Some(base.market) {return None;}
+        }
+        match next.saved.work(configured)? { Work::Update(target) => Some((&next.saved.id,target)), _ => None }
+    }
+
+    /// If the promised handoff cannot be verified or admitted, do not release
+    /// other queued writers as a side effect. They keep existing manual Resume.
+    pub(crate) fn hold_after_failed_handoff(&mut self) {
+        self.handoff_needs_action = true;
+        self.jobs.retain_mut(|job| {
+            if job.checkpoint.is_some() {
+                self.checkpoint_refresh.push((job.saved.id.clone(),None));
+                false
+            } else {
+                job.ready = false;
+                true
+            }
+        });
     }
 
     fn save(&self,exclude:Option<&str>,extra:Option<&Saved>)->io::Result<()> {
@@ -341,7 +378,7 @@ impl Waiting {
             return Err(invalid("Sign in to the original Store account and select the original market before resuming."));
         }
         if job.saved.work(configured).is_none() {return Err(invalid("The saved package selection is no longer valid"));}
-        let mut job=self.jobs.remove(index).unwrap();job.ready=true;self.jobs.push_back(job);
+        let mut job=self.jobs.remove(index).unwrap();job.ready=true;self.jobs.push_back(job);self.handoff_needs_action=false;
         Ok(true)
     }
 
@@ -403,6 +440,7 @@ impl Waiting {
             selection:json!({"productId":product,"selectionMarket":market}),started_at:chrono::Utc::now().to_rfc3339()};
         // The receipt itself is durable. This authorization to resume is not.
         self.jobs.push_back(Request{saved,ready:true,checkpoint:Some(Checkpoint{row,stamp})});
+        self.handoff_needs_action=false;
         Ok(())
     }
 
@@ -428,6 +466,7 @@ impl Waiting {
         self.save(None,Some(&saved))?;
         let row=row(&saved,true);
         self.jobs.push_back(Request{saved,ready:true,checkpoint:None});
+        self.handoff_needs_action=false;
         Ok(row)
     }
 
@@ -501,8 +540,18 @@ impl Waiting {
     }
 
     pub(crate) fn pump(&mut self, profile: &Path, configured: &str, auth: &Value) -> (Option<Queue>, bool) {
+        self.pump_selected(profile,configured,auth,None)
+    }
+
+    pub(crate) fn pump_parked(&mut self, profile: &Path, configured: &str, auth: &Value, id: &str) -> (Option<Queue>, bool) {
+        let (worker, _) = self.pump_selected(profile,configured,auth,Some(id));
+        if worker.is_none() { self.hold_after_failed_handoff(); }
+        (worker,true)
+    }
+
+    fn pump_selected(&mut self, profile: &Path, configured: &str, auth: &Value, expected: Option<&str>) -> (Option<Queue>, bool) {
         let account=Self::account(auth);
-        self.admit(configured,account,|job,work|{
+        self.admit_when(configured,account,false,expected,|job,work|{
             let owner=account.ok_or_else(||invalid("Sign in before starting the queued installation"))?;
             match work {
                 Work::Base(selection)=>Queue::start(profile,configured,selection,job.id.clone(),owner.into(),row(job,true)),
@@ -521,21 +570,24 @@ impl Waiting {
 
     pub(crate) fn pump_during_play(&mut self,profile:&Path,configured:&str,auth:&Value,transfer:crate::core_install::PlayTransfer)->(Option<Queue>,bool) {
         let mut captured=Some(transfer);
-        self.admit_when(configured,Self::account(auth),true,|job,work|{
+        self.admit_when(configured,Self::account(auth),true,None,|job,work|{
             let Work::Base(selection)=work else {return Err(invalid("This download must wait for the game to exit"));};
             let transfer=captured.take().ok_or_else(||invalid("The running game transfer lease was already used"))?;
             let account=transfer.account.clone();
             Queue::start_during_play(profile,configured,selection,job.id.clone(),account,row(job,true),transfer)
         })
     }
+    #[cfg(test)]
     fn admit<T>(&mut self, configured:&str, account:Option<&str>, start:impl FnMut(&Saved,Work<'_>)->io::Result<T>)->(Option<T>,bool) {
-        self.admit_when(configured,account,false,start)
+        self.admit_when(configured,account,false,None,start)
     }
-    fn admit_when<T>(&mut self, configured: &str, account: Option<&str>, during_play:bool, mut start: impl FnMut(&Saved,Work<'_>)->io::Result<T>) -> (Option<T>,bool) {
+    fn admit_when<T>(&mut self, configured: &str, account: Option<&str>, during_play:bool, expected:Option<&str>, mut start: impl FnMut(&Saved,Work<'_>)->io::Result<T>) -> (Option<T>,bool) {
         if self.unavailable || self.dispatched.is_some() {return (None,false);}
         let key=account.map(account_key);
         let mut changed=false;
         while let Some(index)=self.jobs.iter().position(|job|job.ready) {
+            if expected.is_some_and(|id| id != self.jobs[index].saved.id || self.jobs[index].checkpoint.is_some()
+                || !matches!(self.jobs[index].saved.work(configured),Some(Work::Update(_)))) { break; }
             // Keep FIFO: an update, DLC bundle or legacy checkpoint at the
             // head is neither dispatched nor reordered during active Play.
             if during_play {
@@ -569,6 +621,7 @@ impl Waiting {
                 self.jobs.insert(index,Request{ready:false,..request});
                 self.unavailable=true;break;
             }
+            if expected.is_some() { break; }
         }
         (None,changed)
     }
@@ -620,13 +673,35 @@ mod tests {
         queue.append(id.into(),"CZ","inert",json!({"kind":"update","productId":"AAA000000002","selectionMarket":"CZ","target":target})).unwrap();
         let third=add(&mut queue,"AAA000000003","inert").unwrap();
         assert!(add(&mut queue,"AAA000000002","inert").is_err());
-        assert_eq!(queue.admit_when("CZ",Some("inert"),true,|job,work|{assert_eq!(job.id,first["id"]);assert!(matches!(work,Work::Base(_)));Ok(())}),(Some(()),true));
+        assert_eq!(queue.admit_when("CZ",Some("inert"),true,None,|job,work|{assert_eq!(job.id,first["id"]);assert!(matches!(work,Work::Base(_)));Ok(())}),(Some(()),true));
         assert_eq!(queue.admit::<()>("CZ",Some("inert"),|_,_|panic!("An active worker owns the slot")),(None,false));
         queue.finish_worker(None);
-        assert_eq!(queue.admit_when::<()>("CZ",Some("inert"),true,|_,_|panic!("An update must not dispatch or be overtaken during play")),(None,false));
+        assert_eq!(queue.admit_when::<()>("CZ",Some("inert"),true,None,|_,_|panic!("An update must not dispatch or be overtaken during play")),(None,false));
         assert_eq!(queue.admit("CZ",Some("inert"),|job,work|{assert_eq!(job.id,id);assert!(matches!(work,Work::Update(_)));Ok(())}),(Some(()),true));
         queue.finish_worker(None);
         assert_eq!(queue.admit("CZ",Some("inert"),|job,_|{assert_eq!(job.id,third["id"]);Ok(())}),(Some(()),true));
+    }
+
+    #[test]
+    fn paused_handoff_admits_only_the_captured_head() {
+        let mut queue=Waiting::default();
+        let id="update-1234567890abcdef1234567890abcdef";
+        let binding=json!({"schema":1,"id":id,"gameId":"fixture","baseProductId":"AAA000000001","productId":"AAA000000001",
+            "title":"Inert","destination":"/fixture/game","device":"11","inode":"22","packageName":"Fixture.Package","status":"pending"});
+        queue.append(id.into(),"CZ","inert",json!({"kind":"update","productId":"AAA000000001","selectionMarket":"CZ","target":binding})).unwrap();
+        let last=add(&mut queue,"AAA000000002","inert").unwrap();
+        assert_eq!(queue.admit_when::<()>("CZ",Some("inert"),false,Some("changed"),|_,_|panic!("a different entry may not take the handoff")),(None,false));
+        assert_eq!(queue.admit_when::<()>("CZ",Some("inert"),false,Some(id),|job,_|{
+            assert_eq!(job.id,id);
+            Err(invalid("fixture: update target changed"))
+        }),(None,true));
+        queue.hold_after_failed_handoff();
+        assert!(queue.has_ready_work(), "auto-update must not overtake a failed handoff");
+        assert_eq!(queue.admit::<()>("CZ",Some("inert"),|_,_|panic!("another install must wait for an explicit action")),(None,false));
+        let mut rows=Vec::new();queue.project(&mut rows);
+        assert!(rows.iter().any(|row|row["id"]==last["id"] && row["status"]=="paused"));
+        assert!(queue.resume(last["id"].as_str().unwrap(),"CZ",&json!({"stored":true,"username":"inert"})).unwrap());
+        assert_eq!(queue.admit("CZ",Some("inert"),|job,_|{assert_eq!(job.id,last["id"]);Ok(())}),(Some(()),true));
     }
 
     #[test]
