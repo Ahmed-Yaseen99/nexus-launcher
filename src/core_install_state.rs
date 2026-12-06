@@ -8,7 +8,7 @@ use nix::fcntl::OFlag;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::core::{beneath, descend, invalid, open_windows_package_path, windows_package_entry};
+use crate::core::{beneath, descend, descend_game_data, invalid, open_windows_package_path, windows_package_entry, GAME_DATA_FORBIDDEN};
 use crate::core_entitlements::{market_code, product_id};
 use crate::core_package_plan::content_id;
 
@@ -70,9 +70,17 @@ pub(crate) fn recorded_destinations(profile: &Path, dir: &File, owner: u32) -> i
 fn record_path(dir: &File, leaf: &str) -> std::path::PathBuf { beneath(dir).join(format!("{PREFIX}{leaf}.json")) }
 
 fn regular(dir: &File, name: &str, owner: u32, limit: u64) -> io::Result<File> {
+    regular_with_mask(dir, name, owner, limit, 0o022)
+}
+
+fn game_file(dir: &File, name: &str, owner: u32, limit: u64) -> io::Result<File> {
+    regular_with_mask(dir, name, owner, limit, GAME_DATA_FORBIDDEN)
+}
+
+fn regular_with_mask(dir: &File, name: &str, owner: u32, limit: u64, forbidden: u32) -> io::Result<File> {
     let file = OpenOptions::new().read(true).custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits()).open(beneath(dir).join(name))?;
     let info = file.metadata()?;
-    if !info.is_file() || info.nlink() != 1 || info.uid() != owner || info.mode() & 0o022 != 0 || info.len() == 0 || info.len() > limit {
+    if !info.is_file() || info.nlink() != 1 || info.uid() != owner || info.mode() & forbidden != 0 || info.len() == 0 || info.len() > limit {
         return Err(invalid("Unsafe installation file"));
     }
     Ok(file)
@@ -112,14 +120,14 @@ fn stage(dir: &File, leaf: &str, owner: u32) -> io::Result<File> {
 fn regular_manifest(dir: &File, names: &[&str], owner: u32, limit: u64) -> io::Result<File> {
     // Keep established spellings fast, even in directories too large to scan.
     for name in names {
-        match regular(dir, name, owner, limit) {
+        match game_file(dir, name, owner, limit) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             result => return result,
         }
     }
     let name = windows_package_entry(dir, names[0])?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Installed game manifest is missing"))?;
-    regular(dir, &name, owner, limit)
+    game_file(dir, &name, owner, limit)
 }
 
 pub(crate) fn verified_game(dir: &File, base: &str, owner: u32) -> io::Result<(String,String)> {
@@ -149,7 +157,7 @@ pub(crate) fn verified_game(dir: &File, base: &str, owner: u32) -> io::Result<(S
     }.filter(|(name, _)| name.len() <= 240 && name.is_ascii() && name.to_ascii_lowercase().ends_with(".exe"))
         .ok_or_else(||invalid("Installed PC executable is missing"))?;
     let (path, mut binary) = open_windows_package_path(dir, executable, owner, require_unique,
-        |parent, leaf| regular(parent, leaf, owner, 16*1024*1024*1024))?;
+        |parent, leaf| game_file(parent, leaf, owner, 16*1024*1024*1024))?;
     let mut header = [0;2];
     binary.read_exact(&mut header)?;
     if &header != b"MZ" { verify_encrypted_entry(dir, &mut binary, &path, owner)?; }
@@ -198,7 +206,7 @@ fn equivalent_package_path(left: &str, right: &str) -> bool {
 fn verify_encrypted_entry(dir: &File, binary: &mut File, path: &str, owner: u32) -> io::Result<()> {
     const LIMIT: u64 = 16 * 1024 * 1024;
     let invalid_entry = || invalid("Encrypted game executable has no matching native checkpoint");
-    regular(dir, ".xodus-streaming.msixvc", owner, u64::MAX)?;
+    game_file(dir, ".xodus-streaming.msixvc", owner, u64::MAX)?;
     let mut journal = Vec::new();
     regular(dir, ".nexus-streaming-v1.jsonl", owner, LIMIT)?.take(LIMIT + 1).read_to_end(&mut journal)?;
     if journal.len() as u64 > LIMIT { return Err(invalid_entry()); }
@@ -433,7 +441,7 @@ impl<'a> Receipt<'a> {
 
 pub(crate) fn has_update_container(path: &Path, owner: u32) -> io::Result<bool> {
     let dir = crate::core::directory(path)?;
-    match regular(&dir, ".xodus-streaming.msixvc", owner, u64::MAX) {
+    match game_file(&dir, ".xodus-streaming.msixvc", owner, u64::MAX) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
@@ -488,7 +496,13 @@ pub(crate) fn content_products(profile:&Path,dir:&File,owner:u32,parent:&str)->i
 fn checked_stage(profile: &File, owner: u32, id: &str, row: &Value) -> io::Result<File> {
     let leaf = stage_leaf(id, row)?;
     let location=crate::core_game_libraries::recorded(&fs::read_link(beneath(profile))?,profile,owner,&row["library"])?;
-    let dir = descend(location.dir,Path::new(leaf),Some(owner))?;
+    // An active transfer/checkpoint is launcher-controlled. A completed game
+    // tree is ordinary library data, still tied to its exact recorded inode.
+    let dir = if row["state"] == "complete" {
+        descend_game_data(location.dir, Path::new(leaf), owner)?
+    } else {
+        descend(location.dir, Path::new(leaf), Some(owner))?
+    };
     let info = dir.metadata()?;
     if row["device"].as_u64()!=Some(info.dev()) || row["inode"].as_u64()!=Some(info.ino()) { return Err(invalid("The install directory was replaced")); }
     if row["schema"] == NAMED_BASE_SCHEMA && fs::read_link(beneath(&dir))? != location.path.join(leaf) {
@@ -928,6 +942,7 @@ mod tests {
 
     #[test]
     fn nested_encrypted_checkpoint_accepts_windows_separators_only_for_exact_file() {
+        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let dir = File::open(root.path()).unwrap();
         let owner = dir.metadata().unwrap().uid();
@@ -936,12 +951,18 @@ mod tests {
         write("MicrosoftGame.config", br#"<Game><Identity Name="Fixture.Game"/><StoreId>AAA000000001</StoreId><ExecutableList><Executable TargetDeviceFamily="PC" Name="Game\Binaries\Shipping.exe"/></ExecutableList></Game>"#);
         write("appxmanifest.xml", b"<Package/>");
         write(".xodus-streaming.msixvc", b"inert fixture");
+        fs::set_permissions(root.path().join(".xodus-streaming.msixvc"), fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(has_update_container(root.path(), owner).unwrap());
         let mut payload = vec![73u8; 8192];
         let logical = 8192 - 1024;
         let journal = |name: &str| format!("{}\n", json!({"schema":1,"file":name,"checkpoint":{"offset":logical,"tailSha256":format!("{:x}",Sha256::digest(&payload[..logical]))}}));
         write("Game/Binaries/Shipping.exe", &payload);
         for name in ["Game/Binaries/Shipping.exe", r"Game\Binaries\Shipping.exe"] {
             write(".nexus-streaming-v1.jsonl", journal(name).as_bytes());
+            let proof = root.path().join(".nexus-streaming-v1.jsonl");
+            fs::set_permissions(&proof, fs::Permissions::from_mode(0o664)).unwrap();
+            assert!(verified_game(&dir,"AAA000000001",owner).is_err());
+            fs::set_permissions(&proof, fs::Permissions::from_mode(0o600)).unwrap();
             assert_eq!(verified_game(&dir,"AAA000000001",owner).unwrap().1,"Game/Binaries/Shipping.exe");
         }
         for name in [r"Game\Binaries\Other.exe", r"Game\Binaries\shipping.exe", r"Game\Binaries\.\Shipping.exe", r"Game\\Binaries\Shipping.exe"] {

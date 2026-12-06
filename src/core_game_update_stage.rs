@@ -48,13 +48,13 @@ impl<'proof> Destination<'proof>{
   Ok(json!({"schema":2,"kind":"game-update-stage","state":"ready","gameId":self.target.game["id"],"originalPath":self.target.game["path"],"stagePath":self.payload.path,"installedVersion":self.target.version,"latestVersion":self.latest,"baseProductId":self.base,"selectedContentId":self.content,"market":self.market,"bytes":bytes,"published":false}))
  }
  fn sealed_receipt(&self, bytes: u64) -> io::Result<Value> {
-   let manifest = super::manifest_hash(&self.payload.path)?;
+    let manifest = super::manifest_hash(&self.payload.path, 0o022)?;
    let mut receipt = self.verify(bytes)?;
    let owner = self.payload.fd.metadata()?.uid();
    receipt["payloadSeal"] = seal::capture(&self.payload.fd, owner)?;
    // Verify original and staged manifests again after the potentially long read.
    let checked = self.verify(bytes)?;
-   if super::manifest_hash(&self.payload.path)? != manifest || !checked.as_object().unwrap().iter().all(|(key,value)|receipt.get(key)==Some(value)) {
+    if super::manifest_hash(&self.payload.path, 0o022)? != manifest || !checked.as_object().unwrap().iter().all(|(key,value)|receipt.get(key)==Some(value)) {
      return Err(invalid("Update package metadata changed while verifying its contents"));
    }
    Ok(receipt)

@@ -1,5 +1,5 @@
 //! Validate downloaded add-ons against their installed parent before publication.
-use crate::core::{beneath, descend, invalid};
+use crate::core::{beneath, descend_game_data, invalid, owned_game_data};
 use nix::fcntl::OFlag;
 use serde_json::{json, Value};
 use std::fs::{self, File, OpenOptions};
@@ -14,9 +14,8 @@ fn text(dir: &File, name: &str, owner: u32) -> io::Result<String> {
         .open(beneath(dir).join(name))?;
     let m = file.metadata()?;
     if !m.is_file()
-        || m.uid() != owner
+        || !owned_game_data(&m, owner)
         || m.nlink() != 1
-        || m.mode() & 0o022 != 0
         || m.len() > 1024 * 1024
     {
         return Err(invalid("Unsafe content manifest"));
@@ -206,7 +205,7 @@ fn entry(dir: &File, wanted: &str) -> io::Result<Option<String>> {
 }
 fn configuration(dir:&File,owner:u32,allow_source_only:bool)->io::Result<(String,Vec<String>)>{
  let root=entry(dir,"MicrosoftGame.config")?.map(|name|text(dir,&name,owner).map(|xml|(xml,vec![name]))).transpose()?;let mut source=None;
- if let Some(src)=entry(dir,"SRC")?{let folder=descend(dir.try_clone()?,Path::new(&src),Some(owner))?;if let Some(config)=entry(&folder,"MicrosoftGame.config")?{source=Some((text(&folder,&config,owner)?,vec![src,config]));}}
+ if let Some(src)=entry(dir,"SRC")?{let folder=descend_game_data(dir.try_clone()?,Path::new(&src),owner)?;if let Some(config)=entry(&folder,"MicrosoftGame.config")?{source=Some((text(&folder,&config,owner)?,vec![src,config]));}}
  match (root,source){(Some((a,_)),Some((b,physical)))=>{if a!=b{return Err(invalid("Root and SRC content metadata disagree"));}Ok((b,physical))},(Some(root),None)=>Ok(root),(None,Some(source))if allow_source_only=>Ok(source),_=>Err(invalid("Missing or ambiguous package manifest"))}
 }
 
@@ -275,7 +274,7 @@ fn payload(dir: &File, owner: u32, groups: &[Group], coordinate: PayloadCoordina
                 None if extracted && group.flat_delocalized_esm && index == leading.len() => break,
                 None => return Err(invalid("A declared content directory is missing")),
             };
-            folder = descend(folder, Path::new(&name), Some(owner))?;
+            folder = descend_game_data(folder, Path::new(&name), owner)?;
         }
         let mut found = false;
         for (i, row) in fs::read_dir(beneath(&folder))?.enumerate() {
@@ -291,7 +290,7 @@ fn payload(dir: &File, owner: u32, groups: &[Group], coordinate: PayloadCoordina
                 continue;
             }
             let m = fs::symlink_metadata(row.path())?;
-            let safe = m.is_file() && m.uid() == owner && m.mode() & 0o022 == 0;
+            let safe = m.is_file() && owned_game_data(&m, owner);
             if !safe && (group.optional_windows_registration || optional_launch_xvd) {
                 return Err(invalid("Unsafe Windows package resource"));
             }

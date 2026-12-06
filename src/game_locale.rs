@@ -487,7 +487,7 @@ pub(crate) fn culture_plan(existing: &str, locale: Option<&str>) -> CulturePlan 
         manual: false,
     }
 }
-fn read_at(dir: &File, name: &str, limit: u64) -> io::Result<Option<(Vec<u8>, u32)>> {
+fn read_at(dir: &File, name: &str, limit: u64, forbidden: u32) -> io::Result<Option<(Vec<u8>, u32, File)>> {
     let mut file = match OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
@@ -501,17 +501,17 @@ fn read_at(dir: &File, name: &str, limit: u64) -> io::Result<Option<(Vec<u8>, u3
     if !info.is_file()
         || info.uid() != fs::metadata("/proc/self")?.uid()
         || info.nlink() != 1
-        || info.mode() & 0o022 != 0
+        || info.mode() & forbidden != 0
         || info.len() > limit
     {
         return Err(invalid("The managed language file is unsafe or too large."));
     }
     let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes)?;
+    (&mut file).take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
         return Err(invalid("The language file grew beyond its limit."));
     }
-    Ok(Some((bytes, info.mode() & 0o777)))
+    Ok(Some((bytes, info.mode() & 0o777, file)))
 }
 fn atomic_at(dir: &File, name: &str, bytes: &[u8], mode: u32) -> io::Result<()> {
     use std::io::Write;
@@ -569,7 +569,7 @@ pub(crate) fn sync_prefix(
         check()?;
         let prefix = crate::core::directory(&plan.compat.join("pfx"))?;
         let marker_name = ".nexus-user-locale.json";
-        let managed = if let Some((bytes, _)) = read_at(&prefix, marker_name, 512)? {
+        let managed = if let Some((bytes, _, _)) = read_at(&prefix, marker_name, 512, 0o022)? {
             let value: Value = serde_json::from_slice(&bytes)
                 .map_err(|_| invalid("Invalid managed locale record."))?;
             let applied = value["applied"]
@@ -585,8 +585,8 @@ pub(crate) fn sync_prefix(
         if locale.requested.is_none() && managed.is_none() {
             return Ok(Vec::new());
         }
-        let current = read_at(&prefix, "user.reg", 16 * 1024 * 1024)?
-            .and_then(|(bytes, _)| registry_locale(&bytes));
+        let current = read_at(&prefix, "user.reg", 16 * 1024 * 1024, crate::core::GAME_DATA_FORBIDDEN)?
+            .and_then(|(bytes, _, _)| registry_locale(&bytes));
         if locale.requested.is_none()
             && current
                 .as_ref()
@@ -664,26 +664,35 @@ pub(crate) fn sync_unreal(
     if !install.join("Engine").is_dir() {
         return Vec::new();
     }
-    let Ok(users) = crate::core::directory(&prefix.join("drive_c/users")) else {
-        return Vec::new();
-    };
     let mut warnings = Vec::new();
     let work = (|| -> io::Result<()> {
+        use crate::core::{descend_game_data, directory, GAME_DATA_FORBIDDEN};
+        let uid = fs::metadata("/proc/self")?.uid();
+        let prefix = directory(prefix)?;
+        let meta = prefix.metadata()?;
+        if meta.uid() != uid || meta.mode() & 0o077 != 0 {
+            return Err(invalid("The Proton prefix must be private before updating game language."));
+        }
+        let users = match descend_game_data(prefix, Path::new("drive_c/users"), uid) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
         for user in fs::read_dir(crate::core::beneath(&users))?.take(256) {
             if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
                 return Ok(());
             }
             let user = user?;
-            let user = match crate::core::descend(
+            let user = match descend_game_data(
                 users.try_clone()?,
                 Path::new(&user.file_name()),
-                None,
+                uid,
             ) {
                 Ok(dir) => dir,
                 Err(_) => continue,
             };
             let microsoft =
-                match crate::core::descend(user, Path::new("AppData/Local/Microsoft"), None) {
+                match descend_game_data(user, Path::new("AppData/Local/Microsoft"), uid) {
                     Ok(dir) => dir,
                     Err(_) => continue,
                 };
@@ -696,14 +705,14 @@ pub(crate) fn sync_unreal(
                     .join("WinGDK")
                     .join(title)
                     .join("Saved/Config/WinGDK");
-                let config = match crate::core::descend(microsoft.try_clone()?, &relative, None) {
+                let config = match descend_game_data(microsoft.try_clone()?, &relative, uid) {
                     Ok(dir) => dir,
                     Err(_) => continue,
                 };
-                let existing = read_at(&config, "Game.ini", 4 * 1024 * 1024)?;
+                let existing = read_at(&config, "Game.ini", 4 * 1024 * 1024, GAME_DATA_FORBIDDEN)?;
                 let bytes = existing
                     .as_ref()
-                    .map(|(bytes, _)| bytes.as_slice())
+                    .map(|(bytes, _, _)| bytes.as_slice())
                     .unwrap_or_default();
                 let text = std::str::from_utf8(bytes)
                     .map_err(|_| invalid("The existing game config encoding is unsupported."))?;
@@ -712,7 +721,7 @@ pub(crate) fn sync_unreal(
                     if !warnings.contains(&"A manually configured Unreal culture was preserved; the launcher did not replace it."){warnings.push("A manually configured Unreal culture was preserved; the launcher did not replace it.");}
                     continue;
                 }
-                let mode = existing.as_ref().map(|(_, mode)| *mode).unwrap_or(0o644);
+                let mode = existing.as_ref().map(|(_, mode, _)| *mode).unwrap_or(0o644);
                 let mode = if plan.managed && locale.is_some() {
                     mode & !0o222
                 } else if plan.managed {
@@ -722,9 +731,9 @@ pub(crate) fn sync_unreal(
                 };
                 if let Some(content) = plan.content {
                     // Do not replace a config that changed while the plan was made.
-                    if read_at(&config, "Game.ini", 4 * 1024 * 1024)?
+                    if read_at(&config, "Game.ini", 4 * 1024 * 1024, GAME_DATA_FORBIDDEN)?
                         .as_ref()
-                        .map(|(b, _)| b.as_slice())
+                        .map(|(b, _, _)| b.as_slice())
                         .unwrap_or_default()
                         != bytes
                     {
@@ -739,11 +748,9 @@ pub(crate) fn sync_unreal(
                         return Ok(());
                     }
                     use std::os::unix::fs::PermissionsExt;
-                    OpenOptions::new()
-                        .read(true)
-                        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-                        .open(crate::core::beneath(&config).join("Game.ini"))?
-                        .set_permissions(fs::Permissions::from_mode(mode))?;
+                    if let Some((_, _, file)) = existing {
+                        file.set_permissions(fs::Permissions::from_mode(mode))?;
+                    }
                 }
             }
         }
@@ -864,7 +871,8 @@ printf '"LocaleName"="%s"\n' "$WINEUSERLOCALE" >> "$WINEPREFIX/user.reg"
         let ini = config.join("Game.ini");
         let original = b"[Other]\nPreserved=trailing space \n";
         fs::write(&ini, original).unwrap();
-        fs::set_permissions(&ini, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&ini, fs::Permissions::from_mode(0o664)).unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o775)).unwrap();
         let cancelled = std::sync::atomic::AtomicBool::new(true);
         assert!(sync_unreal(
             &prefix,
@@ -878,7 +886,7 @@ printf '"LocaleName"="%s"\n' "$WINEUSERLOCALE" >> "$WINEPREFIX/user.reg"
         assert!(sync_unreal(&prefix, &install, Some("ABC123"), Some("cs-CZ"), None).is_empty());
         assert_eq!(
             fs::metadata(&ini).unwrap().permissions().mode() & 0o777,
-            0o400
+            0o444
         );
         let content = fs::read_to_string(&ini).unwrap();
         assert!(content.contains("Preserved=trailing space \n"));
@@ -887,8 +895,9 @@ printf '"LocaleName"="%s"\n' "$WINEUSERLOCALE" >> "$WINEPREFIX/user.reg"
         assert_eq!(fs::read(&ini).unwrap(), original);
         assert_eq!(
             fs::metadata(&ini).unwrap().permissions().mode() & 0o777,
-            0o600
+            0o644
         );
+        assert_eq!(fs::metadata(&config).unwrap().mode() & 0o777, 0o775);
         fs::write(
             &ini,
             b"[Internationalization]\nCulture=fr-FR\n[Other]\nKeep=1\n",

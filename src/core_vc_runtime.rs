@@ -112,7 +112,7 @@ fn registry_version(raw: &str) -> io::Result<Option<String>> {
     }
     Ok(if installed == Some(true) { found } else { None })
 }
-fn owned_read(path: &Path, limit: u64) -> io::Result<File> {
+fn owned_read(path: &Path, limit: u64, forbidden: u32) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits())
@@ -120,7 +120,7 @@ fn owned_read(path: &Path, limit: u64) -> io::Result<File> {
     let info = file.metadata()?;
     if !info.is_file()
         || info.uid() != fs::metadata("/proc/self")?.uid()
-        || info.mode() & 0o022 != 0
+        || info.mode() & forbidden != 0
         || info.len() > limit
     {
         return Err(invalid("The prerequisite file is unavailable or unsafe"));
@@ -129,7 +129,8 @@ fn owned_read(path: &Path, limit: u64) -> io::Result<File> {
 }
 fn installed_in_prefix(prefix: &File) -> io::Result<Option<String>> {
     let mut raw = String::new();
-    owned_read(&beneath(prefix).join("system.reg"), 64 * 1024 * 1024)?
+    // This is generated Wine registry data, not an installer or a cache receipt.
+    owned_read(&beneath(prefix).join("system.reg"), 64 * 1024 * 1024, crate::core::GAME_DATA_FORBIDDEN)?
         .take(64 * 1024 * 1024 + 1)
         .read_to_string(&mut raw)?;
     if raw.len() > 64 * 1024 * 1024 {
@@ -179,7 +180,7 @@ pub(crate) fn encrypted_prerequisite(game: &Path) -> io::Result<bool> {
     }
     let file = open_windows_package_path(&root, "Engine/Extras/Redist/en-us/vc_redist.x64.exe",
         fs::metadata("/proc/self")?.uid(), false,
-        |dir, name| owned_read(&beneath(dir).join(name), MAX_INSTALLER));
+        |dir, name| owned_read(&beneath(dir).join(name), MAX_INSTALLER, crate::core::GAME_DATA_FORBIDDEN));
     let mut file = match file {
         Ok((_, f)) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -333,7 +334,7 @@ fn cache_directory(data: &Path) -> io::Result<File> {
 }
 fn verified(cache: &File) -> io::Result<Option<File>> {
     let path = beneath(cache).join(format!("vc_redist.x64-{VERSION}.exe"));
-    match owned_read(&path, MAX_INSTALLER) {
+    match owned_read(&path, MAX_INSTALLER, 0o022) {
         Ok(mut file) => {
             if digest(&file)? != SHA {
                 return Ok(None);

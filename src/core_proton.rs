@@ -1,7 +1,7 @@
 //! Shared Proton prerequisite preparation at the captured, existing prefix.
 //! This does not select a runtime, relocate a prefix, or transfer saved games.
 use crate::{
-    core::{beneath, descend, directory, invalid},
+    core::{beneath, descend, descend_game_data, directory, invalid},
     core_prefix::Identity,
     core_runtime::Context,
 };
@@ -116,7 +116,9 @@ pub(crate) fn environment(
 }
 fn ensure(root: &File, relative: &Path, owner: u32) -> io::Result<File> {
     let mut current = root.try_clone()?;
-    for part in relative.components() {
+    let mut parts = relative.components().peekable();
+    let mut behind_private_ancestor = false;
+    while let Some(part) = parts.next() {
         let Component::Normal(leaf) = part else {
             return Err(fail());
         };
@@ -128,7 +130,15 @@ fn ensure(root: &File, relative: &Path, owner: u32) -> io::Result<File> {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
             Err(error) => return Err(error),
         }
-        current = descend(current, Path::new(leaf), Some(owner))?;
+        let parent = current.metadata()?;
+        behind_private_ancestor |= parent.uid() == owner && parent.mode() & 0o033 == 0;
+        current = if behind_private_ancestor && parts.peek().is_some() {
+            // E.g. an old 0775 compatdata container inside a private data root.
+            // The actual compatibility directory and pfx stay protected.
+            descend_game_data(current, Path::new(leaf), owner)?
+        } else {
+            descend(current, Path::new(leaf), Some(owner))?
+        };
     }
     Ok(current)
 }
@@ -183,7 +193,7 @@ fn bind(context: &Context, compat: &File) -> io::Result<()> {
     file.sync_all()?;
     compat.sync_all()
 }
-fn rebase(prefix: &Path, runtime: &crate::core_runtime::Resolved, compat: &File) -> io::Result<()> {
+fn rebase(prefix: &File, runtime: &crate::core_runtime::Resolved, compat: &File) -> io::Result<()> {
     fn walk(
         path: &Path,
         releases: &Path,
@@ -191,7 +201,8 @@ fn rebase(prefix: &Path, runtime: &crate::core_runtime::Resolved, compat: &File)
         active: &Path,
         managed_root: Option<&Path>,
         verified_runtime: &crate::core_runtime::Resolved,
-        prefix: &Path,
+        prefix: &File,
+        prefix_path: &Path,
         compat: &File,
         count: &mut usize,
         depth: usize,
@@ -212,7 +223,7 @@ fn rebase(prefix: &Path, runtime: &crate::core_runtime::Resolved, compat: &File)
             let row = row?;
             let kind = row.file_type()?;
             if kind.is_dir() {
-                walk(&row.path(), releases, files, active, managed_root, verified_runtime, prefix, compat, count, depth + 1)?;
+                walk(&row.path(), releases, files, active, managed_root, verified_runtime, prefix, prefix_path, compat, count, depth + 1)?;
             } else if kind.is_symlink() {
                 let target = fs::read_link(row.path())?;
                 if !target.is_absolute() {
@@ -245,7 +256,8 @@ fn rebase(prefix: &Path, runtime: &crate::core_runtime::Resolved, compat: &File)
                         matches!(relative.components().next(), Some(Component::Normal(build)) if build.to_str().is_some_and(|id|crate::core_backend_release::hex(id,64)))
                     });
                     if managed_target && !verified_runtime.legacy && error.kind() == io::ErrorKind::NotFound {
-                        crate::core_save_import::retire_optional_link(compat, prefix, &row.path(), suffix, &target, verified_runtime)?;
+                        let relative = row.path().strip_prefix(prefix_path).map_err(|_| fail())?.to_owned();
+                        crate::core_save_import::retire_optional_link(compat, prefix, &relative, suffix, &target, verified_runtime)?;
                     }
                     continue;
                 }
@@ -263,7 +275,8 @@ fn rebase(prefix: &Path, runtime: &crate::core_runtime::Resolved, compat: &File)
     let files=runtime.root.join("files");
     let active=crate::core_runtime_import::current_files(&runtime.root)?.unwrap_or_else(||files.clone());
     let managed_root=crate::core_runtime_import::managed_runtime_root(&runtime.root);
-    walk(prefix,runtime.root.parent().ok_or_else(fail)?,&files,&active,managed_root,runtime,prefix,compat,&mut 0,0)
+    let path = beneath(prefix);
+    walk(&path,runtime.root.parent().ok_or_else(fail)?,&files,&active,managed_root,runtime,prefix,&path,compat,&mut 0,0)
 }
 fn missing(prefix: &Path) -> bool {
     ["libvkd3d-utils-1.dll", "dxgi.dll", "d3d12.dll"]
@@ -321,10 +334,14 @@ fn stage(context: &Context, prefix: &File, metadata: &Value) -> io::Result<()> {
         return Ok(());
     }
     let owner = fs::metadata("/proc/self")?.uid();
-    let system = descend(
+    let prefix_meta = prefix.metadata()?;
+    if prefix_meta.uid() != owner || prefix_meta.mode() & 0o077 != 0 {
+        return Err(fail());
+    }
+    let system = descend_game_data(
         prefix.try_clone()?,
         Path::new("drive_c/windows/system32"),
-        Some(owner),
+        owner,
     )?;
     for (name, bytes) in verified {
         if read(&beneath(&system).join(name), 128 * 1024 * 1024)
@@ -581,11 +598,7 @@ pub(crate) fn prepare(
     let prefix = ensure(&compat, Path::new("pfx"), owner)?;
     private(&prefix, owner)?;
 
-    rebase(
-        &context.paths.compatibility.join("pfx"),
-        &context.runtime,
-        &compat,
-    )?;
+    rebase(&prefix, &context.runtime, &compat)?;
     if missing(&context.paths.compatibility.join("pfx")) {
         let mut command = Command::new(context.runtime.root.join("proton"));
         command
@@ -638,11 +651,7 @@ pub(crate) fn prepare(
     }
     private(&compat, owner)?;
     private(&prefix, owner)?;
-    rebase(
-        &context.paths.compatibility.join("pfx"),
-        &context.runtime,
-        &compat,
-    )?;
+    rebase(&prefix, &context.runtime, &compat)?;
     cancelled(cancel)?;
     stage(context, &prefix, &metadata)?;
     Ok(Prepared {
@@ -660,6 +669,7 @@ mod tests {
     fn existing_prefix_and_save_bytes_survive_module_refresh_and_failure() {
         let test = tempfile::Builder::new()
             .prefix("runtime-prefix-check-")
+            .permissions(Permissions::from_mode(0o700))
             .tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("private"))
             .unwrap();
         let data = test.path().join("data");
@@ -676,9 +686,14 @@ mod tests {
             &runtime.join("files/lib/wine/x86_64-windows"),
             &old.join("files/lib/wine/x86_64-windows"),
         ] {
-            fs::create_dir_all(path).unwrap();
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(path).unwrap();
         }
-        fs::create_dir_all(runtime.join("files/bin")).unwrap();
+        fs::set_permissions(&prefix, Permissions::from_mode(0o700)).unwrap();
+        let generated = [data.join("compatdata"), prefix.join("drive_c"), prefix.join("drive_c/windows"), system.clone()];
+        for path in &generated {
+            fs::set_permissions(path, Permissions::from_mode(0o775)).unwrap();
+        }
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(runtime.join("files/bin")).unwrap();
         let waiter = runtime.join("files/bin/wineserver");
         fs::write(&waiter, b"#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(&waiter, Permissions::from_mode(0o700)).unwrap();
@@ -695,6 +710,7 @@ mod tests {
         symlink(old.join(link_module), system.join("reference.dll")).unwrap();
         let component = b"new checked shared component";
         fs::write(runtime.join(module), component).unwrap();
+        fs::set_permissions(runtime.join(module), Permissions::from_mode(0o644)).unwrap();
         fs::write(runtime.join("XODUS_NEXUS_PATCH.json"),serde_json::to_vec(&json!({"features":["wine-winhttp-http2-v1"],"components":{"libnghttp2.dll":format!("{:x}",Sha256::digest(component))}})).unwrap()).unwrap();
         let context = Context {
             runtime: crate::core_runtime::Resolved {
@@ -735,7 +751,20 @@ mod tests {
         );
         let after = fs::metadata(&prefix).unwrap();
         assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
+        for path in &generated {
+            assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o775);
+        }
         assert!(!compat.join(".nexus-runtime-family.json").exists());
+        fs::set_permissions(&system, Permissions::from_mode(0o777)).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        assert!(prepare(&context, test.path(), &[], &cancel, None).is_err());
+        assert_eq!(fs::metadata(&system).unwrap().mode() & 0o777, 0o777);
+        fs::set_permissions(&system, Permissions::from_mode(0o775)).unwrap();
+        fs::set_permissions(&prefix, Permissions::from_mode(0o770)).unwrap();
+        assert!(prepare(&context, test.path(), &[], &cancel, None).is_err());
+        assert_eq!(fs::metadata(&prefix).unwrap().mode() & 0o777, 0o770);
+        fs::set_permissions(&prefix, Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(fs::read(&save).unwrap(), saved);
         fs::write(runtime.join(module), b"invalid runtime bytes").unwrap();
         assert!(prepare(
             &context,
@@ -780,7 +809,7 @@ mod tests {
         let path = test.path().join("bootstrap.stderr");
         let log = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).unwrap();
         let error = prepare(&fresh, test.path(), &[], &std::sync::atomic::AtomicBool::new(false), Some(log)).err().unwrap();
-        assert!(error.to_string().contains("exit status: 34"));
+        assert!(error.to_string().contains("exit status: 34"), "{error}");
         assert!(!error.to_string().contains("glibc.i686"));
         assert_eq!(fs::read_to_string(path).unwrap(),"/lib/ld-linux.so.2: could not open\n");
         assert_eq!(fs::read(save).unwrap(),saved);

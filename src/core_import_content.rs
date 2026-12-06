@@ -9,7 +9,7 @@ pub(crate) fn record_exists(profile:&Path,id:&str)->io::Result<bool>{match recor
 pub(crate) fn projection(profile:&Path,dir:&File,games:&[Value])->io::Result<Vec<Value>>{records::projection(profile,dir,games)}
 pub(crate) fn folder(profile:&Path,id:&str)->io::Result<(PathBuf,File)>{records::folder(profile,id)}
 pub(crate) fn install_supported(game:&Value)->bool{(
- ||->io::Result<bool>{if game["origin"]!="import"||game["installState"]!="ready"{return Ok(false);}let base=Dir::open(Path::new(game["path"].as_str().ok_or_else(||invalid("Missing base"))?))?;let root=Dir::open(&Path::new(game["importedRuntimeContext"]["dataRoot"].as_str().ok_or_else(||invalid("Missing data root"))?).canonicalize()?)?;let target=root.path.join("content").join(content_key(game["id"].as_str().ok_or_else(||invalid("Missing base ID"))?,&base.path));Ok(!target.starts_with(&base.path)&&!base.path.starts_with(&target))})().unwrap_or(false)}
+ ||->io::Result<bool>{if game["origin"]!="import"||game["installState"]!="ready"{return Ok(false);}let base=Dir::base(Path::new(game["path"].as_str().ok_or_else(||invalid("Missing base"))?))?;let root=Dir::open(&Path::new(game["importedRuntimeContext"]["dataRoot"].as_str().ok_or_else(||invalid("Missing data root"))?).canonicalize()?)?;let target=root.path.join("content").join(content_key(game["id"].as_str().ok_or_else(||invalid("Missing base ID"))?,&base.path));Ok(!target.starts_with(&base.path)&&!base.path.starts_with(&target))})().unwrap_or(false)}
 use crate::core::{beneath, descend, directory, invalid, profile_directory, snapshot};
 use crate::core_entitlements::{self as rights, LibraryProof};
 use serde_json::{json, Value};
@@ -38,12 +38,19 @@ fn slug(id: &str) -> bool {
 struct Dir {
     path: PathBuf,
     fd: File,
+    forbidden: u32,
 }
 impl Dir {
     fn open(path: &Path) -> io::Result<Self> {
+        Self::open_with_mask(path, 0o022)
+    }
+    fn base(path: &Path) -> io::Result<Self> {
+        Self::open_with_mask(path, crate::core::GAME_DATA_FORBIDDEN)
+    }
+    fn open_with_mask(path: &Path, forbidden: u32) -> io::Result<Self> {
         let fd = directory(path)?;
         let m = fd.metadata()?;
-        if m.uid() != owner()? || m.mode() & 0o022 != 0 || path.canonicalize()? != path {
+        if m.uid() != owner()? || m.mode() & forbidden != 0 || path.canonicalize()? != path {
             return Err(invalid(
                 "Content directory must be canonical, owned and not writable by others",
             ));
@@ -51,6 +58,7 @@ impl Dir {
         Ok(Self {
             path: path.into(),
             fd,
+            forbidden,
         })
     }
     fn check(&self) -> io::Result<()> {
@@ -58,6 +66,8 @@ impl Dir {
         let b = fs::symlink_metadata(&self.path)?;
         if !b.is_dir()
             || (a.dev(), a.ino()) != (b.dev(), b.ino())
+            || b.uid() != owner()?
+            || b.mode() & self.forbidden != 0
             || self.path.canonicalize()? != self.path
         {
             return Err(invalid("Content directory identity changed"));
@@ -110,7 +120,7 @@ fn signature(game: &Value) -> Value {
 fn read_target(profile:&Path,id:&str)->io::Result<(Value,Dir,Dir)> {
     let game = selected_game(profile, id)?;
     let (_, path) = crate::core_play::game_path(profile, &game)?;
-    let base = Dir::open(&path)?;
+    let base = Dir::base(&path)?;
     let root = game["importedRuntimeContext"]["dataRoot"]
         .as_str()
         .map(Path::new)

@@ -1,6 +1,6 @@
 //! Register an explicitly chosen existing installation. Never copy or move it.
 //! Manifest data describes a game; fresh SDK admission still owns every launch.
-use crate::core::{beneath, directory, invalid, open_windows_package_path, profile_directory, read_state, windows_package_entry};
+use crate::core::{beneath, directory, invalid, open_windows_package_path, owned_game_data, profile_directory, read_state, windows_package_entry};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -23,7 +23,7 @@ fn regular(dir: &File, name: &str, limit: u64) -> io::Result<File> {
         .open(beneath(dir).join(name))?;
     let info = file.metadata()?;
     let owner = fs::metadata("/proc/self")?.uid();
-    if !info.is_file() || info.uid() != owner || info.mode() & 0o022 != 0 || info.len() > limit {
+    if !info.is_file() || !owned_game_data(&info, owner) || info.len() > limit {
         return Err(invalid("The game file is unavailable or unsafe"));
     }
     Ok(file)
@@ -72,7 +72,7 @@ pub(crate) fn inspect(path: &Path) -> io::Result<Value> {
     let root = directory(&path)?;
     let info = root.metadata()?;
     let owner = fs::metadata("/proc/self")?.uid();
-    if info.uid() != owner || info.mode() & 0o022 != 0 {
+    if !owned_game_data(&info, owner) {
         return Err(invalid(
             "The selected game directory is unavailable or unsafe",
         ));
@@ -420,8 +420,7 @@ pub(crate) fn project(saved: &Value) -> Option<Value> {
     let available = directory(path)
         .and_then(|dir| dir.metadata())
         .is_ok_and(|info| {
-            info.uid() == owner
-                && info.mode() & 0o022 == 0
+            owned_game_data(&info, owner)
                 && Some(info.dev()) == saved["importIdentity"]["device"].as_u64()
                 && Some(info.ino()) == saved["importIdentity"]["inode"].as_u64()
         });
@@ -450,6 +449,49 @@ pub(crate) fn project(saved: &Value) -> Option<Value> {
 #[cfg(test)]
 mod executable_lookup_tests {
     use super::*;
+
+    #[test]
+    fn permissions_0002_game_import_browse_and_launch_inputs_agree() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("Game");
+        let bin = path.join("Binaries/Win64");
+        fs::create_dir_all(&bin).unwrap();
+        for dir in [&path, &path.join("Binaries"), &bin] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o775)).unwrap();
+        }
+        let xml = br#"<Game><Identity Name="Fixture.Game" Version="1.0.0.0"/><StoreId>AAA000000001</StoreId><ExecutableList><Executable TargetDeviceFamily="PC" Name="binaries\win64\shipping.exe"/></ExecutableList></Game>"#;
+        let exe = bin.join("Shipping.exe");
+        for (file, bytes) in [
+            (path.join("MicrosoftGame.config"), xml.as_slice()),
+            (path.join("appxmanifest.xml"), b"<Package/>"),
+            (path.join(".xodus-streaming.msixvc"), b"inert container"),
+            (exe.clone(), b"MZ inert fixture"),
+        ] {
+            fs::write(&file, bytes).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o664)).unwrap();
+        }
+        let path = path.canonicalize().unwrap();
+        let game = inspect(&path).unwrap();
+        assert_eq!(game["installState"], "ready");
+        assert_eq!(project(&game).unwrap()["installState"], "ready");
+        assert!(crate::core_folders::game(fixture.path(), &game).is_ok());
+        let dir = directory(&path).unwrap();
+        let uid = dir.metadata().unwrap().uid();
+        assert_eq!(crate::core_install_state::verified_game(&dir, "AAA000000001", uid).unwrap().1, "Binaries/Win64/Shipping.exe");
+        assert!(crate::core_folders::projection("protected", &path, &dir).is_err());
+        assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o775);
+        assert_eq!(fs::metadata(&exe).unwrap().mode() & 0o777, 0o664);
+
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(inspect(&path).is_err());
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o775)).unwrap();
+        let relocated = bin.with_file_name("relocated");
+        fs::rename(&bin, &relocated).unwrap();
+        symlink(&relocated, &bin).unwrap();
+        assert!(inspect(&path).is_err());
+        assert_eq!(fs::read(relocated.join("Shipping.exe")).unwrap(), b"MZ inert fixture");
+    }
 
     fn game_with_case_twins(manifest_executable: &str) -> tempfile::TempDir {
         let game = tempfile::tempdir().unwrap();

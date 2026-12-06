@@ -283,6 +283,11 @@ fn private_dir(
 
 fn app_data(data_home: &Path, owner: u32, create: bool) -> io::Result<File> {
     let mut parent = directory(Path::new("/"))?;
+    let mut behind_private_ancestor = false;
+    let trusted_parent = |m: &std::fs::Metadata, behind_private_ancestor| {
+        (m.uid() == owner && m.mode() & (if behind_private_ancestor { 0o002 } else { 0o022 }) == 0)
+            || (m.uid() == 0 && (m.mode() & 0o022 == 0 || m.mode() & 0o1000 != 0))
+    };
     for piece in data_home
         .strip_prefix("/")
         .map_err(|_| invalid("Invalid user data directory"))?
@@ -294,17 +299,18 @@ fn app_data(data_home: &Path, owner: u32, create: bool) -> io::Result<File> {
         let m = parent.metadata()?;
         // Root-owned sticky temporary directories are safe to traverse, but
         // never create a new XDG ancestor directly in them.
-        if (m.uid() != 0 && m.uid() != owner)
-            || (m.mode() & 0o022 != 0 && !(m.uid() == 0 && m.mode() & 0o1000 != 0))
-        {
-            return Err(invalid("Unsafe user data directory ancestry"));
+        if !trusted_parent(&m, behind_private_ancestor) {
+            return Err(invalid("The Nexus data path passes through a shared or unowned folder. Choose a private user data location."));
         }
+        // A non-searchable owned ancestor prevents other users from reaching
+        // group-writable XDG directories below it. The Nexus root is still 0700.
+        behind_private_ancestor |= m.uid() == owner && m.mode() & 0o011 == 0;
         parent = match directory(&beneath(&parent).join(name)) {
             Err(e)
                 if create
                     && e.kind() == io::ErrorKind::NotFound
                     && m.uid() == owner
-                    && m.mode() & 0o022 == 0 =>
+                    && (behind_private_ancestor || m.mode() & 0o022 == 0) =>
             {
                 private_dir(&parent, name, owner, true)?
             }
@@ -312,8 +318,8 @@ fn app_data(data_home: &Path, owner: u32, create: bool) -> io::Result<File> {
         };
     }
     let m = parent.metadata()?;
-    if m.uid() != owner || m.mode() & 0o022 != 0 {
-        return Err(invalid("Unsafe user data directory"));
+    if m.uid() != owner || !trusted_parent(&m, behind_private_ancestor) {
+        return Err(invalid("The user data folder must be owned and cannot be shared outside a private ancestor."));
     }
     private_dir(&parent, "nexus".as_ref(), owner, create)
 }
@@ -539,6 +545,29 @@ mod tests {
         let linked = tempfile::tempdir().unwrap();
         symlink(&private, linked.path().join("private")).unwrap();
         assert!(prepare_source_instance(linked.path(), owner).is_err());
+    }
+
+    #[test]
+    fn permissions_0002_xdg_ancestors_do_not_change_private_nexus_mode() {
+        let home = tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+        let local = home.path().join(".local");
+        let share = local.join("share");
+        fs::create_dir_all(&share).unwrap();
+        for path in [&local, &share] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o775)).unwrap();
+        }
+        let uid = home.path().metadata().unwrap().uid();
+        let nexus = app_data(&share, uid, true).unwrap();
+        assert_eq!(nexus.metadata().unwrap().mode() & 0o777, 0o700);
+        for path in [&local, &share] {
+            assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o775);
+        }
+        let root = share.join("nexus");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(app_data(&share, uid, false).is_err());
+        assert_eq!(root.metadata().unwrap().mode() & 0o777, 0o770);
+        fs::set_permissions(&share, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(app_data(&share, uid, false).is_err());
     }
 
     #[test]

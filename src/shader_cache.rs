@@ -1,6 +1,6 @@
 //! Next-launch shader cache policy. This never evicts cache files or changes
 //! the cache directory of an already running game.
-use crate::core::{beneath, descend, directory, invalid, profile_directory};
+use crate::core::{beneath, descend_game_data, directory, invalid, profile_directory, GAME_DATA_FORBIDDEN};
 use serde_json::Value;
 use std::{
     ffi::OsStr,
@@ -105,15 +105,15 @@ fn child(parent: &File, name: &str, uid: u32) -> io::Result<File> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
         Err(error) => return Err(error),
     }
-    descend(parent.try_clone()?, Path::new(name), Some(uid))
+    descend_game_data(parent.try_clone()?, Path::new(name), uid)
 }
 
-fn same_directory(path: &Path, file: &File) -> io::Result<()> {
+fn same_directory(path: &Path, file: &File, forbidden: u32) -> io::Result<()> {
     let a = fs::symlink_metadata(path)?;
     let b = file.metadata()?;
     if !a.is_dir()
         || (a.dev(), a.ino(), a.uid()) != (b.dev(), b.ino(), b.uid())
-        || a.mode() & 0o022 != 0
+        || a.mode() & forbidden != 0
     {
         return Err(invalid(UNSAFE));
     }
@@ -149,8 +149,8 @@ pub(crate) fn game_environment(
     }
     let cache = child(&root, "shadercache", uid).map_err(|_| invalid(UNSAFE))?;
     let cache_path = compat.join("shadercache");
-    same_directory(compat, &root)?;
-    same_directory(&cache_path, &cache)?;
+    same_directory(compat, &root, 0o077)?;
+    same_directory(&cache_path, &cache, GAME_DATA_FORBIDDEN)?;
     for (key, name, defaults) in [
         ("VKD3D_SHADER_CACHE_PATH", "vkd3d-proton", vec![]),
         (
@@ -172,7 +172,7 @@ pub(crate) fn game_environment(
         }
         let driver = child(&cache, name, uid).map_err(|_| invalid(UNSAFE))?;
         let path = cache_path.join(name);
-        same_directory(&path, &driver)?;
+        same_directory(&path, &driver, GAME_DATA_FORBIDDEN)?;
         command.env(key, path);
         for (name, value) in defaults {
             if !is_set(command, name) {
@@ -187,6 +187,28 @@ pub(crate) fn game_environment(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn existing_group_writable_driver_caches_work_under_a_private_compat_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let compat = tmp.path().canonicalize().unwrap();
+        fs::set_permissions(&compat, fs::Permissions::from_mode(0o700)).unwrap();
+        let cache = compat.join("shadercache");
+        let mesa = cache.join("mesa");
+        fs::create_dir_all(&mesa).unwrap();
+        for dir in [&cache, &mesa] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o775)).unwrap();
+        }
+        let mut command = Command::new("unused");
+        game_environment(&mut command, &compat, Limit::default()).unwrap();
+        assert_eq!(fs::metadata(&mesa).unwrap().mode() & 0o777, 0o775);
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(game_environment(&mut Command::new("unused"), &compat, Limit::default()).is_err());
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o775)).unwrap();
+        fs::set_permissions(&compat, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(game_environment(&mut Command::new("unused"), &compat, Limit::default()).is_err());
+    }
 
     #[test]
     fn quarter_gib_validation_and_exact_driver_units() {

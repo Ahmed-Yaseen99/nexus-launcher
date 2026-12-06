@@ -94,7 +94,7 @@ fn read(
     let (_, path) = crate::core_play::game_path(profile, saved)?;
     let dir = directory(&path)?;
     let before = dir.metadata()?;
-    if before.uid() != owner || before.mode() & 0o022 != 0 || path.canonicalize()? != path {
+    if !crate::core::owned_game_data(&before, owner) || path.canonicalize()? != path {
         return Err(invalid("The saved game directory is unsafe"));
     }
     let base =

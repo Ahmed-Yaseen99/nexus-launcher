@@ -46,7 +46,7 @@ fn marker(dir: &File, owner: u32) -> io::Result<Value> {
     serde_json::from_slice(&bytes)
         .map_err(|_| invalid("The original content completion marker is invalid"))
 }
-fn owned_root(path: &Path, owner: u32) -> io::Result<File> {
+fn owned_root(path: &Path, owner: u32, forbidden: u32) -> io::Result<File> {
     if !path.is_absolute()
         || path.components().any(|c| {
             !matches!(
@@ -59,7 +59,7 @@ fn owned_root(path: &Path, owner: u32) -> io::Result<File> {
     }
     let root = directory(path)?;
     let info = root.metadata()?;
-    if !info.is_dir() || info.uid() != owner || info.mode() & 0o022 != 0 {
+    if !info.is_dir() || info.uid() != owner || info.mode() & forbidden != 0 {
         return Err(invalid("The original content location is unsafe"));
     }
     Ok(root)
@@ -88,12 +88,12 @@ pub(crate) fn roots(game: &Value) -> io::Result<Roots> {
         .as_str()
         .ok_or_else(|| invalid("The imported game path is unavailable"))?;
     let owner = fs::metadata("/proc/self")?.uid();
-    let base = owned_root(Path::new(base_path), owner)?;
+    let base = owned_root(Path::new(base_path), owner, crate::core::GAME_DATA_FORBIDDEN)?;
     if Path::new(base_path).canonicalize()? != Path::new(base_path) {
         return Err(invalid("The imported base location changed"));
     }
     let canonical = Path::new(data).canonicalize()?;
-    let data = owned_root(&canonical, owner)?;
+    let data = owned_root(&canonical, owner, 0o022)?;
     let mut hash = Sha256::new();
     hash.update(id.as_bytes());
     hash.update([0]);

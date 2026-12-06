@@ -1,7 +1,7 @@
 //! Descriptive local metadata only. Never changes the manifest executable,
 //! launch eligibility, runtime environment, or any anti-cheat setting.
 use crate::{
-    core::{beneath, descend, directory},
+    core::{beneath, descend, descend_game_data, directory, owned_game_data},
     core_install_state::evidence::mount_id,
 };
 use nix::fcntl::OFlag;
@@ -60,9 +60,8 @@ fn read_file(dir: &File, leaf: &str, owner: u32, mount: u64) -> Option<File> {
         .ok()?;
     let meta = file.metadata().ok()?;
     (meta.is_file()
-        && meta.uid() == owner
+        && owned_game_data(&meta, owner)
         && meta.nlink() == 1
-        && meta.mode() & 0o022 == 0
         && mount_id(&file).ok()? == mount)
         .then_some(file)
 }
@@ -88,12 +87,12 @@ fn relative_executable(value: &str) -> Option<String> {
 
 fn inspect(root: &File, owner: u32) -> Option<Value> {
     let info = root.metadata().ok()?;
-    if info.uid() != owner || info.mode() & 0o022 != 0 {
+    if !owned_game_data(&info, owner) {
         return None;
     }
     let mount = mount_id(root).ok()?;
     LAYOUTS.into_iter().find_map(|layout| {
-        let directory = descend(root.try_clone().ok()?, Path::new(layout), Some(owner)).ok()?;
+        let directory = descend_game_data(root.try_clone().ok()?, Path::new(layout), owner).ok()?;
         let settings = read_file(&directory, "Settings.json", owner, mount)?;
         if settings.metadata().ok()?.len() > SETTINGS_LIMIT {
             return None;
@@ -110,7 +109,7 @@ fn inspect(root: &File, owner: u32) -> Option<Value> {
         let relative = relative_executable(value.as_object()?.get("executable")?.as_str()?)?;
         let target = Path::new(&relative);
         let header = (|| -> Option<[u8; 2]> {
-            let parents = descend(root.try_clone().ok()?, target.parent()?, Some(owner)).ok()?;
+            let parents = descend_game_data(root.try_clone().ok()?, target.parent()?, owner).ok()?;
             let mut executable = read_file(&parents, target.file_name()?.to_str()?, owner, mount)?;
             let mut magic = [0; 2];
             executable.read_exact(&mut magic).ok()?;

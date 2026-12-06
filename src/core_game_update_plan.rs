@@ -8,13 +8,13 @@ use std::{fs::{File,OpenOptions},io::{self,Read},os::unix::fs::{MetadataExt,Open
 
 #[derive(Clone)]
 struct Target { game:Value, identity:Value, manifest:String, version:String, package:String }
-fn manifest_hash(path:&Path)->io::Result<String>{
+fn manifest_hash(path:&Path,forbidden:u32)->io::Result<String>{
  let dir=directory(path)?;let owner=std::fs::metadata("/proc/self")?.uid();let mut hash=Sha256::new();
  for name in ["MicrosoftGame.config","appxmanifest.xml"]{
   let Some(actual)=windows_package_entry(&dir,name)? else{hash.update([0]);continue;};
   let file=OpenOptions::new().read(true).custom_flags((nix::fcntl::OFlag::O_NOFOLLOW|nix::fcntl::OFlag::O_NONBLOCK).bits()).open(crate::core::beneath(&dir).join(actual));
   let file=match file{Ok(file)=>file,Err(e)if e.kind()==io::ErrorKind::NotFound=>{hash.update([0]);continue;},Err(e)=>return Err(e)};
-  let info=file.metadata()?;if !info.is_file()||info.uid()!=owner||info.mode()&0o022!=0||info.nlink()!=1||info.len()>1024*1024{return Err(invalid("The installed manifest is unavailable or unsafe"));}
+  let info=file.metadata()?;if !info.is_file()||info.uid()!=owner||info.mode()&forbidden!=0||info.nlink()!=1||info.len()>1024*1024{return Err(invalid("The installed manifest is unavailable or unsafe"));}
   let mut bytes=Vec::new();file.take(1024*1024+1).read_to_end(&mut bytes)?;if bytes.len()>1024*1024{return Err(invalid("Installed manifest exceeds its read limit"));}hash.update(name.as_bytes());hash.update((bytes.len()as u64).to_be_bytes());hash.update(bytes);
  }
  Ok(format!("{:x}",hash.finalize()))
@@ -26,7 +26,7 @@ impl Target{
   let version=fresh["installedVersion"].as_str().filter(|s|crate::core_game_updates::version(s).is_some()).ok_or_else(||invalid("The installed package has no verified version"))?.to_owned();
   let package=fresh["packageName"].as_str().filter(|s|!s.is_empty()).ok_or_else(||invalid("The installed package identity is unavailable"))?.to_owned();
   if game["installedVersion"].as_str().is_some_and(|s|s!=version){return Err(invalid("The installed version changed. Refresh the game first"));}
-  Ok(Self{game:game.clone(),identity,manifest:manifest_hash(path)?,version,package})
+  Ok(Self{game:game.clone(),identity,manifest:manifest_hash(path,crate::core::GAME_DATA_FORBIDDEN)?,version,package})
  }
  fn assert_current(&self,profile:&Path)->io::Result<()>{let next=Self::capture(profile,&self.game)?;if next.identity!=self.identity||next.manifest!=self.manifest||next.version!=self.version||next.package!=self.package{return Err(invalid("The installed game changed while preparing its update"));}Ok(())}
 }

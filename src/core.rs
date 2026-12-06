@@ -33,14 +33,35 @@ pub(crate) fn directory(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-pub(crate) fn descend(mut dir: File, relative: &Path, owner: Option<u32>) -> io::Result<File> {
+pub(crate) fn descend(dir: File, relative: &Path, owner: Option<u32>) -> io::Result<File> {
+    descend_with_mask(dir, relative, owner, 0o022)
+}
+
+/// A library, an explicitly selected game payload, or data generated inside
+/// a verified private prefix may inherit umask 0002. This is not a policy for
+/// account/profile data, receipts, trusted tools, or deletion.
+pub(crate) const GAME_DATA_FORBIDDEN: u32 = 0o002;
+
+pub(crate) fn owned_game_data(info: &std::fs::Metadata, owner: u32) -> bool {
+    info.uid() == owner && info.mode() & GAME_DATA_FORBIDDEN == 0
+}
+
+pub(crate) fn descend_game_data(dir: File, relative: &Path, owner: u32) -> io::Result<File> {
+    descend_with_mask(dir, relative, Some(owner), GAME_DATA_FORBIDDEN)
+}
+
+fn descend_with_mask(mut dir: File, relative: &Path, owner: Option<u32>, forbidden: u32) -> io::Result<File> {
     for component in relative.components() {
         let Component::Normal(name) = component else { return Err(invalid("Unsafe profile path")); };
         dir = directory(&beneath(&dir).join(name))?;
         if let Some(owner) = owner {
             let info = dir.metadata()?;
-            if info.uid() != owner || info.mode() & 0o022 != 0 {
-                return Err(invalid("Unsafe private directory permissions"));
+            if info.uid() != owner || info.mode() & forbidden != 0 {
+                return Err(if forbidden == GAME_DATA_FORBIDDEN {
+                    invalid("The game folder must belong to this user and must not be writable by everyone")
+                } else {
+                    invalid("A protected launcher folder must belong to this user and must not be writable by the group or everyone")
+                });
             }
         }
     }
@@ -79,7 +100,7 @@ fn open_folded_package_path<T>(dir: &File, parts: &[&str], owner: u32, unique: b
         let candidate = if rest.is_empty() {
             open(dir, &name).map(|file| Some((name, file)))
         } else {
-            descend(dir.try_clone()?, Path::new(&name), Some(owner)).and_then(|child| {
+            descend_game_data(dir.try_clone()?, Path::new(&name), owner).and_then(|child| {
                 open_folded_package_path(&child, rest, owner, unique, entries_left, open)
                     .map(|result| result.map(|(tail, file)| (format!("{name}/{tail}"), file)))
             })
@@ -108,7 +129,7 @@ pub(crate) fn open_windows_package_path<T>(root: &File, relative: &str, owner: u
     if !require_unique {
         let (leaf, parents) = parts.split_last().ok_or_else(|| invalid("Missing Windows package path"))?;
         let parent: PathBuf = parents.iter().copied().collect();
-        let exact = descend(root.try_clone()?, &parent, Some(owner)).and_then(|dir| open(&dir, leaf));
+        let exact = descend_game_data(root.try_clone()?, &parent, owner).and_then(|dir| open(&dir, leaf));
         match exact {
             Ok(file) => return Ok((parts.join("/"), file)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),

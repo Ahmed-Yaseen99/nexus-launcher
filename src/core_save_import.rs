@@ -306,7 +306,7 @@ fn selected(
     }
     let prefix = open(&old_prefix, Some(uid))?;
     let stamp = prefix.metadata()?;
-    let _ = child(&prefix, OsStr::new("drive_c"), uid, false)?;
+    let _ = crate::core::descend_game_data(prefix.try_clone()?, Path::new("drive_c"), uid)?;
     for name in ["user.reg", "system.reg"] {
         let info = regular(&beneath(&prefix).join(name))?.metadata()?;
         if !info.is_file() || info.len() == 0 {
@@ -613,8 +613,13 @@ fn inventory(
         }
         let stamp = Stamp::new(&metadata);
         if metadata.is_dir() {
-            trusted(&metadata, uid)?;
-            let fd = child(from, &entry.file_name(), uid, false)?;
+            let fd = if role == InventoryRole::LegacySource {
+                // This copy never mutates the selected legacy tree. Validate the
+                // captured inode before/after, but don't reject its mkdir umask.
+                crate::core::descend_game_data(from.try_clone()?, Path::new(&entry.file_name()), uid)?
+            } else {
+                child(from, &entry.file_name(), uid, false)?
+            };
             if Stamp::new(&fd.metadata()?) != stamp {
                 return Err(denied());
             }
@@ -1017,7 +1022,7 @@ fn copy_tree(
                 }
             }
             Node::File(stamp) => {
-                let src = descend(from.try_clone()?, parent, Some(uid))?;
+                let src = crate::core::descend_game_data(from.try_clone()?, parent, uid)?;
                 let mut input = regular(&beneath(&src).join(leaf))?;
                 if Stamp::new(&input.metadata()?) != *stamp {
                     return Err(denied());
@@ -1271,22 +1276,26 @@ fn removed_optional_wine_link(path: &Path, suffix: &Path) -> bool {
 /// family switch. Other active links retain their existing behavior.
 pub(crate) fn retire_optional_link(
     compat: &File,
-    prefix: &Path,
-    path: &Path,
+    prefix: &File,
+    relative: &Path,
     suffix: &Path,
     old: &Path,
     runtime: &crate::core_runtime::Resolved,
 ) -> io::Result<()> {
-    let relative = path.strip_prefix(prefix).map_err(|_| pending_denied())?;
     if !removed_optional_wine_link(relative, suffix) {
         return Ok(());
     }
     let manifest = runtime.captured_manifest()?;
     if activation_target(&runtime.root, &manifest, relative, suffix)?.is_none() {
-        let parent = descend(
-            crate::core::directory(prefix)?,
+        let uid = owner()?;
+        let meta = prefix.metadata()?;
+        if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+            return Err(pending_denied());
+        }
+        let parent = crate::core::descend_game_data(
+            prefix.try_clone()?,
             relative.parent().ok_or_else(pending_denied)?,
-            Some(owner()?),
+            uid,
         )?;
         escrow_generated_link(
             compat,
