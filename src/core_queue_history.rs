@@ -83,7 +83,7 @@ fn save(dir: &File, hidden: &Hidden) -> io::Result<()> {
         .map_err(|e| e.error)?;
     dir.sync_all()
 }
-pub(crate) fn filter(dir: Option<&File>, owner: u32, rows: &mut Vec<Value>) {
+pub(crate) fn filter(dir: Option<&File>, owner: u32, rows: &mut Vec<Value>, keep_protected_checkpoints:bool) {
     let Some(dir) = dir else {
         return;
     };
@@ -92,6 +92,9 @@ pub(crate) fn filter(dir: Option<&File>, owner: u32, rows: &mut Vec<Value>) {
         return;
     }
     rows.retain(|row| {
+        // Visibility is not an ownership change. Destructive/internal
+        // overlap checks still need the interrupted installation's path.
+        if keep_protected_checkpoints && interrupted_base(row) {return true;}
         row["id"].as_str().is_none_or(|id| {
             epoch(dir, owner, id)
                 .ok()
@@ -105,6 +108,39 @@ fn terminal(row: &Value) -> bool {
         Some("completed" | "failed" | "cancelled")
     )
 }
+
+pub(crate) fn interrupted_base(row:&Value)->bool {
+    row["status"]=="paused" && row["kind"]=="install" && row["gameId"].is_null()
+        && row["recovered"]==true && row["canResumeRecovered"]==true
+        && row["queuedRecovery"]!=true && row["cancelling"]!=true
+}
+
+pub(crate) fn interrupted_review(profile:&Path,id:&str)->io::Result<String> {
+    let owner=fs::metadata("/proc/self")?.uid();
+    let dir=profile_directory(profile,owner)?;
+    crate::core_install_state::receipt_version(&dir,owner,id)
+}
+
+/// A separate, explicit action: keep the receipt/checkpoint and every byte
+/// of the download. Dismiss only this particular interrupted receipt epoch.
+pub(crate) fn dismiss_interrupted(profile:&Path,id:&str,path:&str,review:&str)->io::Result<()> {
+    let owner=fs::metadata("/proc/self")?.uid();
+    let dir=profile_directory(profile,owner)?;
+    dir.try_lock().map_err(|_|invalid("Finish the active operation before removing this download entry"))?;
+    let current=||crate::core_install_state::receipt_version(&dir,owner,id);
+    if current()?!=review {return Err(invalid("The interrupted download changed. Open the dialog again."));}
+    let view=crate::core::snapshot(profile)?;
+    let mut matching=view["downloads"].as_array().into_iter().flatten().filter(|row|row["id"]==id);
+    if !matching.next().is_some_and(|row|interrupted_base(row)&&row["destination"]==path) || matching.next().is_some() {
+        return Err(invalid("Only the reviewed interrupted download can be removed from Downloads"));
+    }
+    let mut hidden=load(&dir,owner)?;
+    hidden.retain(|id,key|epoch(&dir,owner,id).is_ok_and(|stamp|stamp==*key));
+    if current()?!=review {return Err(invalid("The interrupted download changed. Open the dialog again."));}
+    hidden.insert(id.into(),review.into());
+    save(&dir,&hidden)
+}
+
 pub(crate) fn change(
     profile: &Path,
     cached: &[Value],

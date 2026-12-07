@@ -134,6 +134,39 @@ fn queue_history_clear_preserves_paused_active_and_unrelated_ephemeral_entries()
         || r["id"] == "cancelled-transient"));
 }
 #[test]
+fn dismiss_interrupted_standalone_download_keeps_the_checkpoint_and_protected_payload() {
+    let (_root,profile)=fixture();
+    let id="paused-stage";
+    let stage=profile.join("Games").join(id);
+    let path=stage.to_str().unwrap();
+    let review=interrupted_review(&profile,id).unwrap();
+    let receipt_path=profile.join("rust-install-paused-stage.json");
+    let receipt=fs::read(&receipt_path).unwrap();
+    let checkpoint=fs::read(stage.join(".nexus-streaming-v1.jsonl")).unwrap();
+    let view=crate::core::snapshot(&profile).unwrap();
+    let row=view["downloads"].as_array().unwrap().iter().find(|row|row["id"]==id).unwrap();
+    assert!(interrupted_base(row));
+    let mut queued=row.clone();queued["queuedRecovery"]=true.into();
+    assert!(!interrupted_base(&queued));
+    assert!(dismiss_interrupted(&profile,id,path,"stale").is_err());
+    assert!(dismiss_interrupted(&profile,id,"/different",&review).is_err());
+    assert!(dismiss_interrupted(&profile,"failed-stage",path,&interrupted_review(&profile,"failed-stage").unwrap()).is_err());
+    assert!(!profile.join(NAME).exists());
+    dismiss_interrupted(&profile,id,path,&review).unwrap();
+    let reopened=crate::core::snapshot(&profile).unwrap();
+    assert!(!ids(&reopened).contains(&id));
+    assert!(ids(&crate::core::snapshot_including_hidden(&profile).unwrap()).contains(&id),"The retained checkpoint must still protect overlapping folder operations");
+    assert!(ids(&reopened).contains(&"failed-stage"));
+    assert_eq!(view["games"],reopened["games"]);
+    assert_eq!(fs::read(&receipt_path).unwrap(),receipt);
+    assert_eq!(fs::read(stage.join(".nexus-streaming-v1.jsonl")).unwrap(),checkpoint);
+    assert_eq!(fs::read(stage.join("original.sav")).unwrap(),b"preserve fixture progress");
+    let mut replacement=tempfile::NamedTempFile::new_in(&profile).unwrap();
+    replacement.write_all(&receipt).unwrap();replacement.persist(&receipt_path).unwrap();
+    assert!(ids(&crate::core::snapshot(&profile).unwrap()).contains(&id));
+    assert!(dismiss_interrupted(&profile,id,path,&review).is_err());
+}
+#[test]
 fn queue_history_corrupt_foreign_file_and_busy_profile_are_never_overwritten() {
     let (_root, profile) = fixture();
     let owner = fs::metadata("/proc/self").unwrap().uid();

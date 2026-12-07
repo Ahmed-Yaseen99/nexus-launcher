@@ -268,8 +268,10 @@ pub struct Controller {
     pub settings: SettingsDraft,
     pub expanded_download: Option<String>,
     cancel_download_request: Option<String>,
-    cancel_download_scope: Option<[String; 5]>,
+    cancel_download_scope: Option<[String; 8]>,
+    cancel_options_request: Option<String>,
     cancel_delete_review: Option<(String,String,String)>,
+    cancel_dismiss_review: Option<(String,String,String)>,
     pub(crate) cancel_delete_checked: bool,
     pub(crate) cancel_delete_needs_confirmation: bool,
     pub(crate) cancel_download_deleting: bool,
@@ -776,7 +778,9 @@ impl Controller {
             expanded_download: None,
             cancel_download_request: None,
             cancel_download_scope: None,
+            cancel_options_request: None,
             cancel_delete_review: None,
+            cancel_dismiss_review: None,
             cancel_delete_checked: false,
             cancel_delete_needs_confirmation: false,
             cancel_download_deleting: false,
@@ -2438,13 +2442,29 @@ impl Controller {
             return;
         }
         if method == "download-cancel-options" {
+            if self.cancel_options_request.as_deref()!=Some(id){return;}
+            self.cancel_options_request=None;
+            if !self.cancellable_download(&label).is_some_and(|(_,scope)|Some(&scope)==self.cancel_download_scope.as_ref()) {return;}
             let Some(dialog)=self.dialog.as_mut().filter(|d|d.kind=="cancel-download"&&d.target==label&&!d.busy) else{return;};
-            if let (true,Some(path),Some(token))=(ok&&result["id"]==label,result["path"].as_str(),result["review"].as_str()) {
-                if self.cancel_download_scope.as_ref().is_some_and(|scope|scope[1]==path) {
+            if let Some(path)=result["path"].as_str().filter(|path|ok && result["id"]==label && self.cancel_download_scope.as_ref().is_some_and(|scope|scope[1]==*path)) {
+                if let Some(token)=result["dismissReview"].as_str() {
+                    self.cancel_dismiss_review=Some((label.clone(),path.into(),token.into()));
+                    dialog.confirm=Some(self.lang.text_cs("Remove from Downloads","Odebrat ze stahování"));
+                }
+                if let Some(token)=result["review"].as_str() {
                     self.cancel_delete_checked=false;
-                    dialog.detail=format!("{}\n\n{path}",self.lang.text_cs("Keep the downloaded files for a later retry, or permanently delete this incomplete installation.","Ponech stažené soubory pro pozdější pokračování, nebo tuto neúplnou instalaci trvale smaž."));
+                    let detail=if self.cancel_dismiss_review.is_some(){self.lang.text_cs("Remove this entry without deleting its files, or permanently delete this incomplete installation.","Odeber položku bez mazání souborů, nebo tuto neúplnou instalaci trvale smaž.")}
+                        else{self.lang.text_cs("Keep the downloaded files for a later retry, or permanently delete this incomplete installation.","Ponech stažené soubory pro pozdější pokračování, nebo tuto neúplnou instalaci trvale smaž.")};
+                    dialog.detail=format!("{detail}\n\n{path}");
                     dialog.danger=Some(self.lang.text_cs("Cancel and delete files","Zrušit a smazat soubory"));
                     self.cancel_delete_review=Some((label,path.into(),token.into()));
+                }else if let Some(reason)=result["deleteBlocked"].as_str() {
+                    let note=if reason==crate::core::game_removal::DOWNLOAD_PROTECTED {
+                        self.lang.text_cs(reason,"Složka může obsahovat savy nebo osobní soubory. Soubory zůstanou zachované.")
+                    }else{self.lang.text(reason)};
+                    dialog.detail=format!("{note}\n\n{path}");
+                    dialog.danger=None;
+                    self.cancel_delete_review=None;
                 }
             }
             self.paint(ui);return;
@@ -2454,15 +2474,19 @@ impl Controller {
             self.cancel_download_request = None;
             self.cancel_delete_checked=false;
             self.cancel_delete_needs_confirmation=false;
-            self.cancel_download_deleting=false;
+            let was_deleting=std::mem::take(&mut self.cancel_download_deleting);
             if ok {
                 self.dialog = None;
                 self.cancel_download_scope = None;
+                self.cancel_options_request=None;
                 self.cancel_delete_review=None;
-                let note=if result["keptFiles"]==false {self.lang.text_cs("Download cancelled and files deleted.","Stahování bylo zrušeno a soubory smazány.")}else{self.lang.text("Download cancelled. Files and checkpoints kept.")};
+                self.cancel_dismiss_review=None;
+                let note=if result["removedFromDownloads"]==true {self.lang.text_cs("Removed from Downloads. Files were kept.","Položka byla odebrána ze stahování. Soubory zůstaly zachované.")}
+                    else if result["keptFiles"]==false {self.lang.text_cs("Download cancelled and files deleted.","Stahování bylo zrušeno a soubory smazány.")}else{self.lang.text("Download cancelled. Files and checkpoints kept.")};
                 self.toast(ui,"success",&note);
             } else if let Some(dialog) = self.dialog.as_mut().filter(|dialog| dialog.kind=="cancel-download") {
                 dialog.busy = false;
+                if was_deleting {dialog.danger=None;self.cancel_delete_review=None;}
                 let detail = error.and_then(|data| data.get("message")).and_then(Value::as_str).unwrap_or("Could not cancel this download.");
                 dialog.detail = self.lang.text(detail);
             }
@@ -3533,12 +3557,14 @@ impl Controller {
             "queue-cancel" if ready && self.page == "downloads" && self.dialog.is_none() && self.picker.is_none() => {
                 let Some((task, scope)) = self.cancellable_download(target) else { return; };
                 self.cancel_download_scope = Some(scope);
+                self.cancel_options_request=None;
                 self.cancel_delete_review=None;
+                self.cancel_dismiss_review=None;
                 self.cancel_delete_checked=false;
                 self.cancel_delete_needs_confirmation=false;
                 self.cancel_download_deleting=false;
                 if self.implemented("download-cancel-options") && task.kind.as_deref()==Some("install") && task.game_id.is_none() && !task.destination.is_empty() {
-                    let _=self.send(ui,wire,"download-cancel-options",vec![json!(target)],target);
+                    self.cancel_options_request=self.send(ui,wire,"download-cancel-options",vec![json!(target)],target).ok();
                 }
                 let title = if task.title.trim().is_empty() { task.product_id } else { task.title };
                 let detail = if task.queued_recovery {
@@ -4180,13 +4206,13 @@ impl Controller {
             && row.kind.as_deref()==Some("install") && row.game_id.is_none() && !row.destination.is_empty()
     }
 
-    fn cancellable_download(&self, id: &str) -> Option<(snapshot::DownloadVm, [String; 5])> {
+    fn cancellable_download(&self, id: &str) -> Option<(snapshot::DownloadVm, [String; 8])> {
         if !self.implemented("cancel-download") || !self.companion_note.is_empty() || self.cancel_download_request.is_some() { return None; }
         let mut rows = snapshot::downloads(&self.snapshot).into_iter().filter(|row| row.id == id);
         let row = rows.next()?;
         if rows.next().is_some() || !row.active() || (!row.can_cancel && !self.can_review_download_delete(&row)) || row.cancelling
             || (row.recovered && self.checkpoint_resume_pending(id)) { return None; }
-        let scope = [row.product_id.clone(), row.destination.clone(), row.kind.clone().unwrap_or_default(), row.game_id.clone().unwrap_or_default(),row.queued_recovery.to_string()];
+        let scope = [row.product_id.clone(), row.destination.clone(), row.kind.clone().unwrap_or_default(), row.game_id.clone().unwrap_or_default(),row.queued_recovery.to_string(),row.status.clone(),row.recovered.to_string(),row.can_cancel.to_string()];
         Some((row, scope))
     }
 
@@ -6204,6 +6230,8 @@ impl Controller {
         if !self.dialog.as_ref().is_some_and(|dialog| dialog.busy) {
             self.dialog = None;
             self.cancel_download_scope = None;
+            self.cancel_options_request = None;
+            self.cancel_dismiss_review = None;
             self.import_path.clear();
             self.package_scope = None;
             self.vc_confirmation = None;
@@ -6249,10 +6277,17 @@ impl Controller {
             self.toast(ui,"info",&self.lang.text("This download changed. Nothing was cancelled."));
             return;
         };
-        // A recovered, paused checkpoint already has no running transfer.
-        // Keeping it is a real no-op, not a cancellation RPC that must fail.
-        if !deleting && !task.can_cancel {self.cancel_dialog(ui);return;}
-        let mut args=vec![json!(target),json!(if deleting{"delete-files"}else{"keep"})];
+        // A recovered checkpoint has no worker to cancel. Its separate
+        // reviewed action removes the Downloads row without touching files.
+        let dismiss=(!deleting && !task.can_cancel).then(||self.cancel_dismiss_review.as_ref()
+            .filter(|(id,path,_)|id==&target && task.destination==*path)).flatten();
+        if !deleting && self.cancel_dismiss_review.is_some() && dismiss.is_none() {
+            self.cancel_dialog(ui);
+            self.toast(ui,"info",&self.lang.text("This download changed. Nothing was cancelled."));
+            return;
+        }
+        if !deleting && !task.can_cancel && dismiss.is_none() {self.cancel_dialog(ui);return;}
+        let mut args=vec![json!(target),json!(if deleting{"delete-files"}else if dismiss.is_some(){"dismiss-checkpoint"}else{"keep"})];
         if deleting {
             let Some((_,_,review))=self.cancel_delete_review.as_ref().filter(|(id,path,_)|id==&target&&task.destination==*path) else {
                 if let Some(dialog)=self.dialog.as_mut() {
@@ -6263,7 +6298,8 @@ impl Controller {
                 return;
             };
             args.push(json!(review));
-        }else if task.queued_recovery {args.push(json!("queued-resume"));}
+        }else if let Some((_,path,review))=dismiss {args.extend([json!(path),json!(review)]);}
+        else if task.queued_recovery {args.push(json!("queued-resume"));}
         match self.send(ui,wire,"cancel-download",args,"cancel-download") {
             Ok(id)=>{
                 self.cancel_download_request=Some(id);

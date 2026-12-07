@@ -3405,6 +3405,40 @@ fn cancel_download_delete_needs_exact_review_and_explicit_confirmation() {
     assert_eq!(ui.get_dialog_confirm(),"Keep files");assert!(!ui.get_dialog_delete_checked());
     c.intent(&ui,&wire,"fixture",ready,"dialog-confirm","","");
     assert!(c.dialog.is_none());assert!(frames.try_recv().is_err(),"keeping paused files needs no cancellation RPC");
+
+    c.intent(&ui,&wire,"fixture",ready,"queue-cancel","recover","");
+    let check:Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+    let id=check["id"].as_str().unwrap();wire.complete_request(id);
+    c.response(&ui,&wire,id,true,&json!({"id":"recover","path":"/fixture/game","dismissReview":"4:5:6",
+        "deleteBlocked":crate::core::game_removal::DOWNLOAD_PROTECTED}),None);
+    assert_eq!(ui.get_dialog_confirm(),"Remove from Downloads");
+    assert!(!ui.get_dialog_show_danger());assert!(ui.get_dialog_delete_check_label().is_empty());
+    assert!(ui.get_dialog_detail().contains("may contain saves"));
+    c.intent(&ui,&wire,"fixture",ready,"dialog-danger","","");assert!(frames.try_recv().is_err());
+    c.intent(&ui,&wire,"fixture",ready,"dialog-confirm","","");
+    let req:Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+    assert_eq!(req["method"],"cancel-download");
+    assert_eq!(req["args"],json!(["recover","dismiss-checkpoint","/fixture/game","4:5:6"]));
+    let id=req["id"].as_str().unwrap();wire.complete_request(id);
+    c.response(&ui,&wire,id,true,&json!({"removedFromDownloads":true,"keptFiles":true}),None);
+    assert!(c.dialog.is_none());
+
+    // An older reply for the same path must not arm a reopened dialog.
+    c.intent(&ui,&wire,"fixture",ready,"queue-cancel","recover","");
+    let old:Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+    c.intent(&ui,&wire,"fixture",ready,"dialog-cancel","","");
+    c.intent(&ui,&wire,"fixture",ready,"queue-cancel","recover","");
+    let current:Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+    let id=old["id"].as_str().unwrap();wire.complete_request(id);
+    c.response(&ui,&wire,id,true,&json!({"id":"recover","path":"/fixture/game","review":"7:8:9","dismissReview":"4:5:6"}),None);
+    assert!(!ui.get_dialog_show_danger());assert_eq!(ui.get_dialog_confirm(),"Keep files");
+    let id=current["id"].as_str().unwrap();wire.complete_request(id);
+    c.response(&ui,&wire,id,true,&json!({"id":"recover","path":"/fixture/game","dismissReview":"4:5:6"}),None);
+    assert_eq!(ui.get_dialog_confirm(),"Remove from Downloads");
+    c.apply_snapshot(&ui,&json!({"settings":{"firstRunCompleted":true},"downloads":[{"id":"recover","title":"Interrupted fixture","destination":"/fixture/game","status":"running","kind":"install","canCancel":true}]}));
+    c.intent(&ui,&wire,"fixture",ready,"dialog-confirm","","");
+    assert!(frames.try_recv().is_err(),"A stale Remove action must never cancel a newly running transfer");
+    assert!(c.dialog.is_none());
 }
 
 #[test]
@@ -3473,7 +3507,7 @@ fn compiled_cancel_dialog_clicks_checkbox_and_delete_in_place() {
     assert!(frames.try_recv().is_err());
     let id=request["id"].as_str().unwrap();wire.complete_request(id);
     ctrl.borrow_mut().response(&ui,&wire,id,false,&Value::Null,Some(&json!({"message":"Fixture rejection"})));draw();
-    assert!(!ui.get_dialog_busy());assert!(!ui.get_dialog_delete_checked());assert!(ui.get_dialog_detail().contains("Fixture rejection"));
+    assert!(!ui.get_dialog_busy());assert!(!ui.get_dialog_delete_checked());assert!(!ui.get_dialog_show_danger());assert!(ui.get_dialog_detail().contains("Fixture rejection"));
 }
 
 #[test]

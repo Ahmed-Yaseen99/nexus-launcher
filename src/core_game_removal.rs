@@ -23,6 +23,7 @@ pub(crate) const DELETE: &str = "delete-game-files";
 const LOCK: &str = ".nexus-streaming.lock";
 const LIMIT: u64 = 200_000;
 const MAX_BYTES: u64 = 4 * 1024_u64.pow(4);
+const PROTECTED_FOLDER:&str="The folder contains saved data or personal files; only library removal is available";
 
 fn absolute(value: &Value) -> Option<&Path> {
     value
@@ -102,7 +103,7 @@ impl Scan {
             let info = fs::symlink_metadata(beneath(dir).join(&name))?;
             if self.protect_user_data {
                 let label=name.to_str().filter(|s|!s.chars().any(char::is_control)).ok_or_else(||invalid("The folder contains an unsafe name"))?;
-                if protected_name(label) {return Err(invalid("The folder contains saved data or personal files; only library removal is available"));}
+                if protected_name(label) {return Err(invalid(PROTECTED_FOLDER));}
                 if info.is_file() {
                     let fd=OpenOptions::new().read(true).custom_flags(nix::libc::O_NOFOLLOW|nix::libc::O_NONBLOCK).open(beneath(dir).join(&name))?;
                     if mount_id(&fd)?!=self.mount || Stamp::of(&fd.metadata()?)!=Stamp::of(&info) {
@@ -470,7 +471,40 @@ impl FolderReview {
     }
 }
 pub(crate) const DOWNLOAD_OPTIONS:&str="download-cancel-options";
-pub(crate) fn download_review(profile:&Path,id:&str)->io::Result<(PathBuf,File,String)> {
+pub(crate) const DOWNLOAD_PROTECTED:&str="This folder may contain saves or personal files. The files will be kept.";
+pub(crate) fn download_options(profile:&Path,id:&str,path:&str,dismiss:bool,delete:bool)->Value {
+    let mut options=json!({"id":id,"path":path});
+    if dismiss {
+        if let Ok(stamp)=crate::core_queue_history::interrupted_review(profile,id) {options["dismissReview"]=stamp.into();}
+    }
+    if delete {
+        match download_delete_options(profile,id) {
+            Ok((folder,stamp)) if folder==Path::new(path)=>options["review"]=stamp.into(),
+            Ok(_)=>options["deleteBlocked"]="The download folder changed. Reopen the confirmation.".into(),
+            Err(error)=>options["deleteBlocked"]=error.to_string().into(),
+        }
+    }else{
+        options["deleteBlocked"]="Finish the active operation before deleting this download.".into();
+    }
+    options
+}
+pub(crate) fn download_delete_options(profile:&Path,id:&str)->io::Result<(PathBuf,String)> {
+    let (review,receipt)=review_download_folder(profile,id)?;
+    let token=format!("{receipt}:{}",review.token);
+    Ok((review.path,token))
+}
+fn review_download_folder(profile:&Path,id:&str)->io::Result<(FolderReview,String)> {
+    let owner=fs::metadata("/proc/self")?.uid();
+    let (path,folder,stamp)=download_target(profile,id)?;
+    // The receipt alone proves which directory belongs to the transfer,
+    // not that its current contents can be erased. Use the same inventory
+    // guard as the final operation before offering the destructive action.
+    let preview=reviewed_folder(path,folder,owner).map_err(|error|{
+        if error.to_string()==PROTECTED_FOLDER {invalid(DOWNLOAD_PROTECTED)}else{error}
+    })?;
+    Ok((preview,stamp))
+}
+fn download_target(profile:&Path,id:&str)->io::Result<(PathBuf,File,String)> {
     let owner=fs::metadata("/proc/self")?.uid();
     let lease=profile_directory(profile,owner)?;
     let (path,folder,stamp)=crate::core_install_state::discard_target(&lease,owner,id)?;
@@ -486,9 +520,10 @@ pub(crate) fn delete_download(profile:&Path,id:&str,expected:&str)->io::Result<(
     let owner=fs::metadata("/proc/self")?.uid();
     let lease=profile_directory(profile,owner)?;
     lease.try_lock().map_err(|_|invalid("The download or another profile operation is still active"))?;
-    let (path,folder,stamp)=download_review(profile,id)?;
-    if stamp!=expected {return Err(invalid("The incomplete installation changed"));}
-    reviewed_folder(path,folder,owner)?.delete()?;
+    let (folder,stamp)=review_download_folder(profile,id)?;
+    let token=format!("{stamp}:{}",folder.token);
+    if token!=expected {return Err(invalid("The incomplete installation changed. Review it again before deleting."));}
+    folder.delete()?;
     crate::core_install_state::mark_discarded(&lease,owner,id,&stamp)
 }
 
@@ -673,21 +708,27 @@ mod tests {
 
     #[test]
     fn cancelled_standalone_download_deletes_only_its_owned_partial_folder() {
+        use std::os::unix::fs::DirBuilderExt;
         let dir=tempfile::tempdir_in(crate::core::profiles_root()).unwrap();
         let profile=dir.path().join("service");let path=profile.join("Games/new-install");
-        fs::create_dir_all(&path).unwrap();let fd=crate::core::directory(&profile).unwrap();let uid=fd.metadata().unwrap().uid();
+        fs::DirBuilder::new().mode(0o700).recursive(true).create(&path).unwrap();let fd=crate::core::directory(&profile).unwrap();let uid=fd.metadata().unwrap().uid();
         let receipt=crate::core_install_state::Receipt::begin(&fd,uid,"new-install","AAA000000001","AAA000000001",
             "12345678-1234-abcd-9876-123456789abc","CZ","Fixture").unwrap();drop(receipt);
         let other=profile.join("Games/other-install");fs::create_dir(&other).unwrap();fs::write(other.join("other.bin"),b"untouched").unwrap();
         fs::write(path.join("partial.bin"),b"inert incomplete bytes").unwrap();
-        let (got,_,review)=download_review(&profile,"new-install").unwrap();assert_eq!(path,got);
+        let (got,review)=download_delete_options(&profile,"new-install").unwrap();assert_eq!(path,got);
         assert!(delete_download(&profile,"new-install","stale").is_err());
+        fs::write(path.join("added.bin"),b"unreviewed late file").unwrap();
+        assert!(delete_download(&profile,"new-install",&review).is_err());
+        assert_eq!(fs::read(path.join("added.bin")).unwrap(),b"unreviewed late file");
         fs::write(path.join("saved.sav"),b"protected").unwrap();
+        assert_eq!(download_delete_options(&profile,"new-install").unwrap_err().to_string(),DOWNLOAD_PROTECTED);
         assert!(delete_download(&profile,"new-install",&review).is_err());
         assert_eq!(fs::read(path.join("saved.sav")).unwrap(),b"protected");
         let from=path.join("saved.sav");let to=dir.path().join("safe.sav");
         assert_eq!(from.canonicalize().unwrap(),from);assert_eq!(to.parent().unwrap(),dir.path());
         fs::rename(from,to).unwrap();
+        let (_,review)=download_delete_options(&profile,"new-install").unwrap();
         delete_download(&profile,"new-install",&review).unwrap();
         assert!(!path.exists());assert_eq!(fs::read(other.join("other.bin")).unwrap(),b"untouched");
         assert!(crate::core::snapshot(&profile).unwrap()["downloads"].as_array().unwrap().is_empty());

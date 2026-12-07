@@ -295,7 +295,7 @@ fn snapshot_view(profile: &Path, include_hidden: bool) -> io::Result<Value> {
         downloads.extend(crate::core_install_queue::installed_update::projection(dir, owner)?);
         for row in crate::core_import_content::projection(profile,dir,&games)?{if downloads.iter().any(|old|old["id"]==row["id"]){return Err(invalid("Duplicate content task identity"));}downloads.push(row);}
     }
-    crate::core_queue_history::filter(directory.as_ref(),owner,&mut downloads);
+    crate::core_queue_history::filter(directory.as_ref(),owner,&mut downloads,include_hidden);
     for game in &mut games{crate::core_game_settings::project(game,&state);}
     let needs_managed_default=games.is_empty() || games.iter().any(crate::core_runtime::requires_managed_import);
     if !include_hidden { crate::core_game_visibility::filter(directory.as_ref(), owner, &mut games); }
@@ -494,7 +494,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut auto_game_updates=crate::core_auto_game_updates::Attempts::default();
     let mut update_preview=crate::core_game_update_plan::Service::default();
     let mut catalog_jobs=ReadJobs(Vec::new());
-    let mut removal_preview: Option<(String, std::thread::JoinHandle<io::Result<Value>>)> = None;
+    let mut removal_preview: Option<(String, bool, std::thread::JoinHandle<io::Result<Value>>)> = None;
     let mut offline_check:Option<crate::core_offline_status::Check>=None;
     let mut offline_confirmation=crate::core_offline_status::Confirmation::default();
     let mut offline_accounts=crate::core_offline_lifecycle::AccountChanges::default();
@@ -1002,16 +1002,29 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 Err(error)=>send(json!({"v":wire::VERSION,"kind":"response","id":reply.id,"ok":false,"error":{"code":if reply.sent && reply.relationship {"XBOX_RELATIONSHIP_UNCONFIRMED"} else if reply.sent{"MESSAGE_DELIVERY_UNCONFIRMED"}else{"XBOX_SOCIAL_UNAVAILABLE"},"message":error.to_string(),"retryable":!reply.sent}}))?,
             }}
         }
-        if removal_preview.as_ref().is_some_and(|(_,job)|job.is_finished()) {
-            let (id,job)=removal_preview.take().unwrap();
+        if removal_preview.as_ref().is_some_and(|(_,_,job)|job.is_finished()) {
+            let (id,download,job)=removal_preview.take().unwrap();
             let outcome=job.join().unwrap_or_else(|_|Err(invalid("The installation review failed")));
             match outcome {
-                Ok(result) if data["games"].as_array().into_iter().flatten().any(|row|row["id"]==result["id"] && row["path"]==result["path"])=>
+                Ok(mut result) if download && data["downloads"].as_array().into_iter().flatten().any(|row|row["id"]==result["id"] && row["destination"]==result["path"] && row["kind"]=="install" && row["gameId"].is_null()
+                    && matches!(row["status"].as_str(),Some("running"|"queued"|"paused")))=>{
+                    let blocked=play.is_some()||launching.is_some()||cancel_download.is_some()||login.is_some()||vc.is_some()||components.applying()||runtime_import.busy();
+                    if blocked||install.is_some()
+                        ||!data["downloads"].as_array().into_iter().flatten().any(|row|row["id"]==result["id"]&&crate::core_queue_history::interrupted_base(row)) {
+                        result["dismissReview"]=Value::Null;
+                    }
+                    if blocked||install.as_ref().is_some_and(|active|result["id"].as_str().is_none_or(|task|!active.owns(task))) {
+                        result["review"]=Value::Null;
+                        result["deleteBlocked"]="Finish the active operation before deleting this download.".into();
+                    }
+                    send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":true,"result":result}))?;
+                },
+                Ok(result) if !download && data["games"].as_array().into_iter().flatten().any(|row|row["id"]==result["id"] && row["path"]==result["path"])=>
                     send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":true,"result":result}))?,
                 outcome=>{
                     let message=outcome.err().filter(|e|e.kind()==io::ErrorKind::InvalidData).map(|e|e.to_string())
                         .unwrap_or_else(||"The saved installation could not be reviewed or has changed.".into());
-                    send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"GAME_REMOVAL_PREVIEW_UNAVAILABLE","message":message,"retryable":true}}))?;
+                    send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":if download{"DOWNLOAD_REVIEW_UNAVAILABLE"}else{"GAME_REMOVAL_PREVIEW_UNAVAILABLE"},"message":message,"retryable":true}}))?;
                 }
             }
         }
@@ -1752,7 +1765,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 let (profile,game)=(profile.to_owned(),game.to_owned());
                 let worker=std::thread::Builder::new().name("nexus-removal-preview".into())
                     .spawn(move||game_removal::preview(&profile,&game))?;
-                removal_preview=Some((id.to_owned(),worker));
+                removal_preview=Some((id.to_owned(),false,worker));
                 Ok(())
             })();
             if let Err(error)=outcome {
@@ -2141,10 +2154,47 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
         }
         if method==Some(game_removal::DOWNLOAD_OPTIONS) {
             let task=args.filter(|a|main_request&&a.len()==1).and_then(|a|a[0].as_str());
-            let result=task.filter(|task|data["downloads"].as_array().into_iter().flatten().any(|row|row["id"]==*task && row["kind"]=="install" && row["gameId"].is_null()
-                && matches!(row["status"].as_str(),Some("running"|"queued"|"paused"))))
-                .and_then(|task|game_removal::download_review(profile,task).ok().map(|(path,_,stamp)|json!({"id":task,"path":path,"review":stamp})));
-            send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":true,"result":result}))?;continue;
+            let scope=task.and_then(|task|{
+                let row=data["downloads"].as_array()?.iter().find(|row|row["id"]==task && row["kind"]=="install" && row["gameId"].is_null()
+                    && matches!(row["status"].as_str(),Some("running"|"queued"|"paused")))?;
+                let path=row["destination"].as_str()?;
+                let blocked=play.is_some()||launching.is_some()||install.as_ref().is_some_and(|active|!active.owns(task))||cancel_download.is_some()
+                    ||vc.is_some()||components.applying()||runtime_import.busy();
+                Some((task.to_owned(),path.to_owned(),!blocked&&install.is_none()&&crate::core_queue_history::interrupted_base(row),!blocked))
+            });
+            if let Some((task,path,dismiss,delete))=scope.filter(|_|removal_preview.is_none()) {
+                let profile=profile.to_owned();
+                match std::thread::Builder::new().name("nexus-download-review".into()).spawn(move||Ok(game_removal::download_options(&profile,&task,&path,dismiss,delete))) {
+                    Ok(worker)=>{removal_preview=Some((id.to_owned(),true,worker));continue;},
+                    Err(_)=>(),
+                }
+            }
+            send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"DOWNLOAD_REVIEW_UNAVAILABLE","message":"The download folder could not be reviewed. Try again shortly.","retryable":true}}))?;continue;
+        }
+        if method==Some("cancel-download") && args.is_some_and(|a|a.get(1).and_then(Value::as_str)==Some("dismiss-checkpoint")) {
+            let result=(||->io::Result<&str>{
+                let [task,_,path,review]=args.filter(|_|main_request).map(Vec::as_slice).ok_or_else(||invalid("Invalid download dismissal"))? else{return Err(invalid("Invalid download dismissal"));};
+                let (Some(task),Some(path),Some(review))=(task.as_str(),path.as_str(),review.as_str())else{return Err(invalid("Invalid download dismissal"));};
+                if install.is_some()||cancel_download.is_some()||launching.is_some()||play.is_some()||vc.is_some()||components.applying()||runtime_import.busy() {
+                    return Err(invalid("Finish the active operation before removing this download entry"));
+                }
+                if !data["downloads"].as_array().into_iter().flatten().any(|row|row["id"]==task&&row["destination"]==path&&crate::core_queue_history::interrupted_base(row)) {
+                    return Err(invalid("The interrupted download is no longer available"));
+                }
+                crate::core_queue_history::dismiss_interrupted(profile,task,path,review)?;
+                Ok(task)
+            })();
+            match result {
+                Ok(task)=>{
+                    let rows=data["downloads"].as_array_mut().ok_or_else(||invalid("Invalid install queue"))?;
+                    rows.retain(|row|row["id"]!=task);
+                    waiting.project(rows);
+                    seq+=1;send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;
+                    send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":true,"result":{"removedFromDownloads":true,"keptFiles":true}}))?;
+                }
+                Err(error)=>send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"DOWNLOAD_DISMISS_UNAVAILABLE","message":error.to_string(),"retryable":true}}))?,
+            }
+            continue;
         }
         if method==Some("cancel-download") && args.is_some_and(|a|a.get(1)==Some(&json!("delete-files"))) {
             let outcome=(||->io::Result<Option<(String,std::sync::mpsc::Receiver<bool>,Option<(String,String)>)>>{
@@ -2156,7 +2206,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let row=data["downloads"].as_array().into_iter().flatten().find(|row|row["id"]==task&&row["kind"]=="install"&&row["gameId"].is_null()
                     && matches!(row["status"].as_str(),Some("running"|"queued"|"paused"))).ok_or_else(||invalid("This is not an incomplete standalone download"))?;
-                let (path,_,stamp)=game_removal::download_review(profile,task)?;
+                let (path,stamp)=game_removal::download_delete_options(profile,task)?;
                 if stamp!=review || row["destination"].as_str().map(Path::new)!=Some(path.as_path()) {return Err(invalid("The download folder changed. Reopen the confirmation."));}
                 if let Some(active)=install.as_ref() {
                     if !active.owns(task){return Err(invalid("Wait for the current transfer to finish"));}
