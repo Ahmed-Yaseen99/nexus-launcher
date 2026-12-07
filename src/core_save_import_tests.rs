@@ -231,6 +231,129 @@ fn managed_fixture(root: &Path) -> PathBuf {
 
 #[test]
 #[cfg(target_arch = "x86_64")]
+fn renumbered_v1_pending_copy_keeps_its_receipt_and_requires_the_original_inventory() {
+    let fx = Fixture::new(&["Renumbered Game"]);
+    let plan = fx.plan();
+    let row = &plan.rows[0];
+    let id = row.game["id"].as_str().unwrap();
+    let cancel = AtomicBool::new(false);
+    let uid = owner().unwrap();
+    fx.run(&plan, &cancel).unwrap();
+
+    let slot = fx.locations.dest.join("compatdata").join(&row.name);
+    let draft = slot.join(PENDING);
+    let live = slot.join("pfx");
+    let compat = directory(&slot).unwrap();
+    compat.try_lock().unwrap();
+    let (dir, mut receipt, pin) = read_pending(&compat, id, uid).unwrap().unwrap();
+    assert!(receipt.links.is_empty());
+    let mut nodes = BTreeMap::new();
+    inventory(
+        &dir,
+        Path::new(""),
+        &mut nodes,
+        uid,
+        pin.device,
+        0,
+        &cancel,
+        InventoryRole::PendingCopy,
+    )
+    .unwrap();
+
+    // Generate the fixture with the old v1 encoding, as if all its nodes
+    // originally returned the previous mount's device from lstat.
+    let legacy_v1 = |device| {
+        let mut digest = Sha256::new();
+        for (path, mut node) in nodes.clone() {
+            digest.update(path.as_os_str().as_bytes());
+            digest.update([0]);
+            match &mut node {
+                Node::Dir(Stamp(_, ino, _, mode, ..)) => {
+                    digest.update(format!("dir:{device}:{ino}:{mode}"));
+                }
+                Node::File(stamp) | Node::Link(stamp, _) => {
+                    stamp.0 = device;
+                    digest.update(format!("{node:?}"));
+                }
+                Node::Generated(_) => {
+                    unreachable!("pending copies never inventory generated source nodes")
+                }
+            }
+            digest.update([0]);
+        }
+        <[u8; 32]>::from(digest.finalize())
+    };
+    assert_eq!(receipt.inventory, legacy_v1(pin.device));
+    receipt.device = pin.device.wrapping_add(1);
+    receipt.inventory = legacy_v1(receipt.device);
+    let receipt_path = slot.join(PENDING_RECEIPT);
+    let receipt_bytes = serde_json::to_vec(&receipt).unwrap();
+    fs::write(&receipt_path, &receipt_bytes).unwrap();
+
+    let verified = pending_prefix(&compat, id, uid).unwrap().unwrap();
+    assert_eq!(verified.metadata().unwrap().ino(), pin.inode);
+    let stored = fx.read();
+    let mut game = stored["games"][0].clone();
+    crate::core_game_settings::project(&mut game, &stored);
+    let runtime = fx.locations.dest.join("runtimes");
+    managed_fixture(&runtime);
+    let context = crate::core_runtime::capture(&runtime, Some(&fx.locations.dest), &game).unwrap();
+
+    let held = slot.join("original-pending");
+    fs::rename(&draft, &held).unwrap();
+    let replacement = child(&compat, OsStr::new(PENDING), uid, true).unwrap();
+    assert_ne!(replacement.metadata().unwrap().ino(), pin.inode);
+    assert!(pending_prefix(&compat, id, uid).is_err());
+    assert!(activate_pending(&compat, &context, &cancel).is_err());
+    assert!(!live.exists());
+    fs::remove_dir(&draft).unwrap();
+    fs::rename(&held, &draft).unwrap();
+
+    // Extra non-deferred nodes are changes, not evidence of renumbering.
+    let added = draft.join("unexpected.sav");
+    OpenOptions::new().create_new(true).write(true).mode(0o600).open(&added)
+        .unwrap().write_all(b"Unexpected copy entry").unwrap();
+    let refusal = pending_denied().to_string();
+    assert_eq!(pending_prefix(&compat, id, uid).unwrap_err().to_string(), refusal);
+    assert_eq!(activate_pending(&compat, &context, &cancel).unwrap_err().to_string(), refusal);
+    assert!(!live.exists());
+    assert!(!slot.join("tracked_files").exists());
+    fs::remove_file(added).unwrap();
+
+    let save = fs::read(fx.old_prefix(0).join(SLOT)).unwrap();
+    let copied_save = fs::metadata(draft.join(SLOT)).unwrap();
+    activate_pending(&compat, &context, &cancel).unwrap();
+    assert!(!draft.exists());
+    assert_eq!(fs::metadata(&live).unwrap().ino(), pin.inode);
+    assert_eq!(fs::metadata(live.join(SLOT)).unwrap().ino(), copied_save.ino());
+    assert_eq!(fs::read(live.join(SLOT)).unwrap(), save);
+    assert_eq!(fs::read(fx.old_prefix(0).join(SLOT)).unwrap(), save);
+    assert_eq!(fs::read(receipt_path).unwrap(), receipt_bytes);
+}
+
+#[test]
+#[ignore = "requires an explicitly selected pending prefix on a read-only mount"]
+fn pending_prefix_read_only_probe() {
+    let compat = std::env::var_os("NEXUS_PENDING_PREFIX_COMPAT")
+        .expect("set the exact compatibility slot for this read-only probe");
+    let id = std::env::var("NEXUS_PENDING_PREFIX_GAME")
+        .expect("set the exact game ID for this read-only probe");
+    let uid = owner().expect("could not determine the current owner");
+    let dir = open(Path::new(&compat), Some(uid)).expect("could not open the slot read-only");
+    let (_, receipt, pin) = read_pending(&dir, &id, uid)
+        .expect("could not read the pending receipt")
+        .expect("no staged prefix was found");
+    assert!(receipt.device != pin.device, "probe requires a renumbered mount");
+    assert!(
+        pending_prefix(&dir, &id, uid)
+            .expect("pending prefix verification did not pass")
+            .is_some(),
+        "no staged prefix was found"
+    );
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
 fn appimage_copies_without_any_runtime_and_activates_only_its_verified_pending_prefix() {
     let fx = Fixture::new(&["Existing Game"]);
     let old_runtime = fx.old.join("runtimes");

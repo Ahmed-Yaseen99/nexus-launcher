@@ -1107,7 +1107,37 @@ fn pending_denied() -> io::Error {
     )
 }
 
-fn read_pending(compat: &File, id: &str, uid: u32) -> io::Result<Option<(File, Pending)>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PendingPin {
+    device: u64,
+    inode: u64,
+    mount: u64,
+}
+
+fn pending_pin(dir: &File, uid: u32) -> io::Result<PendingPin> {
+    let m = dir.metadata()?;
+    if !m.is_dir() || m.uid() != uid || m.mode() & 0o077 != 0 {
+        return Err(pending_denied());
+    }
+    Ok(PendingPin {
+        device: m.dev(),
+        inode: m.ino(),
+        mount: crate::core_install_state::evidence::mount_id(dir)?,
+    })
+}
+
+fn verify_pending_name(compat: &File, dir: &File, pin: PendingPin, uid: u32) -> io::Result<()> {
+    let current = child(compat, OsStr::new(PENDING), uid, false)?;
+    if pending_pin(dir, uid)? != pin
+        || pending_pin(&current, uid)? != pin
+        || entry_exists(&beneath(compat).join("pfx"))?
+    {
+        return Err(pending_denied());
+    }
+    Ok(())
+}
+
+fn read_pending(compat: &File, id: &str, uid: u32) -> io::Result<Option<(File, Pending, PendingPin)>> {
     let dir = match child(compat, OsStr::new(PENDING), uid, false) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -1116,40 +1146,61 @@ fn read_pending(compat: &File, id: &str, uid: u32) -> io::Result<Option<(File, P
     if entry_exists(&beneath(compat).join("pfx"))? {
         return Err(pending_denied());
     }
-    let file = regular(&beneath(compat).join(PENDING_RECEIPT)).map_err(|_| pending_denied())?;
+    let pin = pending_pin(&dir, uid)?;
+    if pin.device != compat.metadata()?.dev()
+        || pin.mount != crate::core_install_state::evidence::mount_id(compat)?
+    {
+        return Err(pending_denied());
+    }
+    let receipt_path = beneath(compat).join(PENDING_RECEIPT);
+    let file = regular(&receipt_path).map_err(|_| pending_denied())?;
     let m = file.metadata()?;
     if !m.is_file()
         || m.uid() != uid
         || m.mode() & 0o077 != 0
         || m.nlink() != 1
         || m.len() > PENDING_LIMIT
+        || m.dev() != pin.device
+        || crate::core_install_state::evidence::mount_id(&file)? != pin.mount
     {
         return Err(pending_denied());
     }
     let mut bytes = Vec::new();
-    file.take(PENDING_LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > PENDING_LIMIT {
+    (&file).take(PENDING_LIMIT + 1).read_to_end(&mut bytes)?;
+    let current = regular(&receipt_path).map_err(|_| pending_denied())?;
+    if bytes.len() as u64 > PENDING_LIMIT
+        || Stamp::new(&file.metadata()?) != Stamp::new(&m)
+        || Stamp::new(&current.metadata()?) != Stamp::new(&m)
+        || crate::core_install_state::evidence::mount_id(&current)? != pin.mount
+    {
         return Err(pending_denied());
     }
     let receipt: Pending = serde_json::from_slice(&bytes).map_err(|_| pending_denied())?;
-    let m = dir.metadata()?;
     if receipt.version != 1
         || receipt.game != id
-        || receipt.device != m.dev()
-        || receipt.inode != m.ino()
-        || m.mode() & 0o077 != 0
+        || receipt.inode != pin.inode
         || !absolute(&receipt.old_runtime)
         || receipt.links.len() > MAX_FILES
     {
         return Err(pending_denied());
     }
-    Ok(Some((dir, receipt)))
+    verify_pending_name(compat, &dir, pin, uid)?;
+    Ok(Some((dir, receipt, pin)))
 }
 
 /// Read-only readiness: a pending registry may be inspected, but only the
 /// activation worker can turn the private tree into the ordinary `pfx` path.
 pub(crate) fn pending_prefix(compat: &File, id: &str, uid: u32) -> io::Result<Option<File>> {
-    Ok(read_pending(compat, id, uid)?.map(|(dir, _)| dir))
+    let Some((dir, receipt, pin)) = read_pending(compat, id, uid)? else {
+        return Ok(None);
+    };
+    // On a renumbered mount, do not expose even a read-only prefix without
+    // proving the full original inventory. Proton preparation repeats the
+    // proof under its exclusive lease before changing any deferred link.
+    if receipt.device != pin.device {
+        verify_pending_inventory(compat, &dir, &receipt, pin, uid, &AtomicBool::new(false))?;
+    }
+    Ok(Some(dir))
 }
 
 fn known_generated(target: &Path, suffix: &Path, former: &Path) -> bool {
@@ -1170,6 +1221,7 @@ fn pending_inventory(
     links: &BTreeMap<PathBuf, PathBuf>,
     former: &Path,
     uid: u32,
+    receipt_device: u64,
     cancel: &AtomicBool,
 ) -> io::Result<[u8; 32]> {
     let mut nodes = BTreeMap::new();
@@ -1198,9 +1250,17 @@ fn pending_inventory(
         }
     }
     let mut digest = Sha256::new();
-    for (path, node) in nodes {
+    for (path, mut node) in nodes {
         digest.update(path.as_os_str().as_bytes());
         digest.update([0]);
+        // The walk above enforces the actual mount's current device. Replay
+        // the v1 digest with its historical device as a serialization input
+        // only; all inode, timestamp, mode and link checks remain intact.
+        match &mut node {
+            Node::Dir(stamp) | Node::File(stamp) | Node::Link(stamp, _) | Node::Generated(stamp) => {
+                stamp.0 = receipt_device;
+            }
+        }
         // Creating the deferred links updates the parent dir timestamps.
         // Pin the actual directory and permissions, not those timestamps.
         match node {
@@ -1212,6 +1272,28 @@ fn pending_inventory(
         digest.update([0]);
     }
     Ok(digest.finalize().into())
+}
+
+fn verify_pending_inventory(
+    compat: &File,
+    dir: &File,
+    receipt: &Pending,
+    pin: PendingPin,
+    uid: u32,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    if pending_inventory(
+        dir,
+        &receipt.links,
+        &receipt.old_runtime,
+        uid,
+        receipt.device,
+        cancel,
+    )? != receipt.inventory
+    {
+        return Err(pending_denied());
+    }
+    verify_pending_name(compat, dir, pin, uid)
 }
 
 fn write_pending(
@@ -1232,7 +1314,7 @@ fn write_pending(
         game: id.to_owned(),
         device: info.dev(),
         inode: info.ino(),
-        inventory: pending_inventory(dir, &links, &former, uid, cancel)?,
+        inventory: pending_inventory(dir, &links, &former, uid, info.dev(), cancel)?,
         old_runtime: former,
         links,
     };
@@ -1381,7 +1463,7 @@ pub(crate) fn activate_pending(
         return Ok(());
     }
     let uid = owner()?;
-    let Some((dir, receipt)) = read_pending(compat, &context.game_id, uid)? else {
+    let Some((dir, receipt, pin)) = read_pending(compat, &context.game_id, uid)? else {
         return Ok(());
     };
     cancelled(cancel)?;
@@ -1397,11 +1479,7 @@ pub(crate) fn activate_pending(
     if schema.is_some() && schema != context.runtime.prefix_schema {
         return Err(invalid("The new runtime is not compatible with these copied saves. The copy and originals were kept."));
     }
-    if pending_inventory(&dir, &receipt.links, &receipt.old_runtime, uid, cancel)?
-        != receipt.inventory
-    {
-        return Err(pending_denied());
-    }
+    verify_pending_inventory(compat, &dir, &receipt, pin, uid, cancel)?;
     let manifest = context.runtime.captured_manifest()?;
     // Validate every target before changing the private tree. Re-running may
     // remap or retire half-published links after changing runtime families.
@@ -1415,6 +1493,7 @@ pub(crate) fn activate_pending(
             suffix,
         )?);
     }
+    verify_pending_name(compat, &dir, pin, uid)?;
     for ((path, suffix), wanted) in receipt.links.iter().zip(targets) {
         cancelled(cancel)?;
         let parent = descend(
@@ -1445,15 +1524,7 @@ pub(crate) fn activate_pending(
         }
         parent.sync_all()?;
     }
-    if pending_inventory(&dir, &receipt.links, &receipt.old_runtime, uid, cancel)?
-        != receipt.inventory
-    {
-        return Err(pending_denied());
-    }
-    let current = child(compat, OsStr::new(PENDING), uid, false)?.metadata()?;
-    if (current.dev(), current.ino()) != (receipt.device, receipt.inode) {
-        return Err(pending_denied());
-    }
+    verify_pending_inventory(compat, &dir, &receipt, pin, uid, cancel)?;
     cancelled(cancel)?;
     // A copied real prefix retains creation_sync_guard, so Proton skips initial
     // copy_pfx (which normally creates tracked_files) and goes straight into
@@ -1485,6 +1556,7 @@ pub(crate) fn activate_pending(
         Err(e) => return Err(e),
     }
     cancelled(cancel)?;
+    verify_pending_name(compat, &dir, pin, uid)?;
     no_replace(compat, OsStr::new(PENDING), "pfx")?;
     compat.sync_all()
 }
