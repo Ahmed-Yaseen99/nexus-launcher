@@ -206,21 +206,44 @@ fn reveal(params: &Value) -> Result<Value, Value> {
 /// Spawns the fixed system opener directly (no shell). Reports the actual
 /// exit status of the opener, so a missing/failing opener is visible.
 fn run_opener(target: &str) -> Result<Value, Value> {
-    // The launcher's own environment: a task-owned HOME/XDG and an explicit PATH
-    // without the inherited one, matching the companion spawn policy.
-    let home = std::env::var("HOME").unwrap_or_default();
-    let mut command = std::process::Command::new("/usr/bin/xdg-open");
-    command.arg(target).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home);
-    for key in ["XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY"] {
-        if let Ok(value) = std::env::var(key) {
-            command.env(key, value);
-        }
-    }
-    match command.status() {
+    match opener_command(target, |key| std::env::var(key).ok()).status() {
         Ok(status) if status.success() => Ok(serde_json::json!({ "opened": true })),
         Ok(status) => Err(error("OPEN_FAILED", &format!("The system opener exited with status {}.", status.code().unwrap_or(-1)))),
         Err(_) => Err(error("OPEN_UNAVAILABLE", "The system opener (xdg-open) is not available on this system.")),
     }
+}
+
+fn opener_command(target: &str, mut desktop_env: impl FnMut(&str) -> Option<String>) -> std::process::Command {
+    let mut command = std::process::Command::new("/usr/bin/xdg-open");
+    command.arg(target).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", desktop_env("HOME").unwrap_or_default());
+    // Keep application discovery (including exported Snap launchers), desktop
+    // handler selection and session portals without inheriting the full environment.
+    for key in ["XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY",
+        "XDG_DATA_DIRS", "XDG_CURRENT_DESKTOP", "DBUS_SESSION_BUS_ADDRESS"] {
+        if let Some(value) = desktop_env(key) { command.env(key, value); }
+    }
+    command
+}
+
+#[cfg(test)]
+#[test]
+fn system_opener_keeps_desktop_handler_context_and_fixed_path() {
+    let target="https://apps.microsoft.com/detail/fixture";
+    let input=std::collections::BTreeMap::from([
+        ("HOME","/fixture/home"),("XDG_DATA_DIRS","/var/lib/snapd/desktop:/usr/share"),
+        ("XDG_CURRENT_DESKTOP","ubuntu:GNOME"),("DBUS_SESSION_BUS_ADDRESS","unix:path=/run/user/1000/bus"),
+        ("WAYLAND_DISPLAY","wayland-0"),("XDG_RUNTIME_DIR","/run/user/1000"),
+        ("PATH","/fixture/bin"),("BROWSER","/fixture/browser"),("LD_PRELOAD","/fixture/library.so"),
+    ]);
+    let command=opener_command(target,|key|input.get(key).map(|value|(*value).to_owned()));
+    assert_eq!(command.get_program(),"/usr/bin/xdg-open");
+    assert_eq!(command.get_args().collect::<Vec<_>>(),[std::ffi::OsStr::new(target)]);
+    let env=command.get_envs().map(|(key,value)|(key.to_str().unwrap(),value.unwrap().to_str().unwrap())).collect::<std::collections::BTreeMap<_,_>>();
+    assert_eq!(env,std::collections::BTreeMap::from([
+        ("PATH","/usr/bin:/bin"),("HOME","/fixture/home"),("XDG_DATA_DIRS","/var/lib/snapd/desktop:/usr/share"),
+        ("XDG_CURRENT_DESKTOP","ubuntu:GNOME"),("DBUS_SESSION_BUS_ADDRESS","unix:path=/run/user/1000/bus"),
+        ("WAYLAND_DISPLAY","wayland-0"),("XDG_RUNTIME_DIR","/run/user/1000"),
+    ]));
 }
 
 thread_local! {
