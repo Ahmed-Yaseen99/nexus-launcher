@@ -3539,7 +3539,9 @@ fn library_install_pointer_and_pad_work_through_both_steps_and_pending_plan() {
     {
         let mut c=ctrl.borrow_mut();
         c.implemented.extend(["account-library","install-plan","start-install"].map(str::to_owned));
-        c.apply_snapshot(&ui,&json!({"settings":{"firstRunCompleted":true,"market":"US"},"auth":{"stored":true,"username":"fixture"},"credentialStore":{"provider":"portable"}}));
+        let mut active=json!({"settings":{"firstRunCompleted":true,"market":"US"},"auth":{"stored":true,"username":"fixture"},"credentialStore":{"provider":"portable"}});
+        active[crate::core_game_content::INSTALL_ACTIVE]=true.into();
+        c.apply_snapshot(&ui,&active);
         c.navigate_live(&ui,&wire,"library");
     }
     let first=take(); assert_eq!(first["method"],"account-library");
@@ -3599,6 +3601,8 @@ fn library_install_pointer_and_pad_work_through_both_steps_and_pending_plan() {
     press(PadAction::Accept,11901);frame();
     assert_eq!(ui.get_install_location_name(),"HDD_DATA");
     assert!(ui.get_dialog_show_confirm());
+    assert_eq!(ui.get_dialog_confirm(),"Add to queue");
+    assert!(ui.get_install_content_summary().contains("Waits in the download queue."));
     assert!(frames.try_recv().is_err(),"Opening the preview is not consent to download");
     for i in 0..crate::wire::MAX_INFLIGHT { assert!(wire.complete_request(&format!("art-{i}"))); }
     // Explicit pointer activation of the final button checks the selected

@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::core::{beneath, invalid};
-use crate::core_account::{cli, read_bounded};
+use crate::core_account::{cli, read_bounded_until_cancelled};
 use crate::core_entitlements::{market_code, product_id};
 
 const LIMIT: usize = 256_000;
@@ -99,13 +99,19 @@ pub(crate) fn resolve(root: &str, market: &str) -> io::Result<Value> {
 }
 
 pub(crate) fn resolve_pinned(root: &str, market: &str, binary: &std::fs::File) -> io::Result<Value> {
+    resolve_pinned_until_cancelled(root, market, binary, || false)
+}
+
+pub(crate) fn resolve_pinned_until_cancelled(
+    root: &str, market: &str, binary: &std::fs::File, cancelled: impl Fn() -> bool,
+) -> io::Result<Value> {
     if !product_id(root) || !market_code(market) { return Err(bad_plan()); }
     // Public preflight precedes provider selection in the pinned CLI. Don't
     // even supply a profile path, account selector, ambient HOME or keyring.
     let mut command = Command::new(beneath(&binary));
     command.env_clear().current_dir("/").args(["resolve-package", root, "--json", "--market", market])
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    let raw = read_bounded(&mut command, LIMIT, Duration::from_secs(40))?;
+    let raw = read_bounded_until_cancelled(&mut command, LIMIT, Duration::from_secs(40), cancelled)?;
     parse(&raw, root, market)
 }
 

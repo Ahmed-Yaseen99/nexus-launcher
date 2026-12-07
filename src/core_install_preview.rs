@@ -1,5 +1,5 @@
 //! A selectable install preview requires current offer and base licenses. No reservation.
-use super::{access_error, descend, profile_directory, read_state, RpcError};
+use super::{access_error, descend, profile_directory, read_state, RpcError, StoreReadScope};
 use crate::{
     core_account,
     core_entitlements::{self as rights, LibraryProof, VerifyError},
@@ -13,6 +13,8 @@ use std::{
     io,
     os::unix::fs::MetadataExt,
     path::Path,
+    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -34,6 +36,12 @@ const UNSAFE: RpcError = (
 const RESOLVER: RpcError = (
     "PACKAGE_LOOKUP_FAILED",
     "Store packages could not be resolved. Try again later.",
+    true,
+);
+const PROFILE_BUSY: RpcError = ("PROFILE_BUSY", "The private launcher profile is busy.", true);
+const DOWNLOAD_LICENSE_BUSY: RpcError = (
+    "PROFILE_BUSY",
+    "Store licenses cannot be refreshed during the active download. Try again after it finishes.",
     true,
 );
 
@@ -225,6 +233,20 @@ fn capacity(dir: &File) -> Option<u64> {
     (unit != 0 && bytes <= (1u64 << 53) - 1).then_some(bytes)
 }
 
+fn preview_directory(profile: &Path, owner: u32) -> Result<File, RpcError> {
+    let dir = profile_directory(profile, owner).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            access_error(VerifyError::NotSignedIn)
+        } else {
+            UNSAFE
+        }
+    })?;
+    if dir.metadata().map_err(|_| UNSAFE)?.mode() & 0o077 != 0 {
+        return Err(UNSAFE);
+    }
+    Ok(dir)
+}
+
 pub(super) fn read(
     profile: &Path,
     configured: &str,
@@ -233,52 +255,50 @@ pub(super) fn read(
     let market = rights::effective_market(configured)
         .ok_or_else(|| access_error(VerifyError::MarketRequired))?;
     let owner = fs::metadata("/proc/self").map_err(|_| UNSAFE)?.uid();
-    let lease = profile_directory(profile, owner).map_err(|e| {
-        if e.kind() == io::ErrorKind::NotFound {
-            access_error(VerifyError::NotSignedIn)
-        } else {
-            UNSAFE
-        }
-    })?;
-    if lease.metadata().map_err(|_| UNSAFE)?.mode() & 0o077 != 0 {
-        return Err(UNSAFE);
-    }
-    lease.try_lock().map_err(|_| {
-        (
-            "PROFILE_BUSY",
-            "The private launcher profile is busy.",
-            true,
-        )
-    })?;
+    let lease = preview_directory(profile, owner)?;
+    lease.try_lock().map_err(|_| PROFILE_BUSY)?;
     let binary = core_account::cli(owner).map_err(|_| RESOLVER)?;
     let proof = rights::library_proof_locked(profile, configured, &binary).map_err(access_error)?;
+    let plan = build_plan(profile, offer, &proof, &lease, owner,
+        || core_package_plan::resolve_pinned(offer, &market, &binary).map_err(|_| RESOLVER),
+        |_| {
+            let current = core_account::status(profile).map_err(|_| STALE)?;
+            if current["stored"] != true || current["username"].as_str() != Some(&proof.account) {
+                return Err(STALE);
+            }
+            rights::lease_owner(profile, &lease).map_err(|_| STALE)?;
+            let state = read_state(&lease, owner).map_err(|_| STALE)?;
+            if core_market::configured(Some(&lease), owner, &state["settings"]).map_err(|_| STALE)?
+                != configured
+            {
+                return Err(STALE);
+            }
+            Ok(())
+        })?;
+    Ok((plan, proof.account))
+}
+
+fn build_plan(
+    profile: &Path, offer: &str, proof: &LibraryProof, profile_dir: &File, owner: u32,
+    resolve: impl FnOnce() -> Result<Value, RpcError>,
+    check_current: impl Fn(bool) -> Result<(), RpcError>,
+) -> Result<Value, RpcError> {
     let now=Utc::now();
-    let direct=licensed(&proof,offer,now);
+    let direct=licensed(proof,offer,now);
     let member=if !direct {
-        let mut members=crate::core_library::bundles::resolve(&proof,&[offer],None,now,crate::core_library::catalog_metadata).map_err(|_|RESOLVER)?;
+        let mut members=crate::core_library::bundles::resolve(proof,&[offer],None,now,crate::core_library::catalog_metadata).map_err(|_|RESOLVER)?;
         Some(members.remove(offer).ok_or(DENIED)?)
     }else{None};
-    let mut plan =
-        core_package_plan::resolve_pinned(offer, &market, &binary).map_err(|_| RESOLVER)?;
+    let mut plan = resolve()?;
     let mut members=std::collections::HashMap::new();
     if let Some(member)=member {members.insert(offer.to_owned(),member);}
     else if proof.purchased_roots.contains_key(offer) {
-        let missing:Vec<_>=plan["choices"].as_array().into_iter().flatten().filter_map(|r|r["productId"].as_str()).filter(|id|*id!=offer&&!licensed(&proof,id,Utc::now())).take(24).collect();
-        members=crate::core_library::bundles::resolve(&proof,&missing,Some(offer),Utc::now(),crate::core_library::catalog_metadata).unwrap_or_default();
+        let missing:Vec<_>=plan["choices"].as_array().into_iter().flatten().filter_map(|r|r["productId"].as_str()).filter(|id|*id!=offer&&!licensed(proof,id,Utc::now())).take(24).collect();
+        members=crate::core_library::bundles::resolve(proof,&missing,Some(offer),Utc::now(),crate::core_library::catalog_metadata).unwrap_or_default();
     }
-    let account = core_account::status(profile).map_err(|_| STALE)?;
-    if account["stored"] != true || account["username"].as_str() != Some(&proof.account) {
-        return Err(STALE);
-    }
-    rights::lease_owner(profile, &lease).map_err(|_| STALE)?;
-    let state = read_state(&lease, owner).map_err(|_| STALE)?;
-    if core_market::configured(Some(&lease), owner, &state["settings"]).map_err(|_| STALE)?
-        != configured
-    {
-        return Err(STALE);
-    }
-    if select(&mut plan, &proof, offer, Utc::now(),&members)? {
-        let addon_result=if plan["bundleLicenseCheck"]==true {Ok(())} else {crate::core_content_catalog::populate(&mut plan,&proof)};
+    check_current(false)?;
+    if select(&mut plan, proof, offer, Utc::now(),&members)? {
+        let addon_result=if plan["bundleLicenseCheck"]==true {Ok(())} else {crate::core_content_catalog::populate(&mut plan,proof)};
         if let Err(error)=addon_result {
             plan["addonsUnavailable"] =
                 "Add-on metadata could not be verified. The base game can still be installed."
@@ -296,28 +316,137 @@ pub(super) fn read(
                 }
             }
         }
-        let dir = target_filesystem(&lease, owner).map_err(|_| UNSAFE)?;
+        let dir = target_filesystem(profile_dir, owner).map_err(|_| UNSAFE)?;
         plan["gameLibraries"] =
-            crate::core_game_libraries::projection(profile, Some(&lease), owner)
+            crate::core_game_libraries::projection(profile, Some(profile_dir), owner)
                 .map_err(|_| UNSAFE)?;
         plan["targetRoot"] = serde_json::json!(profile.join("Games"));
         if let Some(bytes) = capacity(&dir) {
             plan["availableBytes"] = bytes.into();
         }
     }
-    let current = core_account::status(profile).map_err(|_| STALE)?;
-    if current["stored"] != true || current["username"].as_str() != Some(&proof.account) {
-        return Err(STALE);
+    check_current(true)?;
+    select(&mut plan, proof, offer, Utc::now(),&members)?;
+    Ok(plan)
+}
+
+#[derive(Default)]
+struct DownloadPreviewIo {
+    cancelled: AtomicBool,
+    helper: Mutex<()>,
+}
+
+impl DownloadPreviewIo {
+    fn cancelled(&self) -> bool { self.cancelled.load(Ordering::Acquire) }
+
+    fn check(&self) -> Result<(), RpcError> {
+        if self.cancelled() { Err(STALE) } else { Ok(()) }
     }
-    rights::lease_owner(profile, &lease).map_err(|_| STALE)?;
-    let state = read_state(&lease, owner).map_err(|_| STALE)?;
-    if core_market::configured(Some(&lease), owner, &state["settings"]).map_err(|_| STALE)?
-        != configured
+
+    fn local<T>(&self, action: impl FnOnce() -> Result<T, RpcError>) -> Result<T, RpcError> {
+        let _owned = self.helper.lock().map_err(|_| RESOLVER)?;
+        self.check()?;
+        action()
+    }
+
+    fn settle(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        // The helper polls cancellation and reaps its child. Do not join the
+        // worker here: it may be waiting on public catalog HTTP without a child.
+        drop(self.helper.lock());
+    }
+}
+
+struct DownloadPlan {
+    value: Value,
+    account: String,
+    expires: DateTime<Utc>,
+    scope: StoreReadScope,
+}
+
+impl DownloadPlan {
+    fn publish(self, profile: &Path, configured: &str, account: Option<&str>) -> Result<Value, RpcError> {
+        if account != Some(self.account.as_str()) || self.expires <= Utc::now()
+            || !self.scope.market_current(profile, configured)
+        {
+            return Err(STALE);
+        }
+        Ok(self.value)
+    }
+}
+
+/// A selection preview, never a proof for starting a payload writer. A job
+/// admitted during a transfer cannot renew credentials even if that transfer ends.
+pub(super) struct DownloadPreview {
+    configured: String,
+    io: Arc<DownloadPreviewIo>,
+    worker: Option<JoinHandle<Result<DownloadPlan, RpcError>>>,
+}
+
+impl DownloadPreview {
+    pub(super) fn start(profile: &Path, configured: &str, offer: &str) -> Result<Self, RpcError> {
+        let market = rights::effective_market(configured)
+            .ok_or_else(|| access_error(VerifyError::MarketRequired))?;
+        let (profile, worker_configured, offer) = (profile.to_owned(), configured.to_owned(), offer.to_owned());
+        let io = Arc::new(DownloadPreviewIo::default());
+        let worker_io = io.clone();
+        let worker = thread::Builder::new().name("nexus-install-preview".into()).spawn(move || {
+            observe_download(&profile, &worker_configured, &market, &offer, &worker_io)
+        }).map_err(|_| RESOLVER)?;
+        Ok(Self { configured: configured.into(), io, worker: Some(worker) })
+    }
+
+    pub(super) fn poll(&mut self, profile: &Path, configured: &str, account: Option<&str>)
+        -> Option<Result<Value, RpcError>>
     {
-        return Err(STALE);
+        if !self.worker.as_ref()?.is_finished() { return None; }
+        let result = self.worker.take()?.join().unwrap_or(Err(RESOLVER)).and_then(|plan| {
+            if self.configured != configured { return Err(STALE); }
+            plan.publish(profile, configured, account)
+        });
+        Some(result)
     }
-    select(&mut plan, &proof, offer, Utc::now(),&members)?;
-    Ok((plan, proof.account))
+}
+
+impl Drop for DownloadPreview {
+    fn drop(&mut self) { self.io.settle(); }
+}
+
+fn observe_download(profile: &Path, configured: &str, market: &str, offer: &str, io: &DownloadPreviewIo)
+    -> Result<DownloadPlan, RpcError>
+{
+    io.check()?;
+    let owner = fs::metadata("/proc/self").map_err(|_| UNSAFE)?.uid();
+    let dir = preview_directory(profile, owner)?;
+    let scope = StoreReadScope::capture(profile)
+        .filter(StoreReadScope::committed_account).ok_or(STALE)?;
+    let check_scope = || {
+        io.check()?;
+        rights::lease_owner(profile, &dir).map_err(|_| STALE)?;
+        if !scope.market_current(profile, configured) { return Err(STALE); }
+        Ok(())
+    };
+    check_scope()?;
+    let (proof, binding) = io.local(|| {
+        rights::display_proof(profile, configured, false, || io.cancelled()).map_err(|error| {
+            if error == VerifyError::ProfileBusy { DOWNLOAD_LICENSE_BUSY } else { access_error(error) }
+        })
+    })?;
+    let binding = binding.ok_or(STALE)?;
+    let value = build_plan(profile, offer, &proof, &dir, owner, || io.local(|| {
+        let binary = core_account::cli(owner).map_err(|_| RESOLVER)?;
+        core_package_plan::resolve_pinned_until_cancelled(offer, market, &binary, || io.cancelled())
+            .map_err(|_| RESOLVER)
+    }), |final_check| {
+        if final_check {
+            io.local(|| {
+                rights::display_account_current(profile, &proof.account, Some(&binding), || io.cancelled())
+                    .then_some(()).ok_or(STALE)
+            })?;
+        }
+        check_scope()
+    })?;
+    Ok(DownloadPlan { value, account: proof.account, expires: proof.expiry, scope })
 }
 
 #[cfg(test)]
@@ -327,6 +456,82 @@ mod tests {
     const OFFER: &str = "AAA000000001";
     const BASE: &str = "AAA000000002";
     const OTHER: &str = "AAA000000003";
+
+    #[test]
+    fn download_preview_only_publishes_to_the_same_store_context_under_a_held_lease() {
+        use sha2::{Digest, Sha256};
+        use std::{io::Write, os::unix::fs::{DirBuilderExt, OpenOptionsExt}};
+
+        let slot = tempfile::Builder::new().prefix("download-preview-")
+            .tempdir_in(crate::core::profiles_root()).unwrap();
+        let profile = slot.path().join("service");
+        let store = profile.join("portable-sdk/sdk/state/xodus/credential-profiles/native-test-profile");
+        let ciphertext = store.join("ciphertext");
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&ciphertext).unwrap();
+        let write_private = |path: &Path| {
+            fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+                .open(path).unwrap().write_all(b"fixture ciphertext").unwrap();
+        };
+        for name in ["profile.marker", "identity.key", "store.lock"] { write_private(&store.join(name)); }
+        let account_record = ciphertext.join(format!("rec-{:x}", Sha256::digest(
+            b"nexus-portable-credentials/record/v1\0native-test-profile\0user-accounts-v2")));
+        write_private(&account_record);
+        core_market::save(&profile, "neutral", "CZ").unwrap();
+        let owner = fs::metadata("/proc/self").unwrap().uid();
+        let held = preview_directory(&profile, owner).unwrap();
+        held.try_lock().unwrap();
+        let value = json!({"rootProductId":OFFER,"market":"CZ","choices":[{"productId":BASE}]});
+        let result = || {
+            let scope = StoreReadScope::capture(&profile).unwrap();
+            assert!(scope.committed_account());
+            DownloadPlan { value: value.clone(), account: "fixture".into(),
+                expires: Utc::now() + chrono::Duration::minutes(1), scope }
+        };
+        assert_eq!(result().publish(&profile, "CZ", Some("fixture")), Ok(value.clone()));
+        assert_eq!(result().publish(&profile, "US", Some("fixture")), Err(STALE));
+        assert_eq!(result().publish(&profile, "CZ", Some("other")), Err(STALE));
+        assert!(preview_directory(&profile, owner).unwrap().try_lock().is_err());
+        assert!(!profile.join("Games").exists());
+        assert_eq!(fs::read(&account_record).unwrap(), b"fixture ciphertext");
+
+        let in_flight = result();
+        let next = ciphertext.join("fixture-new-account-record");
+        write_private(&next);
+        fs::rename(next, account_record).unwrap();
+        assert_eq!(in_flight.publish(&profile, "CZ", Some("fixture")), Err(STALE));
+    }
+
+    #[test]
+    fn dropping_download_preview_settles_local_helpers_but_not_public_work() {
+        use std::sync::mpsc;
+        let io = Arc::new(DownloadPreviewIo::default());
+        let worker_io = io.clone();
+        let (entered, entered_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let (outcome, outcome_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            worker_io.local(|| {
+                entered.send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !worker_io.cancelled() {
+                    assert!(Instant::now() < deadline);
+                    thread::park_timeout(Duration::from_millis(1));
+                }
+                Ok(())
+            })?;
+            // Model a public metadata tail parked outside the helper gate.
+            release_rx.recv_timeout(Duration::from_secs(2)).map_err(|_| RESOLVER)?;
+            let late_child = worker_io.local(|| -> Result<(), RpcError> { panic!("started a child after cancel") });
+            outcome.send(late_child).unwrap();
+            Err(STALE)
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let mut job = DownloadPreview { configured: "CZ".into(), io, worker: Some(worker) };
+        assert!(job.poll(Path::new("/unused"), "CZ", Some("fixture")).is_none());
+        drop(job);
+        release.send(()).unwrap();
+        assert_eq!(outcome_rx.recv_timeout(Duration::from_secs(2)).unwrap(), Err(STALE));
+    }
 
     #[test]
     fn edition_and_each_base_need_unexpired_independent_rights() {

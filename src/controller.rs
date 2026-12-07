@@ -2030,6 +2030,8 @@ impl Controller {
             if !ok {
                 let message = error.and_then(|data| data.get("message")).and_then(Value::as_str).unwrap_or("The installation failed.");
                 self.toast(ui, "error", &self.lang.text(message));
+            } else if method=="start-install" && result["status"]=="queued" && self.library_install_active() {
+                self.toast(ui,"success",&self.lang.text_cs("Added to the download queue.","Přidáno do fronty stahování."));
             }
             self.paint(ui);
             return;
@@ -6147,6 +6149,7 @@ impl Controller {
     fn show_install_location(&mut self,key:&str) {
         let (_,minimum)=self.install_space();
         let game_delays_installs=self.game_delays_installs();
+        let transfer_active=self.library_install_active();
         let Some(scope)=self.package_scope.as_mut() else{return};
         scope.library=key.to_owned();
         let Some(libraries)=scope.plan.child("gameLibraries") else{return};
@@ -6159,8 +6162,9 @@ impl Controller {
         if !content_path_ok {notes.push(self.lang.text("Choose a shorter library path without semicolons for managed add-ons."));}
         let deferred=scope.plan.bool_or("deferredDuringPlay",false)||game_delays_installs;
         if deferred {notes.push(self.lang.text_cs("Starts after the game closes. Licenses and disk space will be checked again.","Spustí se po ukončení hry. Licence a volné místo se ověří znovu."));}
+        else if transfer_active {notes.push(self.lang.text_cs("Waits in the download queue. Licenses and disk space will be checked before starting.","Počká ve frontě stahování. Licence a volné místo se ověří před spuštěním."));}
         let detail=notes.join("\n");
-        let confirm=(row.bool_or("available",false)&&enough&&content_path_ok).then(||if deferred{self.lang.text_cs("Add to queue","Přidat do fronty")}else{self.lang.t("ui.install_569ca49")});
+        let confirm=(row.bool_or("available",false)&&enough&&content_path_ok).then(||if deferred||transfer_active{self.lang.text_cs("Add to queue","Přidat do fronty")}else{self.lang.t("ui.install_569ca49")});
         self.dialog=Some(DialogState{kind:"package-location".into(),target:scope.content.clone(),title:self.lang.text("Step 2 of 2: Installation location"),detail,cancel:self.lang.text("Back"),confirm,danger:None,busy:false});
     }
 
