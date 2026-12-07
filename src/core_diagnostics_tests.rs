@@ -90,9 +90,17 @@ fn diagnostics_journal_keeps_only_allowlisted_method_outcomes_not_payloads() {
     ] {
         assert!(!text.contains(canary));
     }
+    let view = journal.read();
+    assert_eq!(view["sessionOnly"], true);
+    assert_eq!(view["truncated"], false);
+}
+
+#[test]
+fn diagnostics_ring_still_limits_nonroutine_results() {
+    let journal = Journal::default();
     for i in 0..80 {
         let id = i.to_string();
-        journal.begin(&id, "get-snapshot", &["get-snapshot"]);
+        journal.begin(&id, "update-installed-game", &["update-installed-game"]);
         journal.observe(&json!({"kind":"response","id":id,"ok":true}));
     }
     let view = journal.read();
@@ -100,6 +108,43 @@ fn diagnostics_journal_keeps_only_allowlisted_method_outcomes_not_payloads() {
     assert_eq!(view["truncated"], true);
     assert!(view["content"].as_str().unwrap().lines().count() <= 40);
     assert!(view["content"].as_str().unwrap().len() <= 8192);
+}
+
+#[test]
+fn diagnostics_summarizes_routine_checks_without_burying_failures_or_exporting_old_versions() {
+    let (_root, path) = profile();
+    let journal = Journal::default();
+    let methods = ["get-snapshot", "backend-refresh", "launch-game", "update-installed-game"];
+    let record = |id: &str, method: &str, ok: bool| {
+        journal.begin(id, method, &methods);
+        journal.observe(&json!({"kind":"response","id":id,"ok":ok,"result":{"backendVersion":"HISTORICAL_BACKEND_CANARY"}}));
+    };
+    record("1", "launch-game", false);
+    record("2", "backend-refresh", false);
+    for _ in 0..1537 {
+        record("3", "get-snapshot", true);
+        record("4", "backend-refresh", true);
+    }
+    record("5", "update-installed-game", true);
+    let view = journal.read();
+    assert_eq!(view["truncated"], false);
+    let content = view["content"].as_str().unwrap();
+    assert_eq!(content.lines().count(), 5);
+    assert!(content.contains("get-snapshot: 1537, backend-refresh: 1537"));
+    assert!(content.contains("launch-game: failed"));
+    assert!(content.contains("backend-refresh: failed"));
+    assert!(content.contains("update-installed-game: ok"));
+    let mut data = state();
+    data["backend"]["version"] = "OLD_BACKEND_CANARY".into();
+    data["nativeBackendVersion"] = "0.2.20".into();
+    let text = report(&path, &data, &journal, None).unwrap();
+    assert_eq!(text.matches("0.2.20").count(), 1);
+    assert!(!text.contains("BACKEND_CANARY"));
+    assert!(text.contains("launch-game: failed"));
+    data["nativeBackendUnavailable"] = true.into();
+    let unavailable = report(&path, &data, &journal, None).unwrap();
+    assert!(unavailable.contains("Backend: unavailable"));
+    assert!(!unavailable.contains("0.2.20"));
 }
 #[test]
 fn diagnostics_preview_is_immutable_private_and_export_token_single_use() {

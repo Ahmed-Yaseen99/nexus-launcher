@@ -24,10 +24,16 @@ pub(crate) const METHODS: &[&str] = &[
 pub(crate) const REPORT_LIMIT: usize = 4 * 1024 * 1024;
 pub(crate) fn valid_report_content(text:&str)->bool{!text.trim().is_empty()&&text.len()<=REPORT_LIMIT&&!text.contains('\0')}
 const LOG_LIMIT: u64 = 1024 * 1024;
+const ROUTINE_READS: &[&str] = &[
+    "get-snapshot", "backend-refresh", "account-refresh",
+    crate::domain::wire::CREDENTIAL_PROVIDER_STATUS, "runtime-families",
+    "game-runtime-readiness", "game-launch-options", crate::core_catalog::ARTWORK,
+];
 #[derive(Default)]
 struct Records {
     pending: HashMap<String, String>,
     rows: VecDeque<String>,
+    routine_ok: HashMap<&'static str, u64>,
     truncated: bool,
 }
 #[derive(Clone, Default)]
@@ -57,6 +63,13 @@ impl Journal {
             };
             // Never records ids, args, response data, error messages or provider
             // codes. Only an allowlisted local method and its actual outcome.
+            if value["ok"] == true {
+                if let Some(&read) = ROUTINE_READS.iter().find(|&&read| read == method) {
+                    let count = records.routine_ok.entry(read).or_default();
+                    *count = count.saturating_add(1);
+                    return;
+                }
+            }
             let row = format!(
                 "{} {}: {}",
                 Utc::now().format("%H:%M:%S"),
@@ -74,10 +87,15 @@ impl Journal {
         let Ok(records) = self.0.lock() else {
             return json!({"sessionOnly":true,"name":"nexus-core.log","content":"Core diagnostic metadata is unavailable.","truncated":false});
         };
+        let routine = ROUTINE_READS.iter().filter_map(|&method| {
+            records.routine_ok.get(method).map(|count| format!("{method}: {count}"))
+        }).collect::<Vec<_>>();
+        let summary = (!routine.is_empty()).then(|| format!("Routine requests (ok replies): {}", routine.join(", ")));
         let content = std::iter::once(format!(
             "Nexus Rust Core {}. Current session only.",
             env!("CARGO_PKG_VERSION")
         ))
+        .chain(summary)
         .chain(records.rows.iter().cloned())
         .collect::<Vec<_>>()
         .join("\n");
@@ -327,7 +345,14 @@ fn report(
     journal: &Journal,
     game: Option<&str>,
 ) -> io::Result<String> {
-    let mut lines=vec!["Nexus Launcher diagnostic report".into(),format!("Created: {}",Utc::now().to_rfc3339()),"Automatic redaction is best effort. Review this report before sharing.".into(),"Bounded session snapshots only. Game files, prefixes, saves and credential stores are not read.".into(),String::new(),"## Versions".into(),format!("Launcher: {}",env!("CARGO_PKG_VERSION")),format!("Core: native Rust; protocol: {}; source: {}",crate::wire::VERSION,crate::wire::EXPECTED_SOURCE_COMMIT),format!("Backend available: {}; version: {}",data["backend"]["available"],clean(&data["backend"]["version"])),format!("Default runtime snapshot: {}; installed: {}; commit: {}",clean(&data["runtime"]["name"]),data["runtime"]["installed"],clean(&data["runtime"]["commit"])),String::new(),"## System".into(),system_info(),String::new(),"## Current Core session".into(),journal.read()["content"].as_str().unwrap_or("").to_owned()];
+    let backend = if data["nativeBackendUnavailable"] == true {
+        "Backend: unavailable".to_owned()
+    } else if data["nativeBackendVersion"].as_str().is_some_and(|version| !version.is_empty()) {
+        format!("Backend version (current snapshot): {}", clean(&data["nativeBackendVersion"]))
+    } else {
+        format!("Backend available: {}; version: {}", data["backend"]["available"], clean(&data["backend"]["version"]))
+    };
+    let mut lines=vec!["Nexus Launcher diagnostic report".into(),format!("Created: {}",Utc::now().to_rfc3339()),"Automatic redaction is best effort. Review this report before sharing.".into(),"Bounded session snapshots only. Game files, prefixes, saves and credential stores are not read.".into(),String::new(),"## Versions".into(),format!("Launcher: {}",env!("CARGO_PKG_VERSION")),format!("Core: native Rust; protocol: {}; source: {}",crate::wire::VERSION,crate::wire::EXPECTED_SOURCE_COMMIT),backend,format!("Default runtime snapshot: {}; installed: {}; commit: {}",clean(&data["runtime"]["name"]),data["runtime"]["installed"],clean(&data["runtime"]["commit"])),String::new(),"## System".into(),system_info(),String::new(),"## Current Core session".into(),journal.read()["content"].as_str().unwrap_or("").to_owned()];
     for task in data["downloads"].as_array().into_iter().flatten().take(5) {
         lines.push(format!(
             "\n## Download: {}\nStatus: {}; product: {}\nPhase: {}\nError: {}",
