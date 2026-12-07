@@ -272,6 +272,12 @@ impl Queue {
         let loan=loan.as_ref().filter(|loan|loan.permits_account(auth,game))?;
         loan.duplicate().ok()
     }
+    pub(crate) fn local_import_lease(&self)->Option<crate::core_install::DownloadPlay> {
+        if !*self.live.lock().ok()? {return None;}
+        let row=self.row.lock().ok()?;
+        if row["cancelling"]==true || !matches!(row["status"].as_str(),Some("running"|"paused")) {return None;}
+        self.play_loan.lock().ok()?.as_ref()?.duplicate().ok()
+    }
     pub(crate) fn finished(&self) -> bool {
         self.worker.as_ref().is_some_and(JoinHandle::is_finished)
     }

@@ -2823,7 +2823,9 @@ impl Controller {
                         self.library.selected = Some(id.to_owned());
                     }
                 }
-                if result.get("alreadyRegistered").and_then(Value::as_bool) == Some(true) {
+                if result["libraryRefreshPending"]==true {
+                    self.toast(ui,"info",&self.lang.text_cs("Game registered. It will appear when the Library refreshes.","Hra byla zaregistrována. Zobrazí se po obnovení knihovny."));
+                } else if result.get("alreadyRegistered").and_then(Value::as_bool) == Some(true) {
                     self.toast(ui, "info", &self.lang.text("This folder is already registered in the Library. Nothing was changed."));
                 } else if let Some(title) = result.get("title").and_then(Value::as_str) {
                     let message = self.lang.t_values("ui.imported_c53ba2c", &[("game", title)]);

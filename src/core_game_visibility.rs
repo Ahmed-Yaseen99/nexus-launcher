@@ -228,7 +228,12 @@ pub(crate) fn restore(profile: &Path, path: &Path) -> io::Result<Option<Value>> 
         Err(e) => return Err(e),
     };
     lock(&dir)?;
-    let mut hidden = load(&dir, owner)?;
+    restore_locked(profile,path,&dir,owner)
+}
+
+/// With the exact profile lease already held by the local library writer.
+pub(crate) fn restore_locked(profile:&Path,path:&Path,dir:&File,owner:u32)->io::Result<Option<Value>> {
+    let mut hidden = load(dir, owner)?;
     let view = crate::core::snapshot_including_hidden(profile)?;
     let mut matches = view["games"]
         .as_array()
@@ -246,7 +251,7 @@ pub(crate) fn restore(profile: &Path, path: &Path) -> io::Result<Option<Value>> 
         .ok_or_else(|| invalid("Invalid saved game identity"))?;
     let is_hidden = hidden
         .get(id)
-        .is_some_and(|old| identity(&dir, owner, game, id).is_ok_and(|key| old == &key));
+        .is_some_and(|old| identity(dir, owner, game, id).is_ok_and(|key| old == &key));
     if !is_hidden && game["origin"] == "import" {
         return Ok(None);
     }
@@ -259,7 +264,7 @@ pub(crate) fn restore(profile: &Path, path: &Path) -> io::Result<Option<Value>> 
     }
     if is_hidden {
         hidden.remove(id);
-        save(&dir, &hidden)?;
+        save(dir, &hidden)?;
     }
     Ok(Some(game.clone()))
 }

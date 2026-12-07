@@ -207,23 +207,49 @@ fn finish_setup(profile:&Path,choice:Option<&str>)->io::Result<Value> {
 }
 
 pub(crate) fn read_state(profile_dir: &File, owner: u32) -> io::Result<Value> {
-    let state = match OpenOptions::new().read(true)
+    let path=beneath(profile_dir).join("launcher-state.json");
+    read_state_current(owner,||OpenOptions::new().read(true)
         .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
-        .open(beneath(profile_dir).join("launcher-state.json")) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(json!({})),
-        Err(e) => return Err(e),
-    };
-    let info = state.metadata()?;
-    if !info.is_file() || info.uid() != owner || info.mode() & 0o022 != 0 || info.nlink() != 1 || info.len() > STATE_LIMIT {
-        return Err(invalid("Unsafe Rust Core state file"));
+        .open(&path))
+}
+
+fn read_state_current(owner:u32,mut open:impl FnMut()->io::Result<File>)->io::Result<Value> {
+    for attempt in 0..3 {
+        let state=match open() {
+            Ok(file)=>file,
+            Err(error) if attempt==0 && error.kind()==io::ErrorKind::NotFound=>return Ok(json!({})),
+            Err(error)=>return Err(error),
+        };
+        let info=state.metadata()?;
+        if !info.is_file() || info.uid()!=owner || info.mode()&0o022!=0 || info.nlink()>1 || info.len()>STATE_LIMIT {
+            return Err(invalid("Unsafe Rust Core state file"));
+        }
+        // A concurrent atomic state publication may unlink the name between
+        // open and fstat. Retry only that case, never accept a hardlink.
+        if info.nlink()==0 {continue;}
+        let mut bytes=Vec::new();
+        state.take(STATE_LIMIT+1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64>STATE_LIMIT {return Err(invalid("Rust Core state exceeds its limit"));}
+        let value:Value=serde_json::from_slice(&bytes).map_err(|_|invalid("Invalid Rust Core state JSON"))?;
+        if !value.is_object() {return Err(invalid("Invalid Rust Core state object"));}
+        return Ok(value);
     }
-    let mut bytes = Vec::new();
-    state.take(STATE_LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > STATE_LIMIT { return Err(invalid("Rust Core state exceeds its limit")); }
-    let value: Value = serde_json::from_slice(&bytes).map_err(|_| invalid("Invalid Rust Core state JSON"))?;
-    if !value.is_object() { return Err(invalid("Invalid Rust Core state object")); }
-    Ok(value)
+    Err(io::Error::new(io::ErrorKind::WouldBlock,"The launcher state changed while it was being read. Try again."))
+}
+
+#[test]
+fn state_reader_reopens_an_unlinked_atomic_predecessor_but_refuses_hardlinks() {
+    let fixture=tempfile::tempdir().unwrap();
+    let file=fixture.path().join("launcher-state.json");
+    let owner=std::fs::metadata("/proc/self").unwrap().uid();
+    std::fs::write(&file,b"{\"old\":true}").unwrap();
+    let mut predecessor=Some(File::open(&file).unwrap());
+    let replacement=fixture.path().join("next");
+    std::fs::write(&replacement,b"{\"new\":true}").unwrap();
+    std::fs::rename(replacement,&file).unwrap();
+    assert_eq!(read_state_current(owner,||predecessor.take().map(Ok).unwrap_or_else(||File::open(&file))).unwrap(),json!({"new":true}));
+    std::fs::hard_link(&file,fixture.path().join("alias")).unwrap();
+    assert!(read_state_current(owner,||File::open(&file)).is_err());
 }
 
 pub(crate) fn snapshot(profile: &Path) -> io::Result<Value> { snapshot_view(profile, false) }
@@ -1850,14 +1876,24 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             let outcome=(||->io::Result<Value>{
                 let path=args.filter(|a|main_request&&a.len()==1).and_then(|a|a[0].as_str()).filter(|p|p.len()<=4096&&!p.chars().any(char::is_control)).ok_or_else(||invalid("Choose an existing game folder"))?;
                 if operation=="inspect-game"{return crate::core_import::preview(Path::new(path));}
-                if login.is_some()||install.is_some()||play.is_some(){return Err(invalid("Finish the current operation before importing a game"));}
+                if login.is_some()||play.is_some()||paused_handoff.is_some()||parked_update.is_some()||cancel_download.is_some(){
+                    return Err(invalid("Finish the current operation before importing a game"));
+                }
+                if let Some(active)=&install {
+                    let loan=active.local_import_lease().ok_or_else(||invalid("Wait for the current download to finish preparing, then try importing again."))?;
+                    return crate::core_import::register_during_download(profile,Path::new(path),loan);
+                }
                 let market=crate::core_entitlements::effective_market(data["settings"]["market"].as_str().unwrap_or("neutral"));
                 crate::core_import::register(profile,Path::new(path),market.as_deref())
             })();
             match outcome{
-                Ok(game)=>{
+                Ok(mut game)=>{
+                    let fresh=if operation=="import-game" { match snapshot(profile) {
+                        Ok(fresh)=>Some(fresh),
+                        Err(_)=>{game["libraryRefreshPending"]=true.into();None},
+                    }}else{None};
                     send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":true,"result":game}))?;
-                    if operation=="import-game"{data["games"]=snapshot(profile)?["games"].clone();seq+=1;send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;}
+                    if let Some(fresh)=fresh{data["games"]=fresh["games"].clone();seq+=1;send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;}
                 }
                 Err(error)=>send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"GAME_IMPORT_UNAVAILABLE","message":error.to_string(),"retryable":false}}))?,
             }

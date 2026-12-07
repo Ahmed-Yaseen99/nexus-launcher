@@ -345,7 +345,39 @@ pub(crate) fn register(profile: &Path, path: &Path, market: Option<&str>) -> io:
     let dir = profile_directory(profile, owner)?;
     dir.try_lock()
         .map_err(|_| invalid("Finish the current operation before importing a game"))?;
-    let mut state = read_state(&dir, owner)?;
+    register_row(&dir,owner,game,false)
+}
+
+/// Use only the active transfer's exact profile lease and its protected paths.
+/// This registers local metadata; it never consults the Store, changes the
+/// transfer queue or writes any payload, prefix or credential.
+pub(crate) fn register_during_download(profile:&Path,path:&Path,download:crate::core_install::DownloadPlay)->io::Result<Value> {
+    if !path.is_absolute() {return Err(invalid("Choose an absolute game folder"));}
+    let path=path.canonicalize()?;
+    let owner=fs::metadata("/proc/self")?.uid();
+    let dir=&download.lease;
+    let check=||->io::Result<()> {
+        if crate::core_entitlements::lease_owner(profile,dir).ok()!=Some(owner) {
+            return Err(invalid("The active download no longer owns this profile"));
+        }
+        download.check_paths(&[&path]).map_err(|_|invalid("Wait for the related transfer before importing this folder."))
+    };
+    let _state_write=concurrent_state_write()?;
+    check()?;
+    if let Some(game)=crate::core_game_visibility::restore_locked(profile,&path,dir,owner)? {return Ok(game);}
+    let game=preview(&path)?;
+    if game["installState"]=="incomplete" {return Err(invalid("Finish installing this game before importing its folder."));}
+    check()?;
+    let info=directory(&path)?.metadata()?;
+    if game["path"].as_str().map(Path::new)!=Some(path.as_path()) || !owned_game_data(&info,owner)
+        || game["importIdentity"]!=json!({"device":info.dev(),"inode":info.ino()}) {
+        return Err(invalid("The selected game directory changed while it was being imported"));
+    }
+    register_row(dir,owner,game,true)
+}
+
+fn register_row(dir:&File,owner:u32,mut game:Value,local_only:bool)->io::Result<Value> {
+    let mut state = read_state(dir, owner)?;
     if state.get("games").is_none() {
         state["games"] = json!([]);
     }
@@ -361,6 +393,9 @@ pub(crate) fn register(profile: &Path, path: &Path, market: Option<&str>) -> io:
         }
         // Runtime/prefix identities and user choices are not replaced by a rescan.
         carry_preferences(old, &mut game);
+        if local_only && ["storeId","packageName"].iter().all(|key| old[*key]==game[*key]) {
+            for key in ["coverUrl","heroUrl"] {if let Some(value)=old.get(key) {game[key]=value.clone();}}
+        }
         // An explicit preference in this native profile is not an Electron
         // credential migration. Retain it when reimporting this same game.
         if let Some(account)=crate::core_saved_accounts::license_account(&old["licenseAccount"]) {
@@ -375,7 +410,7 @@ pub(crate) fn register(profile: &Path, path: &Path, market: Option<&str>) -> io:
         }
         games.push(game.clone());
     }
-    save(&dir, &state)?;
+    save(dir, &state)?;
     Ok(game)
 }
 /// An in-place update changes package metadata, not the saved game or preferences.
@@ -390,8 +425,8 @@ pub(crate) fn refresh_after_update(dir: &File, owner: u32, captured: &Value, fre
     save(dir, &state)
 }
 
-/// A playing game and a transfer can hold clones of the same exclusive
-/// profile lease. Serialize the two state transactions which can then overlap.
+/// Transfer completion, local game registration and play history can share the
+/// same exclusive profile lease. Serialize their state-file transactions.
 pub(crate) fn concurrent_state_write() -> io::Result<std::sync::MutexGuard<'static, ()>> {
     static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     WRITE.lock().map_err(|_| invalid("Could not lock launcher state for update"))
@@ -479,6 +514,44 @@ pub(crate) fn project(saved: &Value) -> Option<Value> {
 #[cfg(test)]
 mod executable_lookup_tests {
     use super::*;
+
+    #[test]
+    fn local_registration_uses_only_disjoint_paths_under_a_live_download_lease() {
+        use std::os::unix::fs::DirBuilderExt;
+        let fixture=tempfile::Builder::new().prefix("import-during-download-").tempdir_in(crate::core::profiles_root()).unwrap();
+        let root=fixture.path().canonicalize().unwrap();
+        let profile=root.join("profile");
+        let transfer=root.join("active-download");
+        let game=root.join("other-game");
+        let next=root.join("future-addon");
+        for dir in [&profile,&transfer,&game,&next] {fs::DirBuilder::new().mode(0o700).create(dir).unwrap();}
+        let uid=fs::metadata("/proc/self").unwrap().uid();
+        let lease=profile_directory(&profile,uid).unwrap();lease.try_lock().unwrap();
+        save(&lease,&json!({"settings":{"market":"CZ"},"gamePreferences":{"unrelated":{"lastPlayed":"preserve"}}})).unwrap();
+        let other_profile=profile_directory(&profile,uid).unwrap();
+        assert!(other_profile.try_lock().is_err());
+        let loan=crate::core_install::DownloadPlay::capture(&lease,"fixture",&transfer).unwrap().protect_path(&next).unwrap();
+        for dir in [&game,&transfer,&next] {
+            fs::write(dir.join("MicrosoftGame.config"),r#"<Game><Identity Name="Fixture.Game" Version="1.0.0.0"/><StoreId>AAA000000001</StoreId><ExecutableList><Executable TargetDeviceFamily="PC" Name="Game.exe"/></ExecutableList></Game>"#).unwrap();
+            fs::write(dir.join("Game.exe"),b"inert game file").unwrap();
+            fs::write(dir.join(".xodus-streaming.msixvc"),b"inert container").unwrap();
+        }
+        let alias=root.join("alias");std::os::unix::fs::symlink(&transfer,&alias).unwrap();
+        let before=read_state(&lease,uid).unwrap();
+        for path in [&transfer,&next,&alias] {
+            assert!(register_during_download(&profile,path,loan.duplicate().unwrap()).is_err());
+            assert_eq!(read_state(&lease,uid).unwrap(),before);
+        }
+        let imported=register_during_download(&profile,&game,loan).unwrap();
+        let state=read_state(&lease,uid).unwrap();
+        assert_eq!(imported["installState"],"ready");
+        assert_eq!(state["games"],json!([imported]));
+        assert_eq!(state["gamePreferences"],before["gamePreferences"]);
+        assert_eq!(state["settings"],before["settings"]);
+        assert_eq!(fs::read(game.join("Game.exe")).unwrap(),b"inert game file");
+        assert_eq!(fs::read(transfer.join(".xodus-streaming.msixvc")).unwrap(),b"inert container");
+        assert!(other_profile.try_lock().is_err(),"registration must not release the transfer lease");
+    }
 
     #[test]
     fn permissions_0002_game_import_browse_and_launch_inputs_agree() {
