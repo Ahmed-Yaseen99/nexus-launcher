@@ -242,6 +242,77 @@ fn gamepad_parity_compiled_library_store_and_scroll_layers() {
 }
 
 #[test]
+fn social_chats_pad_can_return_from_the_inbox_to_every_tab() {
+    use crate::input::{Direction,PadAction};
+    use serde_json::json;
+    use slint::Model;
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock=Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform{window:window.clone(),clock:clock.clone()})).unwrap();
+    let ui=crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(1431,902));
+    ui.show().unwrap();
+    let pending=Rc::new(RefCell::new(Vec::new()));
+    let sink=pending.clone();
+    ui.global::<crate::generated::Focus>().on_publish(move|generation,id,layer,x,y,width,height,enabled|{
+        sink.borrow_mut().push(FocusRectDto{generation,id,layer,x,y,width,height,enabled});
+    });
+    let mut ctrl=Controller::new(crate::i18n::Lang::new("en"));
+    ctrl.implemented.extend([crate::core_social::PARTY_ACTIVE.into(),crate::core_social::PARTY_INVITES.into()]);
+    ui.set_pad(true);
+    ctrl.apply_snapshot(&ui,&json!({"settings":{"firstRunCompleted":true},"auth":{"stored":true,"username":"fixture","player":"fixture"}}));
+    ctrl.social_open=true;
+    ctrl.social.identity=Some("fixture".into());
+    ctrl.social.tab="friends".into();
+    ctrl.social.inbox=Some(crate::domain::json::Json::from_value(&json!((0..18).map(|i|
+        json!({"id":format!("chat-{i}"),"type":"OneToOne","participants":[format!("{}",1000000000000000u64+i)],"gamertag":"Fixture peer"})
+    ).collect::<Vec<_>>())));
+    ctrl.paint(&ui);
+    let (wire,_)=crate::wire::Wire::capturing_for_tests();
+    let mut pixels=vec![Rgb8Pixel::default();1431*902];
+    let mut frame=|ctrl:&mut Controller|{
+        for _ in 0..5 {
+            clock.set(clock.get()+Duration::from_millis(40));
+            slint::platform::update_timers_and_animations();
+            window.draw_if_needed(|r|{r.render(&mut pixels,1431);});
+        }
+        for rect in pending.borrow_mut().drain(..) {ctrl.publish_geometry(rect);}
+        ctrl.flush_geometry();
+    };
+    frame(&mut ctrl);
+    ctrl.intent(&ui,&wire,"native-social-fixture",&crate::domain::connection::Connection::Ready,"social-tab","chats","");
+    frame(&mut ctrl);
+    assert_eq!(ui.get_social_tab(),"chats");
+    assert!(!ui.get_social_in_detail());
+    assert_eq!(ui.get_social_tabs().row_count(),4);
+    for id in [9401,9411,9500,9501,9502,9503,9800,9801] {
+        assert!(ctrl.registry.rect(id).is_some(),"missing rendered control {id}; published={}",ctrl.registry.reported(id));
+    }
+    // The old geometry-only route skips the centered strip in this layout.
+    ctrl.focus_moved(&ui,9411);
+    assert_eq!(ctrl.navigate_focus(Direction::Up),Some(9401));
+    assert_eq!(ctrl.navigate_focus(Direction::Down),Some(9411));
+    let step=|ctrl:&mut Controller,dir|{ctrl.pad_action(&ui,&wire,PadAction::Direction(dir));ctrl.focused};
+    ctrl.focus_moved(&ui,9801);
+    assert_eq!(step(&mut ctrl,Direction::Up),9800);
+    assert_eq!(step(&mut ctrl,Direction::Up),9411);
+    assert_eq!(step(&mut ctrl,Direction::Up),9502,"Up from the + must not jump over the tabs to Close");
+    assert_eq!(step(&mut ctrl,Direction::Left),9501);
+    assert_eq!(step(&mut ctrl,Direction::Left),9500);
+    assert_eq!(step(&mut ctrl,Direction::Right),9501);
+    assert_eq!(step(&mut ctrl,Direction::Right),9502);
+    assert_eq!(step(&mut ctrl,Direction::Right),9503);
+    let before=ctrl.registry.rect(9800).unwrap().top;
+    assert!(ctrl.scroll_pad_view(&ui,220.));
+    frame(&mut ctrl);
+    assert!(ctrl.registry.rect(9800).unwrap().top < before-100.);
+    ctrl.focus_moved(&ui,9401);
+    assert_eq!(step(&mut ctrl,Direction::Down),9502,"Down from Close must return to the tabs even with a scrolled inbox");
+    ctrl.focus_moved(&ui,9411);
+    assert_eq!(step(&mut ctrl,Direction::Up),9502,"clipped chat rows cannot steal the tab return");
+}
+
+#[test]
 fn compiled_scene_routes_actual_select_hit_to_its_original_callback(){
  let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);let clock=Rc::new(Cell::new(Duration::ZERO));slint::platform::set_platform(Box::new(ScenePlatform{window:window.clone(),clock:clock.clone()})).unwrap();
  let ui=crate::generated::App::new().unwrap();ui.set_booting(false);ui.set_page("library".into());ui.set_pad(true);ui.set_library_show_sort(true);ui.set_library_sort_value("Default".into());ui.set_library_access_value("All".into());ui.set_library_play_value("All".into());window.set_size(PhysicalSize::new(1280,900));ui.show().unwrap();

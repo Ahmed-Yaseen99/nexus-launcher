@@ -212,8 +212,19 @@ impl Controller{
    if preferred!=0&&candidates.iter().any(|(id,_)|*id==preferred){self.focused=preferred;}
    else if let Some((id,_))=candidates.first(){self.focused=*id;}
  }
- fn input_candidates(&self)->Vec<(i32,crate::input::Rect)>{let mut items=self.registry.candidates(0,0).into_iter().filter(|(id,_)|self.input_allows(*id)).collect::<Vec<_>>();items.sort_by(|(ai,a),(bi,b)|a.top.total_cmp(&b.top).then(a.left.total_cmp(&b.left)).then(ai.cmp(bi)));items}
- pub(super) fn move_input_focus(&mut self,direction:crate::input::Direction)->Option<i32>{
+  fn input_candidates(&self)->Vec<(i32,crate::input::Rect)>{let mut items=self.registry.candidates(0,0).into_iter().filter(|(id,_)|self.input_allows(*id)).collect::<Vec<_>>();items.sort_by(|(ai,a),(bi,b)|a.top.total_cmp(&b.top).then(a.left.total_cmp(&b.left)).then(ai.cmp(bi)));items}
+  pub(super) fn return_to_chats_tab(&mut self,ui:&App,direction:crate::input::Direction)->bool {
+    use crate::input::Direction::{Down,Up};
+    if !self.pad_mode || !self.focus_scope.starts_with("social:chats:") || ui.get_social_in_detail()
+        || !matches!((self.focused,direction),(9411,Up)|(9401,Down)) {return false;}
+    // Close and + share a right-aligned beam that misses the centered tab
+    // strip. Cross that gap explicitly, using only live tabs in this scope.
+    let Some(tab)=ui.get_social_tabs().iter().find(|tab|tab.key=="chats"
+        && self.input_allows(tab.focus_id) && self.registry.rect(tab.focus_id).is_some()) else {return false;};
+    self.focus_moved(ui,tab.focus_id);
+    true
+  }
+  pub(super) fn move_input_focus(&mut self,direction:crate::input::Direction)->Option<i32>{
    if self.awaiting_current_focus(){return None;}
     let mut candidates=self.input_candidates();
    if self.pad_mode && self.focus_scope.starts_with("page:") {

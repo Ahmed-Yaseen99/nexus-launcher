@@ -6923,6 +6923,7 @@ impl Controller {
         }
         match action {
             PadAction::Direction(direction) => {
+                if self.return_to_chats_tab(ui,direction) {return None;}
                 let old=self.focused;
                 let before=self.registry.rect(old);
                 if let Some(id) = self.navigate_focus(direction) {
