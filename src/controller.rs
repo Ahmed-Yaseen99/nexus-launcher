@@ -124,7 +124,8 @@ mod install_flow_tests {
         ctrl.snapshot=Json::from_value(&json!({"gameOperation":{"kind":"launch","status":"running"}}));
         ctrl.select_install_library("default");
         assert_eq!(ctrl.dialog.as_ref().unwrap().confirm.as_deref(),Some("Add to queue"));
-        assert!(ctrl.dialog.as_ref().unwrap().detail.contains("Licenses and disk space will be checked again."));
+        assert!(ctrl.dialog.as_ref().unwrap().detail.contains("This can download while you play"));
+        assert_eq!(ctrl.package_scope.as_ref().unwrap().addons,vec![addon]);
         data["choices"][0]["addons"][0]["installBytes"]=serde_json::Value::Null;
         ctrl.package_scope.as_mut().unwrap().plan=Json::from_value(&data);
         assert_eq!(ctrl.install_space(),(None,310.0));
@@ -2030,7 +2031,7 @@ impl Controller {
             if !ok {
                 let message = error.and_then(|data| data.get("message")).and_then(Value::as_str).unwrap_or("The installation failed.");
                 self.toast(ui, "error", &self.lang.text(message));
-            } else if method=="start-install" && result["status"]=="queued" && self.library_install_active() {
+            } else if method=="start-install" && result["status"]=="queued" && (self.library_install_active() || self.game_delays_installs()) {
                 self.toast(ui,"success",&self.lang.text_cs("Added to the download queue.","Přidáno do fronty stahování."));
             }
             self.paint(ui);
@@ -4589,6 +4590,9 @@ impl Controller {
             .filter(|operation| operation.text("gameId") == Some(id))
             .map(|operation| matches!(operation.text("status").unwrap_or(""), "preparing" | "running" | "stopping" | "finalizing"))
             .unwrap_or(false);
+        // Queue admission and Manage content are safe during ordinary Play.
+        // The worker still waits for the running title's paths to be released.
+        let queueable=!busy||self.game_delays_installs();
         let has_store = game.as_ref().is_some_and(|game| game.store_id.is_some());
         let checking = self.snapshot.child("gameUpdates").and_then(|updates| updates.child(id))
             .is_some_and(|update| update.flag("checking") == Some(true));
@@ -4601,10 +4605,12 @@ impl Controller {
             .any(|task| task.kind.as_deref() == Some("update") && task.game_id.as_deref() == Some(id) && task.active());
         let incomplete = self.snapshot.items("games").iter().any(|g| g.text("id") == Some(id) && g.flag("updateIncomplete") == Some(true));
         if retry_in_queue {
-            push("update-downloads", self.lang.t("downloads.resume_update"), !busy, false);
+            push("update-downloads", self.lang.t("downloads.resume_update"), queueable, false);
         } else if self.implemented("update-installed-game") && (incomplete || self.update_ui_scope(id).is_some()) {
             let auth = AuthVm::from_json(&self.snapshot);
-            push("apply-game-update", self.lang.t(if incomplete {"downloads.resume_update"} else {"ui.update_game_60a47ea"}), !busy && has_store && auth.stored == Some(true) && !auth.running
+            let label=if self.game_delays_installs(){self.lang.text_cs("Add update to queue","Přidat aktualizaci do fronty")}
+                else{self.lang.t(if incomplete {"downloads.resume_update"} else {"ui.update_game_60a47ea"})};
+            push("apply-game-update", label, queueable && has_store && auth.stored == Some(true) && !auth.running
                 && !self.pending.values().any(|m| m == "update-installed-game"), false);
         } else {
             push("check-update", self.lang.t(if checking { "ui.checking_ec963ff" } else { "ui.check_for_updates_f26f327" }), self.can_check_game_update(id), false);
@@ -4615,7 +4621,7 @@ impl Controller {
         }
         push("browse", self.lang.t("ui.browse_game_files_3df9898"), game.is_some()
             && self.folder_available(GAME_FOLDER), false);
-        push("content", self.lang.t("ui.manage_content_459a3de"), !busy && has_store && self.library_available()
+        push("content", self.lang.t("ui.manage_content_459a3de"), queueable && has_store && self.library_available()
             && self.implemented("game-content") && game.as_ref().is_some_and(|game| game.ready()), false);
         push("settings", self.lang.t("ui.game_settings_fece860"), self.implemented("update-game"), false);
         for (action,title) in [("desktop","Add to desktop"),("applications","Add to applications menu")]{
@@ -5452,7 +5458,8 @@ impl Controller {
             && self.content.retry.as_ref().is_none_or(|(row, selected)| selected == product_id
                 && self.queue_content_target(row).is_some_and(|(parent, product)| parent == game && product == product_id))
             && !self.pending.values().any(|method| matches!(method.as_str(), "start-install" | "install-game-content"))
-            && !self.snapshot.child("gameOperation").is_some_and(|op| matches!(op.text("status"), Some("preparing" | "running" | "stopping" | "finalizing")))
+            && !self.snapshot.child("gameOperation").is_some_and(|op|op.text("status")==Some("preparing")
+                || op.text("kind")!=Some("launch")&&matches!(op.text("status"),Some("running"|"stopping"|"finalizing")))
             && snapshot::game(&self.snapshot, game).is_some_and(|entry| entry.ready() && entry.store_id.is_some())
             && self.content.plan.as_ref().is_some_and(|plan| plan.text("gameId") == Some(game)
                 && plan.items("items").iter().any(|item| item.text("productId") == Some(product_id) && self.content_item_installable(item)))
@@ -5467,7 +5474,7 @@ impl Controller {
             title: self.lang.t("ui.install_569ca49"),
             detail: self.lang.text("Install this add-on? You can follow progress in the install queue."),
             cancel: self.lang.t("ui.cancel_19766ed"),
-            confirm: Some(self.lang.t("ui.install_569ca49")),
+            confirm: Some(if self.game_delays_installs(){self.lang.text_cs("Add to queue","Přidat do fronty")}else{self.lang.t("ui.install_569ca49")}),
             danger: None,
             busy: false,
         });
@@ -6160,11 +6167,11 @@ impl Controller {
         if !enough {notes.push(self.lang.text("Not enough free space in this library."));}
         let content_path_ok=scope.addons.is_empty()||row.text("path").is_some_and(|s|s.len()<190&&!s.contains(';'));
         if !content_path_ok {notes.push(self.lang.text("Choose a shorter library path without semicolons for managed add-ons."));}
-        let deferred=scope.plan.bool_or("deferredDuringPlay",false)||game_delays_installs;
-        if deferred {notes.push(self.lang.text_cs("Starts after the game closes. Licenses and disk space will be checked again.","Spustí se po ukončení hry. Licence a volné místo se ověří znovu."));}
+        let during_play=scope.plan.bool_or("duringPlay",false)||game_delays_installs;
+        if during_play {notes.push(self.lang.text_cs("This can download while you play if the queue and installation location allow it.","Hra se může stahovat během hraní, pokud to fronta a umístění instalace dovolí."));}
         else if transfer_active {notes.push(self.lang.text_cs("Waits in the download queue. Licenses and disk space will be checked before starting.","Počká ve frontě stahování. Licence a volné místo se ověří před spuštěním."));}
         let detail=notes.join("\n");
-        let confirm=(row.bool_or("available",false)&&enough&&content_path_ok).then(||if deferred||transfer_active{self.lang.text_cs("Add to queue","Přidat do fronty")}else{self.lang.t("ui.install_569ca49")});
+        let confirm=(row.bool_or("available",false)&&enough&&content_path_ok).then(||if during_play||transfer_active{self.lang.text_cs("Add to queue","Přidat do fronty")}else{self.lang.t("ui.install_569ca49")});
         self.dialog=Some(DialogState{kind:"package-location".into(),target:scope.content.clone(),title:self.lang.text("Step 2 of 2: Installation location"),detail,cancel:self.lang.text("Back"),confirm,danger:None,busy:false});
     }
 

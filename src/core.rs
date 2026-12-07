@@ -483,7 +483,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut library_jobs = read_jobs::LibraryJobs::new(crate::core_library::Library::default());
     let mut install_previews=install_preview::RecentPreviews::default();
-    let mut download_preview:Option<(String,install_preview::DownloadPreview)>=None;
+    let mut observed_preview:Option<(String,install_preview::ObservedPreview)>=None;
     let mut profiles=crate::core_profile::Profiles::default();
     let mut social=crate::core_social::Social::default();
     let mut party=crate::core_party::Party::default();
@@ -642,9 +642,9 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         if let Some((request,result))=update_preview.poll(&data){match result{Ok(result)=>send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":true,"result":result}))?,Err(error)=>send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":false,"error":{"code":"UPDATE_PREVIEW_UNAVAILABLE","message":error.to_string(),"retryable":true}}))?,}}
-        let account=(login.is_none() && play.is_none()).then(||crate::core_install_queue::waiting::Waiting::account(&data["auth"])).flatten();
-        if let Some(result)=download_preview.as_mut().and_then(|(_,job)|job.poll(profile,data["settings"]["market"].as_str().unwrap_or("neutral"),account)) {
-            let (request,_)=download_preview.take().unwrap();
+        let account=login.is_none().then(||crate::core_install_queue::waiting::Waiting::account(&data["auth"])).flatten();
+        if let Some(result)=observed_preview.as_mut().and_then(|(_,job)|job.poll(profile,data["settings"]["market"].as_str().unwrap_or("neutral"),account,&mut install_previews,play.is_some())) {
+            let (request,_)=observed_preview.take().unwrap();
             match result {
                 Ok(result)=>send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":true,"result":result}))?,
                 Err((code,message,retryable))=>send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":false,"error":{"code":code,"message":message,"retryable":retryable}}))?,
@@ -1222,7 +1222,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 (Some(_),Some(_))=>(None,false),
                 (None,None)=>waiting.pump(profile,configured,&data["auth"]),
                 (Some(session),None)=>session.transfer_lease(&data["auth"]).map_or((None,false),|transfer|
-                    waiting.pump_during_play(profile,configured,&data["auth"],transfer)),
+                    waiting.pump_during_play(profile,configured,&data["auth"],&data["games"],&session.id,transfer)),
             };
             if changed || auto_queued {
                 let rows=data["downloads"].as_array_mut().ok_or_else(||invalid("Invalid install queue"))?;
@@ -1251,7 +1251,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
         let request = match incoming {
             Ok(Ok(request)) => request,
             Ok(Err(WireError::Closed)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                drop(download_preview.take());
+                drop(observed_preview.take());
                 catalog_jobs.cancel_achievements();
                 if party.busy(){party.abandon(&data["auth"]);}
                 if let Some((_,_,job))=launching.take(){job.cancel();if let Ok(session)=job.finish(){play=Some(session);}}
@@ -1494,7 +1494,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
         }
         if shutdown_request{catalog_jobs.cancel_achievements();if let Some(job)=&offline_check{job.cancel();}steam.cancel_owned();components.cancel_owned();components.drop_discovery();runtime_import.cancel_owned();content.cancel_owned();update_preview.cancel();}
         if shutdown_request {
-            if let Some((request,job))=download_preview.take() {
+            if let Some((request,job))=observed_preview.take() {
                 drop(job);
                 send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":false,"error":{"code":"INSTALL_PREVIEW_CANCELLED","message":"The installation check was cancelled.","retryable":true}}))?;
             }
@@ -2199,7 +2199,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
         if method == Some("update-installed-game") {
             let result = (|| -> io::Result<Value> {
                 let game = args.filter(|a| main_request && a.len()==1).and_then(|a| a[0].as_str()).ok_or_else(|| invalid("Choose an installed game"))?;
-                if play.is_some() || launching.is_some() || login.is_some() || vc.is_some() || content.busy()
+                if launching.is_some() || login.is_some() || vc.is_some() || content.busy()
                     || components.applying() || runtime_import.busy() || runtime_probe.is_some() || vc_probe.busy() || cancel_download.is_some() {
                     return Err(invalid("Finish the active game or launcher operation before updating"));
                 }
@@ -2225,7 +2225,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 let args=args.filter(|a|main_request&&a.len()==2).ok_or_else(||invalid("Choose an installed game and licensed add-on"))?;
                 let parent=args[0].as_str().ok_or_else(||invalid("Invalid content parent"))?;
                 let product=args[1].as_str().filter(|s|crate::core_entitlements::product_id(s)).ok_or_else(||invalid("Invalid add-on product"))?;
-                if play.is_some()||launching.is_some()||login.is_some()||vc.is_some()||cancel_download.is_some()||content.busy()
+                if launching.is_some()||login.is_some()||vc.is_some()||cancel_download.is_some()||content.busy()
                     ||components.applying()||runtime_import.busy()||runtime_probe.is_some()||vc_probe.busy() {
                     return Err(invalid("Finish the active operation before installing content"));
                 }
@@ -2234,7 +2234,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 let configured=data["settings"]["market"].as_str().unwrap_or("neutral");
                 let verified=match content.cached(profile,parent,configured,account) {
                     Some(plan)=>Some(plan.package(product).ok_or_else(||invalid("Choose a verified licensed add-on from Manage content."))?),
-                    None if install.is_some()=>return Err(invalid("Refresh related content after the active transfer before queuing this add-on.")),
+                    None if install.is_some()||play.is_some()=>return Err(invalid("Open Manage content again to verify this game and add-on before adding it to the queue.")),
                     None=>None,
                 };
                 waiting.attach(profile)?;
@@ -2264,8 +2264,8 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     let account=crate::core_install_queue::waiting::Waiting::account(&data["auth"])
                         .ok_or(("INSTALL_ACCOUNT_REQUIRED","Sign in before adding a game to the install queue.",false))?;
-                    if play.is_some() && !install_previews.permits(&args[0],configured,account) {
-                        return Err(install_preview::NEED_PREVIEW_AFTER_PLAY);
+                     if play.is_some() && !install_previews.permits(profile,&args[0],configured,account) {
+                         return Err(install_preview::NEED_CURRENT_PREVIEW);
                     }
                     waiting.attach(profile).map_err(|_|("INSTALL_QUEUE_UNAVAILABLE","The saved install queue could not be opened.",true))?;
                     let rows=data["downloads"].as_array().map(Vec::as_slice).unwrap_or(&[]);
@@ -2408,14 +2408,15 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 .and_then(|values| values[0].as_str()).filter(|id| crate::core_entitlements::product_id(id));
             let configured = data["settings"]["market"].as_str().unwrap_or("neutral");
             let outcome = product.ok_or(("BAD_ARGUMENTS", "Invalid Store product ID.", false)).and_then(|offer| {
-                if download_preview.is_some() {
+                if observed_preview.is_some() {
                     return Err(("PROFILE_BUSY", "An installation plan is already being checked. Try again shortly.", true));
                 }
                 if play.is_some() {
-                    return install_previews.during_play(offer,configured,crate::core_install_queue::waiting::Waiting::account(&data["auth"])).map(Some);
+                    let account=crate::core_install_queue::waiting::Waiting::account(&data["auth"]);
+                    if let Some(plan)=install_previews.during_play(profile,offer,configured,account) {return Ok(Some(plan));}
                 }
-                if install.is_some() {
-                    download_preview=Some((id.to_owned(),install_preview::DownloadPreview::start(profile,configured,offer)?));
+                if play.is_some() || install.is_some() {
+                    observed_preview=Some((id.to_owned(),install_preview::ObservedPreview::start(profile,configured,offer)?));
                     return Ok(None);
                 }
                 install_previews.remove(offer);

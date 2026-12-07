@@ -144,20 +144,24 @@ impl Queue {
         Self::spawn(profile, configured, selection, id, false, Some((account,row)), None)
     }
     pub(super) fn start_during_play(profile:&Path,configured:&str,s:Selection<'_>,id:String,account:String,row:Value,transfer:crate::core_install::PlayTransfer)->io::Result<Self> {
-        if s.parent.is_some() || !s.addons.is_empty() || account!=transfer.account {
-            return Err(invalid("Only a new standalone game for the active Store account can download during Play"));
+        if s.parent.is_some() || account!=transfer.account {
+            return Err(invalid("The queued base installation does not match the running session's Store account"));
         }
         Self::spawn(profile,configured,s,id,false,Some((account,row)),Some(transfer))
     }
-    pub(super) fn start_bound_content(profile:&Path,configured:&str,parent:&str,product:&str,id:&str,key:&str,account:&str,content:Option<&str>)->io::Result<Self> {
+    pub(super) fn start_bound_content(profile:&Path,configured:&str,parent:&str,product:&str,id:&str,key:&str,account:&str,content:Option<&str>,during_play:Option<crate::core_install::PlayTransfer>)->io::Result<Self> {
         let (actual,imported)=crate::core_game_content::queued_target(profile,parent)?;
         if actual!=key {return Err(invalid("The queued add-on parent changed"));}
-        if imported {return Self::start_queued_content(profile,configured,parent,product,id,key,account,content);}
+        if during_play.as_ref().is_some_and(|transfer|transfer.account!=account) {return Err(invalid("The Store account changed"));}
+        if imported {return match during_play {
+            Some(transfer)=>Self::start_queued_content_during_play(profile,configured,parent,product,id,key,account,content,transfer),
+            None=>Self::start_queued_content(profile,configured,parent,product,id,key,account,content),
+        };}
         let cid=content.filter(|s|content_id(s)).ok_or_else(||invalid("Choose a verified add-on package"))?;
         let market=effective_market(configured).ok_or_else(||invalid("Store market changed"))?;
         let s=Selection{offer:product,content:cid,market:&market,library:"default",addons:vec![],parent:Some(parent.into()),parent_key:Some(key.into())};
         let row=json!({"id":id,"title":product,"productId":product,"kind":"content","gameId":parent,"status":"queued","destination":null});
-        Self::spawn(profile,configured,s,id.into(),false,Some((account.into(),row)),None)
+        Self::spawn(profile,configured,s,id.into(),false,Some((account.into(),row)),during_play)
     }
     /// Read only the persisted row. A live worker projection cannot authorize recovery.
     pub(super) fn checkpoint(profile:&Path,id:&str)->io::Result<(Value,String,String)> {
@@ -386,17 +390,11 @@ fn perform(
         return Err(invalid("The Store market changed"));
     }
     if let Some(parent) = s.parent {
-        let p = crate::core_content_install::Prepared::capture(
-            &profile,
-            configured,
-            s.market,
-            &parent,
-            Addon {
-                product: s.offer.into(),
-                content: s.content.into(),
-            },
-            None,
-        )?;
+        let addon=Addon{product:s.offer.into(),content:s.content.into()};
+        let p=match during_play.as_ref(){
+            Some(transfer)=>crate::core_content_install::Prepared::capture_during_play(&profile,configured,s.market,&parent,addon,transfer)?,
+            None=>crate::core_content_install::Prepared::capture(&profile,configured,s.market,&parent,addon,None)?,
+        };
         if account.is_some_and(|expected|!p.account_matches(expected)) || s.parent_key.as_ref().is_some_and(|key|
             !crate::core_game_content::queued_target(&profile,&parent).is_ok_and(|(actual,imported)|!imported&&actual==*key)) {
             return Err(invalid("The queued add-on account or parent changed"));
@@ -409,14 +407,18 @@ fn perform(
         row.lock().unwrap()["title"] = p.title.clone().into();
         set_destination(row, &command);
         *play_loan.lock().unwrap() = p.lend_play(&command).ok();
-        let result=drive_with_limit(&profile, live, &mut command, |c|Job::spawn(c,receipt),row,rx);
+        let result=drive_with_limit(&profile, live, &mut command, |c|{
+            p.check_before_spawn(configured,id,&receipt,c)?;
+            Job::spawn(c,receipt)
+        },row,rx);
         *play_loan.lock().unwrap() = None;
         result?;
         return Ok(());
     }
+    let bundle_play=if s.addons.is_empty(){None}else{during_play.as_ref().map(crate::core_install::PlayTransfer::duplicate).transpose()?};
     let (addons, bundle_lease, bundle_account) = {
         let p = match during_play {
-            Some(transfer)=>Prepared::capture_during_play(&profile,configured,s.market,s.offer,s.content,s.library,transfer)?,
+            Some(transfer)=>Prepared::capture_during_play(&profile,configured,s.market,s.offer,s.content,s.library,&s.addons,transfer)?,
             None=>Prepared::capture_bundle(&profile,configured,s.market,s.offer,s.content,s.library,&s.addons)?,
         };
         if account.is_some_and(|account|!p.account_matches(account)) {
@@ -432,7 +434,10 @@ fn perform(
         // All future writes in the bundle must remain outside the game even
         // after Play clones this lease and the current base worker has exited.
         *play_loan.lock().unwrap()=bundle_play_loan(&command, &p, id).ok();
-        let transfer=drive_with_limit(&profile, live, &mut command, |c|Job::spawn(c,receipt),row,rx);
+        let transfer=drive_with_limit(&profile, live, &mut command, |c|{
+            p.check_play_path(&receipt.streaming_destination()?)?;
+            Job::spawn(c,receipt)
+        },row,rx);
         *play_loan.lock().unwrap()=None;
         if !transfer? {return Ok(());}
         (p.addons.clone(), (!p.addons.is_empty()).then(||p.lease().try_clone()).transpose()?, p.account().to_owned())
@@ -453,14 +458,10 @@ fn perform(
             let mut state = row.lock().unwrap();
             *state = json!({"id":child,"title":addon.product,"productId":addon.product,"kind":"content","gameId":id,"status":"queued","phase":"addon-preparing","destination":null,"contentStep":index+1,"contentCount":addons.len()});
         }
-        let p = crate::core_content_install::Prepared::capture(
-            &profile,
-            configured,
-            s.market,
-            id,
-            addon.clone(),
-            bundle_lease.as_ref(),
-        )?;
+        let p=match bundle_play.as_ref(){
+            Some(transfer)=>crate::core_content_install::Prepared::capture_during_play(&profile,configured,s.market,id,addon.clone(),transfer)?,
+            None=>crate::core_content_install::Prepared::capture(&profile,configured,s.market,id,addon.clone(),bundle_lease.as_ref())?,
+        };
         if !p.account_matches(&bundle_account) {
             return Err(invalid("The current Store account no longer matches this queued add-on"));
         }
@@ -468,7 +469,10 @@ fn perform(
         row.lock().unwrap()["title"] = p.title.clone().into();
         set_destination(row, &command);
         *play_loan.lock().unwrap() = protect_bundle_stages(p.lend_play(&command), &command, id, &addons[index+1..]).ok();
-        let result=drive_with_limit(&profile, live, &mut command, |c|Job::spawn(c,receipt),row,rx);
+        let result=drive_with_limit(&profile, live, &mut command, |c|{
+            p.check_before_spawn(configured,&child,&receipt,c)?;
+            Job::spawn(c,receipt)
+        },row,rx);
         *play_loan.lock().unwrap() = None;
         if !result? {
             return Ok(());

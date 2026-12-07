@@ -39,15 +39,15 @@ const RESOLVER: RpcError = (
     true,
 );
 const PROFILE_BUSY: RpcError = ("PROFILE_BUSY", "The private launcher profile is busy.", true);
-const DOWNLOAD_LICENSE_BUSY: RpcError = (
+const OBSERVE_LICENSE_BUSY: RpcError = (
     "PROFILE_BUSY",
-    "Store licenses cannot be refreshed during the active download. Try again after it finishes.",
+    "Store licenses cannot be checked right now. Try again, or finish the active game or download first.",
     true,
 );
 
-pub(super) const NEED_PREVIEW_AFTER_PLAY: RpcError = (
-    "INSTALL_PLAN_AFTER_PLAY",
-    "Check this package after the current game closes. No recent checked selection is available.",
+pub(super) const NEED_CURRENT_PREVIEW: RpcError = (
+    "INSTALL_PLAN_REQUIRED",
+    "The checked installation selection is missing or no longer current. Open the installation again.",
     true,
 );
 
@@ -56,6 +56,7 @@ struct Entry {
     configured: String,
     checked: Instant,
     plan: Value,
+    observed: Option<(DateTime<Utc>, StoreReadScope)>,
 }
 
 /// These are display/selection records, not reusable Steam or Store rights.
@@ -74,6 +75,10 @@ impl RecentPreviews {
         self.0.retain(|entry| entry.plan["rootProductId"] != offer);
     }
     pub(super) fn remember(&mut self, account: String, configured: &str, plan: &Value) {
+        self.store(account, configured, plan, None);
+    }
+    fn store(&mut self, account: String, configured: &str, plan: &Value, observed: Option<(DateTime<Utc>, StoreReadScope)>) {
+        self.0.retain(|entry| entry.account != account || entry.configured != configured || entry.plan["rootProductId"] != plan["rootProductId"]);
         if plan["choices"].as_array().is_none_or(Vec::is_empty) {
             return;
         }
@@ -85,9 +90,10 @@ impl RecentPreviews {
             configured: configured.into(),
             checked: Instant::now(),
             plan: plan.clone(),
+            observed,
         });
     }
-    fn lookup(&self, offer: &str, configured: &str, account: Option<&str>) -> Option<&Value> {
+    fn lookup(&self, profile: &Path, offer: &str, configured: &str, account: Option<&str>) -> Option<&Value> {
         let market = rights::effective_market(configured)?;
         self.0
             .iter()
@@ -97,39 +103,23 @@ impl RecentPreviews {
                     && entry.checked.elapsed() < Duration::from_secs(600)
                     && entry.plan["rootProductId"] == offer
                     && entry.plan["market"] == market
+                    && entry.observed.as_ref().is_none_or(|(expires,scope)| *expires > Utc::now() && scope.market_current(profile,configured))
             })
             .map(|entry| &entry.plan)
     }
     pub(super) fn during_play(
         &self,
+        profile: &Path,
         offer: &str,
         configured: &str,
         account: Option<&str>,
-    ) -> Result<Value, RpcError> {
-        let mut plan = self
-            .lookup(offer, configured, account)
-            .ok_or(NEED_PREVIEW_AFTER_PLAY)?
-            .clone();
-        // Disk capacity is not a reservation and can change during the game.
-        if let Some(object) = plan.as_object_mut() {
-            object.remove("availableBytes");
-        }
-        for row in plan["gameLibraries"]["locations"]
-            .as_array_mut()
-            .into_iter()
-            .flatten()
-        {
-            if let Some(object) = row.as_object_mut() {
-                object.remove("availableBytes");
-            }
-        }
-        plan["deferredDuringPlay"] = true.into();
-        Ok(plan)
+    ) -> Option<Value> {
+        self.lookup(profile,offer,configured,account).cloned().map(play_view)
     }
-    pub(super) fn permits(&self, request: &Value, configured: &str, account: &str) -> bool {
+    pub(super) fn permits(&self, profile:&Path, request: &Value, configured: &str, account: &str) -> bool {
         let Some(plan) = request["productId"]
             .as_str()
-            .and_then(|offer| self.lookup(offer, configured, Some(account)))
+            .and_then(|offer| self.lookup(profile, offer, configured, Some(account)))
         else {
             return false;
         };
@@ -165,6 +155,16 @@ impl RecentPreviews {
                 })
             })
     }
+}
+
+fn play_view(mut plan:Value)->Value {
+    // Capacity is rechecked at dispatch, not reserved by a selection preview.
+    if let Some(object)=plan.as_object_mut() {object.remove("availableBytes");}
+    if let Some(rows)=plan.get_mut("gameLibraries").and_then(|libraries|libraries.get_mut("locations")).and_then(Value::as_array_mut) {
+        for row in rows {if let Some(object)=row.as_object_mut() {object.remove("availableBytes");}}
+    }
+    plan["duringPlay"]=true.into();
+    plan
 }
 
 fn licensed(proof: &LibraryProof, product: &str, now: DateTime<Utc>) -> bool {
@@ -331,12 +331,12 @@ fn build_plan(
 }
 
 #[derive(Default)]
-struct DownloadPreviewIo {
+struct PreviewIo {
     cancelled: AtomicBool,
     helper: Mutex<()>,
 }
 
-impl DownloadPreviewIo {
+impl PreviewIo {
     fn cancelled(&self) -> bool { self.cancelled.load(Ordering::Acquire) }
 
     fn check(&self) -> Result<(), RpcError> {
@@ -357,63 +357,64 @@ impl DownloadPreviewIo {
     }
 }
 
-struct DownloadPlan {
+struct ObservedPlan {
     value: Value,
     account: String,
     expires: DateTime<Utc>,
     scope: StoreReadScope,
 }
 
-impl DownloadPlan {
-    fn publish(self, profile: &Path, configured: &str, account: Option<&str>) -> Result<Value, RpcError> {
+impl ObservedPlan {
+    fn publish(self, profile: &Path, configured: &str, account: Option<&str>, previews: &mut RecentPreviews, playing:bool) -> Result<Value, RpcError> {
         if account != Some(self.account.as_str()) || self.expires <= Utc::now()
             || !self.scope.market_current(profile, configured)
         {
             return Err(STALE);
         }
-        Ok(self.value)
+        previews.store(self.account,configured,&self.value,Some((self.expires,self.scope)));
+        Ok(if playing {play_view(self.value)}else{self.value})
     }
 }
 
 /// A selection preview, never a proof for starting a payload writer. A job
-/// admitted during a transfer cannot renew credentials even if that transfer ends.
-pub(super) struct DownloadPreview {
+/// admitted during Play or a transfer cannot renew credentials after it ends.
+pub(super) struct ObservedPreview {
     configured: String,
-    io: Arc<DownloadPreviewIo>,
-    worker: Option<JoinHandle<Result<DownloadPlan, RpcError>>>,
+    io: Arc<PreviewIo>,
+    worker: Option<JoinHandle<Result<ObservedPlan, RpcError>>>,
 }
 
-impl DownloadPreview {
+impl ObservedPreview {
     pub(super) fn start(profile: &Path, configured: &str, offer: &str) -> Result<Self, RpcError> {
         let market = rights::effective_market(configured)
             .ok_or_else(|| access_error(VerifyError::MarketRequired))?;
         let (profile, worker_configured, offer) = (profile.to_owned(), configured.to_owned(), offer.to_owned());
-        let io = Arc::new(DownloadPreviewIo::default());
+        let io = Arc::new(PreviewIo::default());
         let worker_io = io.clone();
         let worker = thread::Builder::new().name("nexus-install-preview".into()).spawn(move || {
-            observe_download(&profile, &worker_configured, &market, &offer, &worker_io)
+            observe(&profile, &worker_configured, &market, &offer, &worker_io)
         }).map_err(|_| RESOLVER)?;
         Ok(Self { configured: configured.into(), io, worker: Some(worker) })
     }
 
-    pub(super) fn poll(&mut self, profile: &Path, configured: &str, account: Option<&str>)
+    pub(super) fn poll(&mut self, profile: &Path, configured: &str, account: Option<&str>, previews:&mut RecentPreviews, playing:bool)
         -> Option<Result<Value, RpcError>>
     {
         if !self.worker.as_ref()?.is_finished() { return None; }
         let result = self.worker.take()?.join().unwrap_or(Err(RESOLVER)).and_then(|plan| {
             if self.configured != configured { return Err(STALE); }
-            plan.publish(profile, configured, account)
+            plan.publish(profile, configured, account, previews, playing)
         });
         Some(result)
     }
 }
 
-impl Drop for DownloadPreview {
+impl Drop for ObservedPreview {
     fn drop(&mut self) { self.io.settle(); }
 }
 
-fn observe_download(profile: &Path, configured: &str, market: &str, offer: &str, io: &DownloadPreviewIo)
-    -> Result<DownloadPlan, RpcError>
+fn observe(profile: &Path, configured: &str, market: &str, offer: &str, io: &PreviewIo)
+    -> Result<ObservedPlan, RpcError>
 {
     io.check()?;
     let owner = fs::metadata("/proc/self").map_err(|_| UNSAFE)?.uid();
@@ -429,7 +430,7 @@ fn observe_download(profile: &Path, configured: &str, market: &str, offer: &str,
     check_scope()?;
     let (proof, binding) = io.local(|| {
         rights::display_proof(profile, configured, false, || io.cancelled()).map_err(|error| {
-            if error == VerifyError::ProfileBusy { DOWNLOAD_LICENSE_BUSY } else { access_error(error) }
+            if error == VerifyError::ProfileBusy { OBSERVE_LICENSE_BUSY } else { access_error(error) }
         })
     })?;
     let binding = binding.ok_or(STALE)?;
@@ -446,7 +447,7 @@ fn observe_download(profile: &Path, configured: &str, market: &str, offer: &str,
         }
         check_scope()
     })?;
-    Ok(DownloadPlan { value, account: proof.account, expires: proof.expiry, scope })
+    Ok(ObservedPlan { value, account: proof.account, expires: proof.expiry, scope })
 }
 
 #[cfg(test)]
@@ -458,7 +459,8 @@ mod tests {
     const OTHER: &str = "AAA000000003";
 
     #[test]
-    fn download_preview_only_publishes_to_the_same_store_context_under_a_held_lease() {
+    fn fresh_preview_during_play_enqueues_only_the_checked_selection_under_a_held_lease() {
+        use crate::core_install_queue::{waiting::Waiting, Selection};
         use sha2::{Digest, Sha256};
         use std::{io::Write, os::unix::fs::{DirBuilderExt, OpenOptionsExt}};
 
@@ -480,16 +482,41 @@ mod tests {
         let owner = fs::metadata("/proc/self").unwrap().uid();
         let held = preview_directory(&profile, owner).unwrap();
         held.try_lock().unwrap();
-        let value = json!({"rootProductId":OFFER,"market":"CZ","choices":[{"productId":BASE}]});
+        let content = "12345678-1234-abcd-9876-123456789abc";
+        let value = json!({"rootProductId":OFFER,"market":"CZ","availableBytes":200,
+            "gameLibraries":{"locations":[{"id":"default","available":true,"availableBytes":200}]},
+            "choices":[{"productId":BASE,"contentId":content}]});
         let result = || {
             let scope = StoreReadScope::capture(&profile).unwrap();
             assert!(scope.committed_account());
-            DownloadPlan { value: value.clone(), account: "fixture".into(),
+            ObservedPlan { value: value.clone(), account: "fixture".into(),
                 expires: Utc::now() + chrono::Duration::minutes(1), scope }
         };
-        assert_eq!(result().publish(&profile, "CZ", Some("fixture")), Ok(value.clone()));
-        assert_eq!(result().publish(&profile, "US", Some("fixture")), Err(STALE));
-        assert_eq!(result().publish(&profile, "CZ", Some("other")), Err(STALE));
+        let mut previews=RecentPreviews::default();
+        assert!(previews.during_play(&profile,OFFER,"CZ",Some("fixture")).is_none());
+        let observed=result();
+        let worker=thread::spawn(move || Ok(observed));
+        let mut preview=ObservedPreview{configured:"CZ".into(),io:Arc::new(PreviewIo::default()),worker:Some(worker)};
+        let deadline=Instant::now()+Duration::from_secs(2);
+        let response=loop {
+            if let Some(result)=preview.poll(&profile,"CZ",Some("fixture"),&mut previews,true) {break result.unwrap();}
+            assert!(Instant::now()<deadline);
+            thread::park_timeout(Duration::from_millis(1));
+        };
+        assert_eq!(response,play_view(value.clone()));
+        assert!(response.get("availableBytes").is_none());
+        let request=json!({"productId":OFFER,"selectionMarket":"CZ","selectedContentId":content,"libraryId":"default"});
+        assert!(previews.permits(&profile,&request,"CZ","fixture"));
+        let mut wrong=request.clone();wrong["selectedContentId"]="22345678-1234-abcd-9876-123456789abc".into();
+        assert!(!previews.permits(&profile,&wrong,"CZ","fixture"));
+        let mut waiting=Waiting::restore(&profile);
+        waiting.attach(&profile).unwrap();
+        let row=waiting.enqueue(Selection::parse(&[request.clone()],"CZ").unwrap(),"CZ","fixture",None,&[]).unwrap();
+        assert_eq!(row["status"],"queued");
+        assert!(row["destination"].is_null());
+        assert_eq!(result().publish(&profile,"CZ",Some("fixture"),&mut previews,false),Ok(value.clone()));
+        assert_eq!(result().publish(&profile,"US",Some("fixture"),&mut previews,true),Err(STALE));
+        assert_eq!(result().publish(&profile,"CZ",Some("other"),&mut previews,true),Err(STALE));
         assert!(preview_directory(&profile, owner).unwrap().try_lock().is_err());
         assert!(!profile.join("Games").exists());
         assert_eq!(fs::read(&account_record).unwrap(), b"fixture ciphertext");
@@ -498,13 +525,14 @@ mod tests {
         let next = ciphertext.join("fixture-new-account-record");
         write_private(&next);
         fs::rename(next, account_record).unwrap();
-        assert_eq!(in_flight.publish(&profile, "CZ", Some("fixture")), Err(STALE));
+        assert_eq!(in_flight.publish(&profile,"CZ",Some("fixture"),&mut previews,true),Err(STALE));
+        assert!(!previews.permits(&profile,&request,"CZ","fixture"));
     }
 
     #[test]
-    fn dropping_download_preview_settles_local_helpers_but_not_public_work() {
+    fn dropping_observed_preview_settles_local_helpers_but_not_public_work() {
         use std::sync::mpsc;
-        let io = Arc::new(DownloadPreviewIo::default());
+        let io = Arc::new(PreviewIo::default());
         let worker_io = io.clone();
         let (entered, entered_rx) = mpsc::channel();
         let (release, release_rx) = mpsc::channel();
@@ -526,8 +554,8 @@ mod tests {
             Err(STALE)
         });
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let mut job = DownloadPreview { configured: "CZ".into(), io, worker: Some(worker) };
-        assert!(job.poll(Path::new("/unused"), "CZ", Some("fixture")).is_none());
+        let mut job = ObservedPreview { configured: "CZ".into(), io, worker: Some(worker) };
+        assert!(job.poll(Path::new("/unused"), "CZ", Some("fixture"), &mut RecentPreviews::default(), true).is_none());
         drop(job);
         release.send(()).unwrap();
         assert_eq!(outcome_rx.recv_timeout(Duration::from_secs(2)).unwrap(), Err(STALE));
@@ -609,22 +637,19 @@ mod tests {
             "gameLibraries":{"locations":[{"id":"default","available":true,"availableBytes":200},{"id":"unavailable","available":false}]},
             "choices":[{"contentId":content,"productId":BASE,"addons":[{"productId":OTHER,"contentId":addon,"installable":true}]}]});
         let mut cached = RecentPreviews::default();
-        assert_eq!(
-            cached.during_play(OFFER, "CZ", Some("fixture")),
-            Err(NEED_PREVIEW_AFTER_PLAY)
-        );
+        assert!(cached.during_play(&profile,OFFER,"CZ",Some("fixture")).is_none());
         cached.remember("fixture".into(), "CZ", &plan);
-        let ready = cached.during_play(OFFER, "CZ", Some("fixture")).unwrap();
-        assert_eq!(ready["deferredDuringPlay"], true);
+        let ready = cached.during_play(&profile,OFFER,"CZ",Some("fixture")).unwrap();
+        assert_eq!(ready["duringPlay"], true);
         assert!(ready.get("availableBytes").is_none());
         assert!(ready["gameLibraries"]["locations"][0]
             .get("availableBytes")
             .is_none());
-        assert!(cached.during_play(OFFER, "US", Some("fixture")).is_err());
-        assert!(cached.during_play(OFFER, "CZ", Some("other")).is_err());
+        assert!(cached.during_play(&profile,OFFER,"US",Some("fixture")).is_none());
+        assert!(cached.during_play(&profile,OFFER,"CZ",Some("other")).is_none());
         let request = json!({"productId":OFFER,"selectionMarket":"CZ","selectedContentId":content,"libraryId":"default",
             "selectedAddons":[{"productId":OTHER,"contentId":addon}]});
-        assert!(cached.permits(&request, "CZ", "fixture"));
+        assert!(cached.permits(&profile,&request,"CZ","fixture"));
         for (key, replacement) in [
             ("productId", json!(BASE)),
             ("selectedContentId", json!(addon)),
@@ -636,7 +661,7 @@ mod tests {
         ] {
             let mut bad = request.clone();
             bad[key] = replacement;
-            assert!(!cached.permits(&bad, "CZ", "fixture"));
+            assert!(!cached.permits(&profile,&bad,"CZ","fixture"));
         }
         let args = [request];
         let mut waiting = Waiting::restore(&profile);
@@ -673,7 +698,7 @@ mod tests {
             )
             .is_err());
         cached.0.front_mut().unwrap().checked = Instant::now() - Duration::from_secs(601);
-        assert!(!cached.permits(&args[0], "CZ", "fixture"));
+        assert!(!cached.permits(&profile,&args[0],"CZ","fixture"));
     }
 
     #[test]

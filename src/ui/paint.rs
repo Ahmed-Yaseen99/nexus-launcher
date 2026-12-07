@@ -1512,7 +1512,7 @@ fn paint_queue(ctrl: &mut Controller, ui: &App) {
     ui.set_queue_progress_note(if !ctrl.implemented("start-install") {
         t.text("Starting new downloads is not available in this build.")
     } else if ctrl.game_delays_installs() && tasks.iter().any(|task|task.status=="queued") {
-        t.text_cs("Queued downloads start after the game closes.","Přenosy ve frontě se spustí po ukončení hry.")
+        t.text_cs("Downloads that overlap the running game wait until it closes.","Přenosy, které by zasáhly do spuštěné hry, počkají na její ukončení.")
     } else if snapshot.flag("downloadProgressSupported") == Some(false) {
         t.t("ui.update_the_nexus_backend_in_settings_for_numeric_0385fd0")
     } else { String::new() }.into());

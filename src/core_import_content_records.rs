@@ -3,7 +3,7 @@
 use super::*;
 use std::io::Read;
 const PREFIX:&str="rust-import-content-";
-fn name(id:&str)->io::Result<String>{if !slug(id){return Err(invalid("Invalid imported-content task"));}Ok(format!("{PREFIX}{id}.json"))}
+pub(super) fn name(id:&str)->io::Result<String>{if !slug(id){return Err(invalid("Invalid imported-content task"));}Ok(format!("{PREFIX}{id}.json"))}
 fn file(dir:&File,id:&str)->io::Result<File>{let f=OpenOptions::new().read(true).custom_flags(FLAGS).open(beneath(dir).join(name(id)?))?;let m=f.metadata()?;if !m.is_file()||m.uid()!=owner()?||m.nlink()!=1||m.mode()&0o077!=0||m.len()>32*1024||m.len()==0{return Err(invalid("Unsafe imported-content journal"));}Ok(f)}
 pub(super) fn read(dir:&File,id:&str)->io::Result<Value>{let mut bytes=Vec::new();file(dir,id)?.take(32*1024+1).read_to_end(&mut bytes)?;if bytes.len()>32*1024{return Err(invalid("Imported-content journal too large"));}let row:Value=serde_json::from_slice(&bytes).map_err(|_|invalid("Invalid imported-content journal"))?;if row["schema"]!=1||row["kind"]!="imported-content"||row["id"]!=id||!row["productId"].as_str().is_some_and(rights::product_id)||row["metadata"]["productId"]!=row["productId"]||!row["metadata"]["contentId"].as_str().is_some_and(crate::core_package_plan::content_id)||!row["market"].as_str().is_some_and(rights::market_code)||!matches!(row["state"].as_str(),Some("prepared"|"complete")){return Err(invalid("Invalid imported-content identity"));}Ok(row)}
 pub(super) fn version(dir:&File,id:&str)->io::Result<String>{let m=file(dir,id)?.metadata()?;Ok(format!("{}:{}:{}:{}:{}:{}:{}",m.dev(),m.ino(),m.ctime(),m.ctime_nsec(),m.mtime(),m.mtime_nsec(),m.len()))}

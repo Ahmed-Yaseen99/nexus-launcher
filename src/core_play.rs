@@ -293,7 +293,7 @@ pub(crate) struct Session {
     runner_exe: File,
     _runner_dir: tempfile::TempDir,
     _lease: File,
-    transfer_scope: Option<(String,PathBuf)>,
+    transfer_scope: Option<(String,crate::core_install::PlayPaths)>,
     _prefix: Option<crate::core_proton::Prepared>,
     _runtime_lease: Option<File>,
     next_exit_check: Instant,
@@ -452,6 +452,7 @@ impl Session {
         let mut invite_unavailable = if offline {"offline"} else {"unsupported-runtime"};
         let mut runtime_lease=None;
         let mut transfer_paths=Vec::new();
+        let mut transfer_possible=!offline && override_runtime.is_none();
         let mut imported_content=None;
         let mut native_content=None;
         // Resolved once from the preference and the captured runtime. The
@@ -480,8 +481,8 @@ impl Session {
             // Fail before any prefix preparation: an unavailable disable must
             // never change the prefix or start a half-configured session.
             cloud_saves_disabled = cloud_save_policy(game, &context.runtime)?;
+            transfer_paths.extend([path.clone(),context.paths.compatibility.clone(),context.paths.legacy_wine.clone(),root.clone()]);
             if let Some(transfer)=download.as_ref() {
-                transfer_paths.extend([path.clone(),context.paths.compatibility.clone(),context.paths.legacy_wine.clone(),root.clone()]);
                 if game["origin"]=="import" {
                     // Capture once. If optional discovery failed (or found
                     // nothing), Play will not consume the DLC location.
@@ -672,15 +673,23 @@ impl Session {
         if game["origin"] == "import" {
             match imported_content.unwrap_or_else(||crate::core_legacy_content::roots(game)) {
                 Ok(content)=>{
+                    transfer_paths.extend(content.protected_bucket);
                     if !content.paths.is_empty(){command.env("XODUS_CONTENT_ROOTS",content.paths.join(";"));}
                     if !content.products.is_empty(){command.env("NEXUS_RELATED_PRODUCT_IDS",content.products.join(","));}
                 },
-                Err(_)=>language_warnings.push("Original managed DLC discovery is unavailable. The base game can continue, but some installed content may not appear."),
+                Err(_)=>{
+                    transfer_possible=false;
+                    language_warnings.push("Original managed DLC discovery is unavailable. The base game can continue, but some installed content may not appear.");
+                },
             }
         } else {
             let content = match native_content {
                 Some(roots)=>roots,
-                None=>crate::core_install_state::content_roots(profile,&lease,owner,id)?.0,
+                None=>{
+                    let (roots,paths)=crate::core_install_state::content_roots(profile,&lease,owner,id)?;
+                    transfer_paths.extend(paths);
+                    roots
+                },
             };
             if !content.is_empty() {
                 command.env("XODUS_CONTENT_ROOTS", content.join(";"));
@@ -695,9 +704,9 @@ impl Session {
         ]);
         check()?;
         game_path(profile, game)?;
+        transfer_paths.extend([compat.clone(),runtime.path.clone(),runner_dir.path().to_path_buf()]);
         if let Some(transfer)=download.as_ref() {
             if !transfer.permits_account(&status(profile)?,game) {return Err(invalid("The Store account changed before launch"));}
-            transfer_paths.extend([compat.clone(),runtime.path.clone()]);
             transfer.check_paths(&transfer_paths.iter().map(PathBuf::as_path).collect::<Vec<_>>())?;
         }
         access.recheck(profile,&lease)?;
@@ -728,6 +737,12 @@ impl Session {
             }
         }
         check()?;
+        // A missing/unverifiable footprint must not prevent ordinary Play,
+        // but must disable lending this session to a new payload writer.
+        let transfer_scope=auth["username"].as_str().filter(|_|transfer_possible).and_then(|account| {
+            transfer_paths.sort();transfer_paths.dedup();
+            crate::core_install::PlayPaths::capture(transfer_paths).ok().map(|paths|(account.to_owned(),paths))
+        });
         command.stderr(Stdio::from(log)).process_group(0);
         let child = command.spawn()?;
         let guide_process = crate::guide_process::GuideProcess::capture(child.id());
@@ -740,7 +755,7 @@ impl Session {
             runner_exe,
             _runner_dir: runner_dir,
             _lease: lease,
-            transfer_scope: (!offline && override_runtime.is_none()).then(||auth["username"].as_str().map(|owner|(owner.to_owned(),path.clone()))).flatten(),
+            transfer_scope,
             _prefix: prepared,
             _runtime_lease: runtime_lease,
             next_exit_check: Instant::now(),
@@ -845,11 +860,11 @@ impl Session {
         }
     }
     pub(crate) fn transfer_lease(&self,auth:&Value)->Option<crate::core_install::PlayTransfer> {
-        let (account,path)=self.transfer_scope.as_ref()?;
+        let (account,protected)=self.transfer_scope.as_ref()?;
         if self.finalizing || self.settled || auth["running"]==true || auth["stored"]!=true
             || auth["username"].as_str()!=Some(account.as_str()) {return None;}
         Some(crate::core_install::PlayTransfer{lease:self._lease.try_clone().ok()?,account:account.clone(),
-            protected:[path.clone(),self.compat.clone(),self.runtime.path.clone()]})
+            protected:protected.clone()})
     }
     pub(crate) fn send_game_invite(&mut self, operation: &str, player: &str, peer: &str, auth: &Value) -> io::Result<()> {
         self.owned_invitation(operation, player, auth)?.queue(peer)

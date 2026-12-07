@@ -2,7 +2,7 @@
 //! the same owned game using its existing recovery files. No separate payload UI.
 use super::*;
 use crate::core::{beneath, profile_directory};
-use crate::core_install::DownloadPlay;
+use crate::core_install::{DownloadPlay, PlayTransfer};
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
@@ -11,6 +11,14 @@ use std::{
 
 const PREFIX: &str = "rust-game-update-";
 const MAX: u64 = 32768;
+
+pub(super) fn requires_recovery(path:&Path)->io::Result<bool> {
+    match fs::symlink_metadata(path.join(".nexus-update-incomplete-v1")) {
+        Ok(_)=>Ok(true),
+        Err(error) if error.kind()==io::ErrorKind::NotFound=>Ok(false),
+        Err(error)=>Err(error),
+    }
+}
 
 fn owner() -> io::Result<u32> {
     Ok(fs::metadata("/proc/self")?.uid())
@@ -272,13 +280,148 @@ pub(super) fn valid_queued_target(row:&Value,id:&str)->bool {
         && ["device","inode"].iter().all(|&key|row[key].as_str().is_some_and(|s|s.parse::<u64>().is_ok()))
 }
 
+fn validate_play_lease(profile: &Path, uid: u32, lease: &File) -> io::Result<()> {
+    if crate::core_entitlements::lease_owner(profile, lease).ok() != Some(uid) {
+        return Err(invalid("The running game no longer owns this profile"));
+    }
+    Ok(())
+}
+
+fn check_play_target(
+    prepared: &Prepared,
+    profile: &Path,
+    uid: u32,
+    binding: &Value,
+    path: &Path,
+) -> io::Result<()> {
+    validate_play_lease(profile, uid, prepared.lease())?;
+    checked_game(profile, prepared.lease(), uid, binding)?;
+    prepared.check_play_path(path)
+}
+
+fn check_play_update_outputs(path:&Path, dir:&File, uid:u32)->io::Result<()> {
+    use std::{io::Read, os::unix::ffi::OsStrExt};
+    use crate::core_install_state::evidence::mount_id;
+
+    // The pinned streaming SDK stages package files before replacing them,
+    // but opens its root cache directly with truncate. Reject aliases at its
+    // fixed leaves, and submounts that could redirect a package path.
+    let mount=mount_id(dir)?;
+    let unsafe_output=||invalid("The update folder has unsafe scratch files or mounted paths and cannot be updated during Play");
+    if requires_recovery(&beneath(dir))? {return Err(invalid("An interrupted update must wait until the game closes"));}
+    let mut mounts=Vec::new();
+    File::open("/proc/self/mountinfo")?.take(4*1024*1024+1).read_to_end(&mut mounts)?;
+    if mounts.len()>4*1024*1024 {return Err(unsafe_output());}
+    for line in mounts.split(|&byte|byte==b'\n').filter(|line|!line.is_empty()) {
+        let field=line.split(|&byte|byte==b' ').nth(4).ok_or_else(unsafe_output)?;
+        let mut decoded=Vec::with_capacity(field.len());
+        let mut bytes=field.iter().copied();
+        while let Some(byte)=bytes.next() {
+            if byte!=b'\\' {decoded.push(byte);continue;}
+            let a=bytes.next().filter(|ch|matches!(ch,b'0'..=b'3')).ok_or_else(unsafe_output)?-b'0';
+            let b=bytes.next().filter(|ch|matches!(ch,b'0'..=b'7')).ok_or_else(unsafe_output)?-b'0';
+            let c=bytes.next().filter(|ch|matches!(ch,b'0'..=b'7')).ok_or_else(unsafe_output)?-b'0';
+            decoded.push(a*64+b*8+c);
+        }
+        let ancestor=Path::new(std::ffi::OsStr::from_bytes(&decoded));
+        if ancestor!=path && ancestor.starts_with(path){return Err(unsafe_output());}
+    }
+    for leaf in [".xodus-streaming.msixvc",".xodus-streaming-tmp.msixvc",".nexus-streaming.lock",".nexus-streaming-v1.jsonl"] {
+        let file=match OpenOptions::new().read(true).custom_flags(nix::libc::O_NOFOLLOW|nix::libc::O_NONBLOCK).open(beneath(dir).join(leaf)) {
+            Ok(file)=>file,
+            Err(error) if error.kind()==io::ErrorKind::NotFound && leaf!=".xodus-streaming.msixvc"=>continue,
+            Err(_)=>return Err(unsafe_output()),
+        };
+        let m=file.metadata()?;
+        if !m.is_file() || m.uid()!=uid || m.mode()&0o002!=0 || m.nlink()!=1 || mount_id(&file)?!=mount {
+            return Err(unsafe_output());
+        }
+    }
+    Ok(())
+}
+
+fn arm_play_update_destination(
+    command: &mut std::process::Command,
+    path: &Path,
+    binding: &Value,
+) -> io::Result<()> {
+    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+
+    let dir = crate::core::directory(path)?;
+    let meta = dir.metadata()?;
+    let args: Vec<_> = command.get_args().collect();
+    let relative_output = matches!(args.as_slice(), [store, portable, profile, _, subcommand, offer, output, ..]
+        if *store == "--credential-store" && *portable == "portable" && *profile == "--profile"
+            && *subcommand == "streaming" && binding["productId"].as_str().is_some_and(|id| *offer == id) && *output == ".");
+    if binding["device"] != meta.dev().to_string()
+        || binding["inode"] != meta.ino().to_string()
+        || fs::read_link(beneath(&dir))? != path
+        || command.get_current_dir() != Some(path)
+        || !relative_output
+    {
+        return Err(invalid(
+            "The update command no longer matches the original game folder",
+        ));
+    }
+    check_play_update_outputs(path,&dir,meta.uid())?;
+    // The SDK uses the relative output for its payload and recovery files.
+    // Pin it to the checked directory even if the pathname changes at spawn.
+    // SAFETY: this runs in the forked child and only calls fchdir and reads errno.
+    unsafe {
+        command.pre_exec(move || {
+            if nix::libc::fchdir(dir.as_raw_fd()) == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        });
+    }
+    Ok(())
+}
+
 impl Queue {
     pub(super) fn start_queued_update(profile:&Path,configured:&str,binding:&Value,account:&str)->io::Result<Self> {
         let id=binding["id"].as_str().filter(|id|valid_queued_target(binding,id)).ok_or_else(||invalid("Invalid saved update target"))?;
         let uid=owner()?;let dir=profile_directory(profile,uid)?;
         checked_game(profile,&dir,uid,binding)?;
-        Self::spawn_update(profile,configured,id.into(),binding.clone(),false,Some(account.into()))
+        Self::spawn_update(profile,configured,id.into(),binding.clone(),false,Some(account.into()),None)
     }
+
+    pub(super) fn start_queued_update_during_play(
+        profile: &Path,
+        configured: &str,
+        binding: &Value,
+        account: &str,
+        transfer: PlayTransfer,
+    ) -> io::Result<Self> {
+        let id = binding["id"]
+            .as_str()
+            .filter(|id| valid_queued_target(binding, id))
+            .ok_or_else(|| invalid("Invalid saved update target"))?;
+        if account.is_empty() || transfer.account != account {
+            return Err(invalid(
+                "The running game's Store account does not match this queued update",
+            ));
+        }
+        let uid = owner()?;
+        validate_play_lease(profile, uid, &transfer.lease)?;
+        checked_game(profile, &transfer.lease, uid, binding)?;
+        let path=Path::new(binding["destination"].as_str().unwrap());
+        transfer.check_path(path)?;
+        transfer.check_directory_entry_write(profile)?;
+        transfer.check_path(&profile.join(name(id)?))?;
+        check_play_update_outputs(path,&crate::core::directory(path)?,uid)?;
+        Self::spawn_update(
+            profile,
+            configured,
+            id.into(),
+            binding.clone(),
+            false,
+            Some(account.into()),
+            Some(transfer),
+        )
+    }
+
     pub(super) fn recover_update(profile: &Path, configured: &str, id: &str, account:&str) -> io::Result<Self> {
         let uid = owner()?;
         let dir = profile_directory(profile, uid)?;
@@ -287,7 +430,7 @@ impl Queue {
             return Err(invalid("This update is already finished"));
         }
         checked_game(profile, &dir, uid, &row)?;
-        Self::spawn_update(profile, configured, id.into(), row, true, Some(account.into()))
+        Self::spawn_update(profile, configured, id.into(), row, true, Some(account.into()), None)
     }
     fn spawn_update(
         profile: &Path,
@@ -296,6 +439,7 @@ impl Queue {
         binding: Value,
         recovering: bool,
         queued_account: Option<String>,
+        during_play: Option<PlayTransfer>,
     ) -> io::Result<Self> {
         let row = Arc::new(Mutex::new(public_row(&binding, "queued")));
         let (send, rx) = mpsc::sync_channel(4);
@@ -311,7 +455,7 @@ impl Queue {
         let worker = thread::Builder::new()
             .name("nexus-game-update".into())
             .spawn(move || {
-                if let Err(error) = run(&profile, &market, &task, binding, recovering, queued_account.as_deref(), &shared, &rx, &transfer, &loan)
+                if let Err(error) = run(&profile, &market, &task, binding, recovering, queued_account.as_deref(), during_play, &shared, &rx, &transfer, &loan)
                 {
                     let mut row = shared.lock().unwrap();
                     row["status"] = "failed".into();
@@ -339,6 +483,7 @@ fn run(
     mut binding: Value,
     recovering: bool,
     queued_account: Option<&str>,
+    during_play: Option<PlayTransfer>,
     row: &Mutex<Value>,
     rx: &mpsc::Receiver<Control>,
     live: &Mutex<bool>,
@@ -347,14 +492,23 @@ fn run(
     let market = effective_market(configured)
         .ok_or_else(|| invalid("Choose a Store market before updating"))?;
     let uid = owner()?;
-    let dir = profile_directory(profile, uid)?;
+    let while_playing = during_play.is_some();
+    let ordinary_dir = (!while_playing)
+        .then(|| profile_directory(profile, uid))
+        .transpose()?;
     let offer = binding["productId"].as_str().unwrap().to_owned();
     let wanted = if recovering {
         Some(binding["contentId"].as_str().unwrap())
     } else {
         None
     };
-    let prepared = Prepared::capture_update(profile, configured, &market, &offer, wanted)?;
+    let prepared = match during_play {
+        Some(transfer) => Prepared::capture_update_during_play(
+            profile, configured, &market, &offer, wanted, transfer,
+        )?,
+        None => Prepared::capture_update(profile, configured, &market, &offer, wanted)?,
+    };
+    let dir = ordinary_dir.as_ref().unwrap_or_else(|| prepared.lease());
     if queued_account.is_some_and(|owner|!prepared.account_matches(owner)) {
         return Err(invalid("The current Store account no longer matches this queued update"));
     }
@@ -366,7 +520,7 @@ fn run(
             "The saved update belongs to another package, Store market or account",
         ));
     }
-    let game = checked_game(profile, &dir, uid, &binding)?;
+    let game = checked_game(profile, dir, uid, &binding)?;
     let path = PathBuf::from(binding["destination"].as_str().unwrap());
     let snapshot = crate::core::snapshot_including_hidden(profile)?;
     ensure_destination(profile, &snapshot, &game, &path)?;
@@ -377,7 +531,7 @@ fn run(
             .flatten()
             .any(|g| g["id"] == game["id"])
             || crate::core_import::inspect(&path)?["packageName"] != binding["packageName"]
-            || projection(&dir, uid)?
+            || projection(dir, uid)?
                 .iter()
                 .any(|r| r["gameId"] == game["id"] && r["status"] == "paused"))
     {
@@ -389,15 +543,20 @@ fn run(
         return Err(invalid("The installed update container is missing"));
     }
     let mut command = prepared.installed_update_command(configured, &path)?;
+    if while_playing {
+        check_play_target(&prepared, profile, uid, &binding, &path)?;
+        prepared.check_play_path(&profile.join(name(id)?))?;
+        check_play_update_outputs(&path,&crate::core::directory(&path)?,uid)?;
+    }
     if !recovering {
         binding["market"] = market.into();
         binding["contentId"] = content.into();
         binding["accountKey"] = account.into();
-        save(&dir, id, &binding, true)?;
+        save(dir, id, &binding, true)?;
     }
     let completion = Completion {
         profile,
-        dir: &dir,
+        dir,
         uid,
         id,
         binding,
@@ -407,13 +566,26 @@ fn run(
     }
     let loan = prepared.lend_play(&command).and_then(|loan| {
         // Only lend for the recorded directory identity; do not change transfer admission.
-        checked_game(profile, &dir, uid, &completion.binding)?;
+        checked_game(profile, dir, uid, &completion.binding)?;
         Ok(loan)
     }).ok();
     if let Ok(mut slot) = play_loan.lock() {
         *slot = loan;
     }
-    let result=drive_with_limit(profile,live,&mut command,|c|Job::spawn_installed_update(c,completion),row,rx);
+    let result = drive_with_limit(
+        profile,
+        live,
+        &mut command,
+        |command| {
+            if while_playing {
+                check_play_target(&prepared, profile, uid, &completion.binding, &path)?;
+                arm_play_update_destination(command, &path, &completion.binding)?;
+            }
+            Job::spawn_installed_update(command, completion)
+        },
+        row,
+        rx,
+    );
     if let Ok(mut slot) = play_loan.lock() {
         *slot = None;
     }

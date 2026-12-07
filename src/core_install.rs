@@ -25,7 +25,66 @@ use crate::domain::util::{install_folder_name, INSTALL_FOLDER_BYTES};
 pub(crate) struct PlayTransfer {
     pub(crate) lease: File,
     pub(crate) account: String,
-    pub(crate) protected: [PathBuf; 3],
+    pub(crate) protected: PlayPaths,
+}
+
+#[derive(Clone)]
+pub(crate) struct PlayPaths(Vec<(PathBuf,PathBuf,Option<(u64,u64)>)>);
+
+impl PlayPaths {
+    pub(crate) fn capture(paths: Vec<PathBuf>) -> io::Result<Self> {
+        paths.into_iter().map(|path| {
+            let actual=canonical_uncreated(&path)?;
+            let identity=path_identity(&actual)?;
+            Ok((path,actual,identity))
+        }).collect::<io::Result<_>>().map(Self)
+    }
+    pub(crate) fn check(&self,path:&Path)->io::Result<()> {
+        self.check_impl(path,true)
+    }
+    fn check_impl(&self,path:&Path,whole_tree:bool)->io::Result<()> {
+        let actual=canonical_uncreated(path)?;
+        let ancestors=existing_ancestors(&actual)?;
+        for (original,target,identity) in &self.0 {
+            if canonical_uncreated(original)?!=*target || identity.is_some() && path_identity(target)?!=*identity {
+                return Err(invalid("The running game's protected folders changed"));
+            }
+            let aliases=existing_ancestors(target)?;
+            if actual.starts_with(target)||whole_tree&&target.starts_with(&actual)
+                ||ancestors.iter().any(|(id,left)|aliases.iter().any(|(other,right)|id==other&&(left.starts_with(right)||whole_tree&&right.starts_with(left)))) {
+                return Err(invalid("The installation folder overlaps the running game, its content, prefix or runtime"));
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn check_library(&self,path:&Path)->io::Result<()> {
+        // A containing directory may accept unrelated entries. The exact
+        // future target is checked separately before creating or moving it.
+        self.check_impl(path,false)
+    }
+    pub(crate) fn check_library_target(&self,path:&Path)->io::Result<()> {
+        match fs::symlink_metadata(path) {
+            Ok(_)=>self.check_library(path),
+            Err(error) if error.kind()==io::ErrorKind::NotFound=>self.check(path),
+            Err(error)=>Err(error),
+        }
+    }
+}
+
+fn path_identity(path:&Path)->io::Result<Option<(u64,u64)>> {
+    match fs::metadata(path) {
+        Ok(m)=>Ok(Some((m.dev(),m.ino()))),
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(None),
+        Err(e)=>Err(e),
+    }
+}
+
+impl PlayTransfer {
+    pub(crate) fn check_path(&self,path:&Path)->io::Result<()> {self.protected.check(path)}
+    pub(crate) fn check_directory_entry_write(&self,path:&Path)->io::Result<()> {self.protected.check_library(path)}
+    pub(crate) fn duplicate(&self)->io::Result<Self> {
+        Ok(Self{lease:self.lease.try_clone()?,account:self.account.clone(),protected:self.protected.clone()})
+    }
 }
 
 pub(crate) struct DownloadPlay {
@@ -135,16 +194,10 @@ fn download_play_recognizes_overlapping_relative_paths_across_directory_aliases(
     assert!(!aliased_overlap(&future_stage,&[((1,7),Path::new("unrelated/prefix"))]));
 }
 
-fn allow_play_destination(destination:&Path,protected:&[PathBuf;3])->io::Result<()> {
-    if protected.iter().any(|path|destination.starts_with(path)||path.starts_with(destination)) {
-        Err(invalid("The installation folder overlaps the running game, prefix or runtime"))
-    }else{Ok(())}
-}
-
 /// Keep physical names separate from stable IDs. Claim an unpredictable,
 /// private empty directory first, then publish its captured inode atomically.
 fn reserve_install_folder(
-    library: &Location, owner: u32, title: &str, product: &str, protected: &[PathBuf],
+    library: &Location, owner: u32, title: &str, product: &str, protected: &[PathBuf], play:Option<&PlayPaths>,
 ) -> io::Result<(String, File)> {
     if fs::read_link(beneath(&library.dir))? != library.path {
         return Err(invalid("The selected library folder changed"));
@@ -173,6 +226,7 @@ fn reserve_install_folder(
     }).filter(|name| !occupied.contains(&name.to_lowercase())).collect::<Vec<_>>();
     let unavailable = || io::Error::new(io::ErrorKind::AlreadyExists, "No unused folder name is available for this game");
     if candidates.is_empty() { return Err(unavailable()); }
+    if let Some(play)=play {play.check_library(&library.path)?;}
 
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
@@ -190,6 +244,7 @@ fn reserve_install_folder(
     let from = std::ffi::CString::new(leaf.as_bytes())?;
     let fd = library.dir.as_raw_fd();
     for name in candidates {
+        if let Some(play)=play {play.check(&library.path.join(&name))?;}
         let to = std::ffi::CString::new(name.as_bytes())?;
         // Both names are single components relative to the owned library FD.
         // Never fall back to a rename that can replace an existing directory.
@@ -222,7 +277,7 @@ pub(crate) struct Prepared {
     expires: DateTime<Utc>,
     library: String,
     required_bytes: u64,
-    play_protected: Option<[PathBuf;3]>,
+    play_protected: Option<PlayPaths>,
 }
 
 fn selected_base<'a>(plan: &'a Value, offer: &str, market: &str, content: &str) -> io::Result<&'a str> {
@@ -261,8 +316,14 @@ impl Prepared {
     pub(crate) fn capture_update(profile:&Path,configured:&str,market:&str,offer:&str,content:Option<&str>)->io::Result<Self> {
         Self::capture_package(profile,configured,market,offer,content,"default",&[],None,false)
     }
-    pub(crate) fn capture_during_play(profile:&Path, configured:&str,market:&str, offer:&str, content:&str,library:&str, transfer:PlayTransfer)->io::Result<Self> {
-        Self::capture_package(profile,configured,market,offer,Some(content),library,&[],Some(transfer),true)
+    pub(crate) fn capture_during_play(profile:&Path, configured:&str,market:&str, offer:&str, content:&str,library:&str, addons:&[crate::core_content_install::Addon],transfer:PlayTransfer)->io::Result<Self> {
+        Self::capture_package(profile,configured,market,offer,Some(content),library,addons,Some(transfer),true)
+    }
+    pub(crate) fn capture_update_during_play(profile:&Path,configured:&str,market:&str,offer:&str,wanted:Option<&str>,transfer:PlayTransfer)->io::Result<Self> {
+        Self::capture_package(profile,configured,market,offer,wanted,"default",&[],Some(transfer),false)
+    }
+    pub(crate) fn check_play_path(&self,path:&Path)->io::Result<()> {
+        self.play_protected.as_ref().map_or(Ok(()),|play|play.check(path))
     }
     fn capture_package(profile:&Path,configured:&str,market:&str,offer:&str,wanted:Option<&str>,library:&str,addons:&[crate::core_content_install::Addon],transfer:Option<PlayTransfer>,allow_owned_bundle:bool)->io::Result<Self> {
         if !product_id(offer) || wanted.is_some_and(|cid| !content_id(cid)) || !market_code(market)
@@ -274,6 +335,7 @@ impl Prepared {
             if crate::core_entitlements::lease_owner(profile,&play.lease).ok()!=Some(owner) {
                 return Err(invalid("The running game no longer owns this profile"));
             }
+            play.check_directory_entry_write(profile)?;
             (play.lease,Some(play.account),Some(play.protected))
         } else {
             let lease=profile_directory(profile,owner)?;
@@ -335,6 +397,10 @@ impl Prepared {
             && (row["productId"] == self.offer || row["baseProductId"] == self.base))) {
             return Err(invalid("Resume the owned installation checkpoint instead"));
         }
+        if self.library=="default" {
+            if let Some(play)=&self.play_protected {play.check_library_target(&self.profile.join("Games"))?;}
+        }
+        self.check_play_path(&self.profile.join(format!("rust-install-{id}.json")))?;
         let location=crate::core_game_libraries::selected_for_install(&self.profile,&self.lease,self.owner,&self.library)?;
         if !self.addons.is_empty()&&!location.path.to_str().is_some_and(|s|s.len()<190&&!s.contains(';')){return Err(invalid("This library path exceeds managed add-on runtime limits"));}
         let stats=nix::sys::statvfs::fstatvfs(&location.dir).map_err(io::Error::from)?;
@@ -353,12 +419,13 @@ impl Prepared {
         protected.extend(paths(&snapshot["downloads"], "destination"));
         protected.extend(paths(&snapshot["gameLibraries"]["locations"], "path").into_iter().filter(|path| *path != location.path));
         if let Some(runtime) = snapshot["settings"]["runtimeRoot"].as_str() { protected.push(runtime.into()); }
-        protected.extend(self.play_protected.iter().flatten().cloned());
-        let (leaf, stage) = reserve_install_folder(&location, self.owner, &self.title, &self.base, &protected)?;
+        for addon in &self.addons {self.check_play_path(&location.path.join(format!("{id}-{}",addon.product)))?;}
+        let (leaf, stage) = reserve_install_folder(&location, self.owner, &self.title, &self.base, &protected,self.play_protected.as_ref())?;
+        self.check_play_path(&location.path.join(&leaf))?;
         let receipt = Receipt::begin_named(&self.lease, self.owner, id, &self.offer, &self.base, &self.content,
             &self.market, &self.title, &location, &leaf, &stage, &self.account, &self.addons)?.with_fresh_evidence();
         let destination = receipt.streaming_destination()?;
-        if let Some(protected) = &self.play_protected { allow_play_destination(&destination, protected)?; }
+        self.check_play_path(&destination)?;
         let mut command = self.streaming_into(&destination, Path::new("."));
         if self.addons.is_empty() {
             let mut capabilities = portable_command(&self.profile, &self.binary);
@@ -407,7 +474,8 @@ impl Prepared {
     pub(crate) fn update_binding(&self) -> (&str, &str, String) { (&self.base, &self.content, self.update_account_key()) }
     pub(crate) fn installed_update_command(&self, configured: &str, destination: &Path) -> io::Result<Command> {
         self.assert_current(configured)?;
-        Ok(self.streaming_at(destination))
+        self.check_play_path(destination)?;
+        Ok(if self.play_protected.is_some() {self.streaming_into(destination,Path::new("."))}else{self.streaming_at(destination)})
     }
 
     fn update_account_key(&self)->String{use sha2::Digest;format!("{:x}",sha2::Sha256::digest(self.account.as_bytes()))}
@@ -473,17 +541,17 @@ mod tests {
         fs::write(path.join("FORZA-HORIZON-5-3"), b"existing regular file").unwrap();
         let protected = [path.join("Forza-Horizon-5-4/saved-registration")];
 
-        let (name, stage) = reserve_install_folder(&library, owner, title, product, &protected).unwrap();
+        let (name, stage) = reserve_install_folder(&library, owner, title, product, &protected,None).unwrap();
         assert_eq!(name, "Forza-Horizon-5-5");
         assert_eq!(fs::read_link(beneath(&stage)).unwrap(), path.join(&name));
         assert_eq!(fs::read_dir(beneath(&stage)).unwrap().count(), 0);
-        let (other, _) = reserve_install_folder(&library, owner, title, "AAA000000002", &protected).unwrap();
+        let (other, _) = reserve_install_folder(&library, owner, title, "AAA000000002", &protected,None).unwrap();
         assert_eq!(other, "Forza-Horizon-5-6");
         assert_eq!(fs::read(installed.join("saved.sav")).unwrap(), b"original save");
         assert!(fs::symlink_metadata(path.join("Forza-Horizon-5-2")).unwrap().is_symlink());
         assert_eq!(fs::read(path.join("FORZA-HORIZON-5-3")).unwrap(), b"existing regular file");
         assert!(!path.join("Forza-Horizon-5-4").exists());
-        assert!(reserve_install_folder(&library, owner, title, product, &[path.clone()]).is_err());
+        assert!(reserve_install_folder(&library, owner, title, product, &[path.clone()],None).is_err());
     }
 
     #[test]
@@ -493,11 +561,11 @@ mod tests {
         let dir = File::open(&path).unwrap();
         let owner = dir.metadata().unwrap().uid();
         let library = Location { id: "fixture".into(), path, dir, marker: None };
-        let (forza, _) = reserve_install_folder(&library, owner, "Forza Horizon 5", "AAA000000001", &[]).unwrap();
+        let (forza, _) = reserve_install_folder(&library, owner, "Forza Horizon 5", "AAA000000001", &[],None).unwrap();
         assert_eq!(forza, "Forza-Horizon-5");
         let title = "夏".repeat(200);
-        let (first, _) = reserve_install_folder(&library, owner, &title, "AAA000000002", &[]).unwrap();
-        let (second, _) = reserve_install_folder(&library, owner, &title, "AAA000000003", &[]).unwrap();
+        let (first, _) = reserve_install_folder(&library, owner, &title, "AAA000000002", &[],None).unwrap();
+        let (second, _) = reserve_install_folder(&library, owner, &title, "AAA000000003", &[],None).unwrap();
         assert!(first.len() <= INSTALL_FOLDER_BYTES && second.len() <= INSTALL_FOLDER_BYTES);
         assert!(second.ends_with("-2"));
         assert!(crate::domain::util::valid_install_folder_name(&second));
@@ -513,11 +581,19 @@ mod tests {
         drop(held);
         assert!(external.try_lock().is_err(),"The download must retain the original lock after game exit");
         drop(shared);external.try_lock().unwrap();
-        let protected=[slot.path().join("games/running"),slot.path().join("prefix"),slot.path().join("runtime/build")];
-        for path in [protected[0].clone(),protected[0].join("child"),protected[1].join("saves"),slot.path().join("runtime")] {
-            assert!(allow_play_destination(&path,&protected).is_err(),"{path:?}");
+        let paths=vec![slot.path().join("games/running"),slot.path().join("prefix"),slot.path().join("runtime/build"),slot.path().join("dlc/in-use")];
+        for path in &paths {fs::create_dir_all(path).unwrap();}
+        let protected=PlayPaths::capture(paths.clone()).unwrap();
+        let alias=slot.path().join("content-alias");
+        std::os::unix::fs::symlink(&paths[3],&alias).unwrap();
+        for path in [paths[0].clone(),paths[0].join("child"),paths[1].join("saves"),slot.path().join("runtime"),alias.join("new")] {
+            assert!(protected.check(&path).is_err(),"{path:?}");
         }
-        assert!(allow_play_destination(&slot.path().join("games/new-game"),&protected).is_ok());
+        let unrelated=slot.path().join("games/new-game");
+        assert!(protected.check(&unrelated).is_ok());
+        fs::rename(&paths[3],slot.path().join("previous-dlc")).unwrap();
+        fs::create_dir(&paths[3]).unwrap();
+        assert!(protected.check(&unrelated).is_err(),"Replaced in-use content invalidates the loan");
     }
 
     #[test]

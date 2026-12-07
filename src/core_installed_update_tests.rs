@@ -265,3 +265,106 @@ fn waiting_update_restores_cancels_and_refuses_a_replaced_installation() {
     rows.clear();queue.project(&mut rows);assert_eq!(rows.iter().find(|r|r["id"]==id).unwrap()["status"],"failed");
     eprintln!("[waiting-update] paused-after-reopen=true cancel-keeps-save=true wrong-owner-refused=true replacement-inode-refused-before-worker=true");
 }
+
+#[test]
+fn update_during_play_refuses_overlapping_alias_and_wrong_account_before_worker() {
+    use std::os::unix::fs::symlink;
+
+    let f = Fixture::with_receipt(true, false);
+    let mut queued = f.binding.clone();
+    for key in ["market", "contentId", "accountKey"] {
+        queued.as_object_mut().unwrap().remove(key);
+    }
+    assert!(valid_queued_target(&queued, ID));
+    f.dir.try_lock().unwrap();
+    let alias = f.path.with_file_name("play-alias");
+    symlink(&f.path, &alias).unwrap();
+    let transfer = |path| PlayTransfer {
+        lease: f.dir.try_clone().unwrap(),
+        account: INSTALL_ACCOUNT.into(),
+        protected: crate::core_install::PlayPaths::capture(vec![path]).unwrap(),
+    };
+
+    let overlap = Queue::start_queued_update_during_play(
+        &f.profile,
+        "US",
+        &queued,
+        INSTALL_ACCOUNT,
+        transfer(alias),
+    )
+    .err()
+    .unwrap();
+    assert!(overlap.to_string().contains("overlaps the running game"));
+    let wrong_account = Queue::start_queued_update_during_play(
+        &f.profile,
+        "US",
+        &queued,
+        "another@example.invalid",
+        transfer(f.prefix.clone()),
+    )
+    .err()
+    .unwrap();
+    assert!(wrong_account.to_string().contains("Store account"));
+    assert!(matches!(
+        profile_directory(&f.profile, f.uid).unwrap().try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    assert!(!f.profile.join(name(ID).unwrap()).exists());
+    assert!(!f.path.join(MARKER).exists());
+    assert_eq!(fs::read(f.path.join("local.sav")).unwrap(), b"file save");
+}
+
+#[test]
+fn update_during_play_keeps_the_pinned_sdk_working_directory() {
+    let f = Fixture::with_receipt(true, false);
+    let helper = f.path.with_file_name("fixture-sdk");
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(&helper)
+        .unwrap()
+        .write_all(b"#!/bin/sh\n[ \"$7\" = '.' ] || exit 1\nprintf inert > \"$7/witness\"\n")
+        .unwrap();
+    let command = |destination: &Path| {
+        let mut command = Command::new(&helper);
+        command
+            .current_dir(&f.path)
+            .args(["--credential-store", "portable", "--profile"])
+            .arg(&f.profile)
+            .args(["streaming", BASE])
+            .arg(destination);
+        command
+    };
+    assert!(arm_play_update_destination(&mut command(&f.path), &f.path, &f.binding).is_err());
+    let mut pinned = command(Path::new("."));
+    arm_play_update_destination(&mut pinned, &f.path, &f.binding).unwrap();
+
+    let retained = f.path.with_file_name("original-game");
+    fs::rename(&f.path, &retained).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&f.path).unwrap();
+    assert!(arm_play_update_destination(&mut command(Path::new(".")), &f.path, &f.binding).is_err());
+    assert!(pinned.status().unwrap().success());
+    assert_eq!(fs::read(retained.join("witness")).unwrap(), b"inert");
+    assert!(!f.path.join("witness").exists());
+}
+
+#[test]
+fn update_during_play_rejects_aliased_scratch_files_and_interrupted_sdk_updates() {
+    use std::os::unix::fs::symlink;
+    let f=Fixture::with_receipt(true,false);
+    let target=crate::core::directory(&f.path).unwrap();
+    assert!(check_play_update_outputs(&f.path,&target,f.uid).is_ok());
+    let scratch=f.path.join(".xodus-streaming-tmp.msixvc");
+    let unrelated=f.path.with_file_name("other-game-save");
+    fs::write(&unrelated,b"original save").unwrap();
+    for hard in [false,true] {
+        if hard {fs::hard_link(&unrelated,&scratch)} else {symlink(&unrelated,&scratch)}.unwrap();
+        assert!(check_play_update_outputs(&f.path,&target,f.uid).is_err());
+        assert_eq!(fs::read(&unrelated).unwrap(),b"original save");
+        fs::remove_file(&scratch).unwrap();
+    }
+    fs::write(f.path.join(MARKER),b"{}").unwrap();
+    assert!(requires_recovery(&f.path).unwrap());
+    assert!(check_play_update_outputs(&f.path,&target,f.uid).is_err());
+}

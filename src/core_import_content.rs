@@ -12,7 +12,7 @@ pub(crate) fn install_supported(game:&Value)->bool{(
  ||->io::Result<bool>{if game["origin"]!="import"||game["installState"]!="ready"{return Ok(false);}let base=Dir::base(Path::new(game["path"].as_str().ok_or_else(||invalid("Missing base"))?))?;let root=Dir::open(&Path::new(game["importedRuntimeContext"]["dataRoot"].as_str().ok_or_else(||invalid("Missing data root"))?).canonicalize()?)?;let target=root.path.join("content").join(content_key(game["id"].as_str().ok_or_else(||invalid("Missing base ID"))?,&base.path));Ok(!target.starts_with(&base.path)&&!base.path.starts_with(&target))})().unwrap_or(false)}
 use crate::core::{beneath, descend, directory, invalid, profile_directory, snapshot};
 use crate::core_entitlements::{self as rights, LibraryProof};
-use crate::core_install::DownloadPlay;
+use crate::core_install::{DownloadPlay, PlayTransfer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -92,6 +92,21 @@ impl Dir {
         self.check()?;
         Ok(result)
     }
+    fn content_dir_during_play(&self, play: &PlayTransfer) -> io::Result<Self> {
+        self.check()?;
+        play.check_directory_entry_write(&self.path)?;
+        let path = self.path.join("content");
+        match Self::open(&path) {
+            Ok(dir) => Ok(dir),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Checking the whole common directory is necessary only when
+                // creating it. Existing sibling buckets remain independent.
+                play.check_path(&path)?;
+                self.child("content")
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 fn selected_game(profile: &Path, id: &str) -> io::Result<Value> {
     snapshot(profile)?["games"]
@@ -154,14 +169,88 @@ pub(crate) fn queued_target(profile:&Path,id:&str)->io::Result<String> {
     target_key(&game,&base,&root)
 }
 
+fn play_paths(lease: &File, game: &Value, base: &Dir, root: &Dir, task: &str, product: &str) -> io::Result<Vec<PathBuf>> {
+    if !slug(task) || !rights::product_id(product) {
+        return Err(invalid("Invalid imported content task"));
+    }
+    base.check()?;
+    root.check()?;
+    let content = root.path.join("content");
+    let bucket = content.join(content_key(game["id"].as_str().ok_or_else(|| invalid("Missing imported identity"))?, &base.path));
+    let stage = bucket.join(format!("stage-{task}"));
+    let destination = bucket.join(product);
+    // A bind alias of the imported parent is not a suitable publication
+    // target even if it is disjoint from the other, running game.
+    let base_scope = crate::core_install::PlayPaths::capture(vec![base.path.clone()])?;
+    for path in [&bucket, &stage, &destination] {
+        base_scope.check(path)?;
+    }
+    let mut paths = vec![
+        base.path.clone(),
+        root.path.join(".nexus-content.lock"),
+        bucket,
+        stage,
+        destination,
+        // The journal's temporary file is a new regular sibling, not an
+        // existing directory (the default Games library can be in this profile).
+        fs::read_link(beneath(lease))?.join(records::name(task)?),
+    ];
+    match Dir::open(&content) {
+        Ok(_) => (),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => paths.push(content),
+        Err(error) => return Err(error),
+    }
+    Ok(paths)
+}
+
+/// No profile, content lock, bucket, stage or journal is created by dispatch preflight.
+pub(crate) fn queued_play_paths(profile: &Path, parent: &str, id: &str, product: &str) -> io::Result<Vec<PathBuf>> {
+    let (game, base, root) = read_target(profile, parent)?;
+    let lease = profile_directory(profile, owner()?)?;
+    play_paths(&lease, &game, &base, &root, id, product)
+}
+
+fn check_play_paths(play: &PlayTransfer, lease: &File, game: &Value, base: &Dir, root: &Dir, task: &str, product: &str) -> io::Result<()> {
+    for path in play_paths(lease, game, base, root, task, product)? {
+        play.check_path(&path)?;
+    }
+    play.check_directory_entry_write(&fs::read_link(beneath(lease))?)?;
+    play.check_directory_entry_write(&root.path)
+}
+
+fn play_account_current(profile: &Path, play: &PlayTransfer) -> io::Result<()> {
+    let auth = crate::core_account::status(profile)?;
+    if auth["stored"] != true || auth["username"].as_str() != Some(play.account.as_str()) {
+        return Err(invalid("The active Store account changed"));
+    }
+    Ok(())
+}
+
+fn reserve_root(root: &Dir) -> io::Result<File> {
+    root.check()?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(FLAGS)
+        .open(beneath(&root.fd).join(".nexus-content.lock"))?;
+    let m = file.metadata()?;
+    if !m.is_file() || m.nlink() != 1 || m.uid() != owner()? || m.mode() & 0o077 != 0 {
+        return Err(invalid("Unsafe shared content reservation"));
+    }
+    file.try_lock().map_err(|_| invalid("The shared content root is busy"))?;
+    Ok(file)
+}
+
 fn current_access(proof: &LibraryProof, id: &str) -> bool {
     proof.expiry > chrono::Utc::now()
         && proof.entries.get(id).is_some_and(|(kind, until)| {
             matches!(*kind, "owned" | "gamepass") && *until > chrono::Utc::now()
         })
 }
-/// Acquires the profile and shared data-root reservations before any SDK/network
-/// work. The data-root lock is shared by every imported game/profile using it.
+/// Holds the profile and shared data-root reservations during license checks
+/// and transfer. Every imported game/profile using the data root shares its lock.
 pub(crate) struct Reservation {
     profile: PathBuf,
     lease: File,
@@ -173,14 +262,20 @@ pub(crate) struct Reservation {
     parallel: u8,
     product: String,
     global: Option<File>,
+    play: Option<(PlayTransfer, String)>,
 }
 impl Reservation {
     pub(crate) fn profile_path(&self) -> &Path { &self.profile }
     pub fn capture(profile: &Path, id: &str, product: &str, configured: &str) -> io::Result<Self> {
-        Self::capture_inner(profile, id, product, configured, true, None)
+        Self::capture_inner(profile, id, product, configured, true, None, None)
     }
     pub(crate) fn capture_queued(profile:&Path,id:&str,product:&str,configured:&str,key:&str)->io::Result<Self> {
-        Self::capture_inner(profile,id,product,configured,true,Some(key))
+        Self::capture_inner(profile,id,product,configured,true,Some(key),None)
+    }
+    pub(crate) fn capture_queued_during_play(
+        profile: &Path, id: &str, product: &str, configured: &str, key: &str, task: &str, transfer: PlayTransfer,
+    ) -> io::Result<Self> {
+        Self::capture_inner(profile, id, product, configured, true, Some(key), Some((transfer, task)))
     }
     fn capture_inner(
         profile: &Path,
@@ -189,38 +284,33 @@ impl Reservation {
         configured: &str,
         reserve: bool,
         expected: Option<&str>,
+        play: Option<(PlayTransfer, &str)>,
     ) -> io::Result<Self> {
         if !rights::product_id(product) {
             return Err(invalid("Invalid add-on product"));
         }
         let uid = owner()?;
-        let lease = profile_directory(profile, uid)?;
-        lease
-            .try_lock()
-            .map_err(|_| invalid("The launcher profile is busy"))?;
+        let lease = if let Some((play, _)) = &play {
+            if rights::lease_owner(profile, &play.lease).ok() != Some(uid) {
+                return Err(invalid("The running game no longer owns this profile"));
+            }
+            play.lease.try_clone()?
+        } else {
+            let lease = profile_directory(profile, uid)?;
+            lease.try_lock().map_err(|_| invalid("The launcher profile is busy"))?;
+            lease
+        };
         let parallel = crate::core_settings::capture_parallel_downloads(&lease, uid)?;
         let (game,base,root)=read_target(profile,id)?;
         if expected.is_some_and(|key|target_key(&game,&base,&root).as_deref().ok()!=Some(key)) {
             return Err(invalid("The imported game or content root changed while the add-on was waiting"));
         }
-        let global = if reserve {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .mode(0o600)
-                .custom_flags(FLAGS)
-                .open(beneath(&root.fd).join(".nexus-content.lock"))?;
-            let m = file.metadata()?;
-            if !m.is_file() || m.nlink() != 1 || m.uid() != owner()? || m.mode() & 0o077 != 0 {
-                return Err(invalid("Unsafe shared content reservation"));
-            }
-            file.try_lock()
-                .map_err(|_| invalid("The shared content root is busy"))?;
-            Some(file)
-        } else {
-            None
-        };
+        if let Some((play, task)) = &play {
+            check_play_paths(play, &lease, &game, &base, &root, task, product)?;
+        }
+        // While borrowing Play, keep dispatcher admission read-only. Verify
+        // the live Store account and acquire the root lock in the worker.
+        let global = (reserve && play.is_none()).then(|| reserve_root(&root)).transpose()?;
         let market =
             rights::effective_market(configured).ok_or_else(|| invalid("Choose a Store market"))?;
         let result = Self {
@@ -234,6 +324,7 @@ impl Reservation {
             parallel,
             product: product.into(),
             global,
+            play: play.map(|(play, task)| (play, task.into())),
         };
         result.current()?;
         Ok(result)
@@ -261,10 +352,27 @@ impl Reservation {
             return Err(invalid("The imported parent or Store market changed"));
         }
         crate::core_play::game_path(&self.profile, &self.game)?;
+        if let Some((_, task)) = &self.play {
+            self.check_play_paths(task)?;
+        }
         Ok(())
     }
-    pub(crate) fn admit(self, expected: Option<(&str,Option<&str>)>) -> io::Result<Prepared> {
+    fn check_play_paths(&self, task: &str) -> io::Result<()> {
+        if let Some((play, expected)) = &self.play {
+            if expected != task {
+                return Err(invalid("The imported content task changed during Play"));
+            }
+            check_play_paths(play, &self.lease, &self.game, &self.base, &self.root, task, &self.product)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn admit(mut self, expected: Option<(&str,Option<&str>)>) -> io::Result<Prepared> {
         self.current()?;
+        if let Some((play, task)) = &self.play {
+            play_account_current(&self.profile, play)?;
+            self.check_play_paths(task)?;
+            self.global = Some(reserve_root(&self.root)?);
+        }
         let binary = crate::core_account::cli(owner()?)?;
         let base = crate::core_content_files::base_metadata(
             &self.base.fd,
@@ -275,7 +383,9 @@ impl Reservation {
         )?;
         let first = rights::library_proof_locked(&self.profile, &self.market, &binary)
             .map_err(|_| invalid("Current Store licenses could not be verified"))?;
-        if expected.is_some_and(|(owner,_)|first.account!=owner) {
+        if expected.is_some_and(|(owner,_)|first.account!=owner)
+            || self.play.as_ref().is_some_and(|(play, _)| play.account != first.account)
+        {
             return Err(invalid("The current Store account no longer matches this queued add-on"));
         }
         let discovery = crate::core_content_catalog::discover_content(
@@ -361,11 +471,20 @@ impl Prepared {
             self.binding.game["id"].as_str().unwrap(),
             &self.binding.base.path,
         );
-        let root = self.binding.root.child("content")?.child(&key)?;
+        self.binding.check_play_paths(id)?;
+        let content = if let Some((play, _)) = &self.binding.play {
+            self.binding.root.content_dir_during_play(play)?
+        } else {
+            self.binding.root.child("content")?
+        };
+        self.binding.check_play_paths(id)?;
+        let root = content.child(&key)?;
         if fs::symlink_metadata(beneath(&root.fd).join(&self.binding.product)).is_ok() {
             return Err(invalid("Existing content was preserved; repair/replacement requires a separate explicit operation"));
         }
         let leaf = format!("stage-{id}");
+        self.binding.check_play_paths(id)?;
+        root.check()?;
         fs::DirBuilder::new()
             .mode(0o700)
             .create(beneath(&root.fd).join(&leaf))?;
@@ -380,6 +499,7 @@ impl Prepared {
             recovered:false,
             bytes:None,
         };
+        stage.check_play_scope()?;
         stage.save("prepared", false)?;
         Ok(stage)
     }
@@ -411,6 +531,19 @@ impl Stage<'_> {
     pub fn path(&self)->&Path{&self.dir.path}
     pub fn finish_transfer(mut self,bytes:u64)->io::Result<Publication>{if bytes==0&&!self.recovered{return Err(invalid("No completed bytes in fresh imported transfer"));}self.bytes=Some(bytes);self.publish()}
     pub fn reconcile(self)->io::Result<Publication>{records::reconcile(self)}
+    fn check_play_scope(&self) -> io::Result<()> {
+        let b = &self.prepared.binding;
+        if let Some((play, _)) = &b.play {
+            b.check_play_paths(&self.id)?;
+            self.root.check()?;
+            self.dir.check()?;
+            if self.dir.path.parent() != Some(self.root.path.as_path()) {
+                return Err(invalid("Content stage escaped its publication root"));
+            }
+            play.check_path(&self.dir.path)?;
+        }
+        Ok(())
+    }
     fn save(&self, state: &str, replace: bool) -> io::Result<()> {
         let b = &self.prepared.binding;
         let info = self.dir.fd.metadata()?;
@@ -418,7 +551,7 @@ impl Stage<'_> {
         let mut file = tempfile::NamedTempFile::new_in(beneath(&b.lease))?;
         file.write_all(&serde_json::to_vec(&row)?)?;
         file.as_file().sync_all()?;
-        let target = beneath(&b.lease).join(format!("rust-import-content-{}.json", self.id));
+        let target = beneath(&b.lease).join(records::name(&self.id)?);
         if replace {
             file.persist(target).map_err(|e| e.error)?;
         } else {
@@ -428,14 +561,18 @@ impl Stage<'_> {
     }
     pub fn command(&self) -> io::Result<Command> {
         self.prepared.binding.current()?;
+        if let Some((play, _)) = &self.prepared.binding.play {
+            play_account_current(&self.prepared.binding.profile, play)?;
+        }
         self.root.check()?;
         self.dir.check()?;
-        let p = self
+        let path = self
             .dir
             .path
             .to_str()
             .filter(|p| p.len() < 190 && !p.contains(';'))
             .ok_or_else(|| invalid("Content stage exceeds supported path limits"))?;
+        let p = if self.prepared.binding.play.is_some() { "." } else { path };
         let mut command = crate::core_account::portable_command(
             &self.prepared.binding.profile,
             &self.prepared.binary,
@@ -459,6 +596,16 @@ impl Stage<'_> {
             ]);
         Ok(command)
     }
+    pub(crate) fn check_before_spawn(&self, command: &mut Command) -> io::Result<()> {
+        if self.prepared.binding.play.is_some() {
+            self.prepared.binding.current()?;
+            self.check_play_scope()?;
+            crate::core_content_install::pin_streaming_cwd(
+                command, &self.dir.path, &self.prepared.binding.product, self.dir.fd.try_clone()?,
+            )?;
+        }
+        Ok(())
+    }
     pub(crate) fn lend_play(&self) -> io::Result<DownloadPlay> {
         let binding = &self.prepared.binding;
         binding.base.check()?;
@@ -476,6 +623,7 @@ impl Stage<'_> {
     /// terminal progress record before invoking this boundary. No base files change.
     pub fn publish(mut self) -> io::Result<Publication> {
         self.prepared.fresh()?;
+        self.check_play_scope()?;
         self.root.check()?;
         self.dir.check()?;
         let b = &self.prepared.binding;
@@ -494,6 +642,7 @@ impl Stage<'_> {
             family,
         )?;
         self.prepared.binding.current()?;
+        self.check_play_scope()?;
         self.root.check()?;
         self.dir.check()?;
         rename_new(
@@ -613,6 +762,53 @@ mod tests {
         rename_new(stage.path(), &stage.root.path.join(ADDON)).unwrap();
         assert!(loan.check_paths(&[&other_bucket]).is_ok());
         assert!(loan.check_paths(&[&stage.root.path.join(ADDON)]).is_err());
+        f.preserved();
+    }
+
+    #[test]
+    fn queued_imported_content_during_play_preflights_exact_paths_without_writes() {
+        use crate::core_install::PlayPaths;
+        let f = Fixture::new();
+        let parent = f.game["id"].as_str().unwrap();
+        let key = queued_target(&f.profile, parent).unwrap();
+        let task = "ADDON0000001-fixture";
+        let content = f.data.join("content");
+        let bucket = content.join(content_key(parent, &f.base));
+        let lock = f.data.join(".nexus-content.lock");
+        let journal = f.profile.join(records::name(task).unwrap());
+        let uid = owner().unwrap();
+        let lease = profile_directory(&f.profile, uid).unwrap();
+        lease.try_lock().unwrap();
+        let paths = queued_play_paths(&f.profile, parent, task, ADDON).unwrap();
+        assert!(paths.contains(&content) && paths.contains(&bucket.join(ADDON)));
+        assert!(paths.contains(&bucket.join(format!("stage-{task}"))));
+        let transfer = |paths| PlayTransfer {
+            lease: lease.try_clone().unwrap(),
+            account: "inert".into(),
+            protected: PlayPaths::capture(paths).unwrap(),
+        };
+        for protected in [&f.base, &bucket, &lock, &journal] {
+            let result = Reservation::capture_queued_during_play(
+                &f.profile, parent, ADDON, "CZ", &key, task, transfer(vec![protected.to_path_buf()]),
+            );
+            assert!(result.err().unwrap().to_string().contains("overlap"));
+            assert!(!lock.exists() && !content.exists() && !journal.exists());
+        }
+
+        // A shared data root or profile alone must not block an unrelated game.
+        let sibling = Dir::open(&f.data).unwrap().child("content").unwrap().child("other-game").unwrap();
+        let active = f.profile.join("Games/active");
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&active).unwrap();
+        let reservation = Reservation::capture_queued_during_play(
+            &f.profile, parent, ADDON, "CZ", &key, task, transfer(vec![active, sibling.path]),
+        ).unwrap();
+        assert!(reservation.global.is_none());
+        drop(lease);
+        let outsider = profile_directory(&f.profile, uid).unwrap();
+        assert!(outsider.try_lock().is_err());
+        assert!(reservation.admit(Some(("inert", Some(CONTENT)))).err().unwrap().to_string().contains("account"));
+        outsider.try_lock().unwrap();
+        assert!(!lock.exists() && !bucket.exists() && !journal.exists());
         f.preserved();
     }
 
@@ -868,6 +1064,7 @@ mod tests {
             &product,
             before["settings"]["market"].as_str().unwrap_or("neutral"),
             false,
+            None,
             None,
         )
         .unwrap()

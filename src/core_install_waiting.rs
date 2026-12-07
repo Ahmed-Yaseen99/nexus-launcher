@@ -551,12 +551,12 @@ impl Waiting {
 
     fn pump_selected(&mut self, profile: &Path, configured: &str, auth: &Value, expected: Option<&str>) -> (Option<Queue>, bool) {
         let account=Self::account(auth);
-        self.admit_when(configured,account,false,expected,|job,work|{
+        self.admit_when(configured,account,expected,|_,_|true,|job,work|{
             let owner=account.ok_or_else(||invalid("Sign in before starting the queued installation"))?;
             match work {
                 Work::Base(selection)=>Queue::start(profile,configured,selection,job.id.clone(),owner.into(),row(job,true)),
                 Work::Update(binding)=>Queue::start_queued_update(profile,configured,binding,owner),
-                Work::Content{parent,product,key,content}=>Queue::start_bound_content(profile,configured,parent,product,&job.id,key,owner,content),
+                Work::Content{parent,product,key,content}=>Queue::start_bound_content(profile,configured,parent,product,&job.id,key,owner,content,None),
                 Work::Checkpoint(expected)=>{
                     let (_,current,market)=Queue::checkpoint(profile,&job.id)?;
                     if current!=expected || job.selection["selectionMarket"]!=market {
@@ -568,33 +568,38 @@ impl Waiting {
         })
     }
 
-    pub(crate) fn pump_during_play(&mut self,profile:&Path,configured:&str,auth:&Value,transfer:crate::core_install::PlayTransfer)->(Option<Queue>,bool) {
-        let mut captured=Some(transfer);
-        self.admit_when(configured,Self::account(auth),true,None,|job,work|{
-            let Work::Base(selection)=work else {return Err(invalid("This download must wait for the game to exit"));};
-            let transfer=captured.take().ok_or_else(||invalid("The running game transfer lease was already used"))?;
-            let account=transfer.account.clone();
-            Queue::start_during_play(profile,configured,selection,job.id.clone(),account,row(job,true),transfer)
-        })
+    pub(crate) fn pump_during_play(&mut self,profile:&Path,configured:&str,auth:&Value,games:&Value,running:&str,transfer:crate::core_install::PlayTransfer)->(Option<Queue>,bool) {
+        if running.is_empty(){return (None,false);}
+        self.admit_when(configured,Self::account(auth),None,
+            |job,work|play_allows(profile,games,running,job,work,&transfer).unwrap_or(false),
+            |job,work|{
+                let loan=transfer.duplicate()?;
+                match work {
+                    Work::Base(selection)=>Queue::start_during_play(profile,configured,selection,job.id.clone(),transfer.account.clone(),row(job,true),loan),
+                    Work::Update(binding)=>Queue::start_queued_update_during_play(profile,configured,binding,&transfer.account,loan),
+                    Work::Content{parent,product,key,content}=>Queue::start_bound_content(profile,configured,parent,product,&job.id,key,&transfer.account,content,Some(loan)),
+                    Work::Checkpoint(_)=>Err(invalid("This saved transfer must wait for the game to exit")),
+                }
+            })
     }
     #[cfg(test)]
     fn admit<T>(&mut self, configured:&str, account:Option<&str>, start:impl FnMut(&Saved,Work<'_>)->io::Result<T>)->(Option<T>,bool) {
-        self.admit_when(configured,account,false,None,start)
+        self.admit_when(configured,account,None,|_,_|true,start)
     }
-    fn admit_when<T>(&mut self, configured: &str, account: Option<&str>, during_play:bool, expected:Option<&str>, mut start: impl FnMut(&Saved,Work<'_>)->io::Result<T>) -> (Option<T>,bool) {
+    fn admit_when<T>(&mut self, configured: &str, account: Option<&str>, expected:Option<&str>, allowed:impl Fn(&Saved,&Work<'_>)->bool, mut start: impl FnMut(&Saved,Work<'_>)->io::Result<T>) -> (Option<T>,bool) {
         if self.unavailable || self.dispatched.is_some() {return (None,false);}
         let key=account.map(account_key);
         let mut changed=false;
         while let Some(index)=self.jobs.iter().position(|job|job.ready) {
             if expected.is_some_and(|id| id != self.jobs[index].saved.id || self.jobs[index].checkpoint.is_some()
                 || !matches!(self.jobs[index].saved.work(configured),Some(Work::Update(_)))) { break; }
-            // Keep FIFO: an update, DLC bundle or legacy checkpoint at the
-            // head is neither dispatched nor reordered during active Play.
-            if during_play {
-                let request=&self.jobs[index];
-                if request.checkpoint.is_some() || !matches!(request.saved.work(configured),Some(Work::Base(s)) if s.parent.is_none()&&s.addons.is_empty()) {
-                    break;
-                }
+            // A conflict at the head must wait, not fail or let a later job
+            // overtake it. Revalidate exact paths again in the actual worker.
+            let request=&self.jobs[index];
+            let work=request.checkpoint.as_ref().map(|cp|Work::Checkpoint(cp.stamp.as_str())).or_else(||request.saved.work(configured));
+            if request.saved.configured==configured && key.as_ref()==Some(&request.saved.account_key)
+                && work.as_ref().is_some_and(|work|!allowed(&request.saved,work)) {
+                break;
             }
             changed=true;
             let request=self.jobs.remove(index).unwrap();
@@ -625,6 +630,40 @@ impl Waiting {
         }
         (None,changed)
     }
+}
+
+fn play_allows(profile:&Path,games:&Value,running:&str,job:&Saved,work:&Work<'_>,transfer:&crate::core_install::PlayTransfer)->io::Result<bool> {
+    let uid=std::fs::metadata("/proc/self")?.uid();
+    match work {
+        Work::Base(selection) if selection.parent.is_none()=>{
+            let library=if selection.library=="default" {profile.join("Games")}else{
+                crate::core_game_libraries::selected(profile,&transfer.lease,uid,selection.library,false)?.path
+            };
+            transfer.protected.check_library_target(&library)?;
+            for addon in &selection.addons {transfer.check_path(&library.join(format!("{}-{}",job.id,addon.product)))?;}
+        }
+        Work::Update(binding)=>{
+            if binding["gameId"]==running {return Ok(false);}
+            let path=Path::new(binding["destination"].as_str().ok_or_else(||invalid("Missing update folder"))?);
+            transfer.check_path(path)?;
+            if installed_update::requires_recovery(path)? {return Ok(false);}
+        }
+        Work::Content{parent,product,..}=>{
+            if *parent==running {return Ok(false);}
+            let game=games.as_array().into_iter().flatten().find(|row|row["id"]==*parent)
+                .ok_or_else(||invalid("Missing add-on parent"))?;
+            transfer.check_path(Path::new(game["path"].as_str().ok_or_else(||invalid("Missing add-on parent folder"))?))?;
+            if game["origin"]=="import" {
+                for path in crate::core_import_content::queued_play_paths(profile,parent,&job.id,product)? {transfer.check_path(&path)?;}
+            } else {
+                let (saved,_)=crate::core_install_state::parent_game(&transfer.lease,uid,parent)?;
+                let library=crate::core_game_libraries::recorded(profile,&transfer.lease,uid,&saved["library"])?;
+                transfer.check_path(&library.path.join(&job.id))?;
+            }
+        }
+        _=>return Ok(false),
+    }
+    Ok(true)
 }
 
 fn new_id(prefix:&str)->io::Result<String> {
@@ -666,18 +705,40 @@ mod tests {
     #[test]
     fn waiting_update_uses_the_same_slot_and_fifo_as_other_installs() {
         let mut queue=Waiting::default();
-        let first=add(&mut queue,"AAA000000001","inert").unwrap();
+        let fixture=tempfile::tempdir().unwrap();
+        let profile=fixture.path();
+        let target_path=profile.join("game");
+        std::fs::create_dir(&target_path).unwrap();
+        let transfer=|protected|crate::core_install::PlayTransfer{lease:File::open(profile).unwrap(),account:"inert".into(),
+            protected:crate::core_install::PlayPaths::capture(vec![protected]).unwrap()};
+        let active=transfer(target_path.clone());
+        let other=transfer(profile.join("different-game"));
+        let bundle=[json!({"productId":"AAA000000001","selectionMarket":"CZ","selectedContentId":"12345678-1234-abcd-9876-123456789abc",
+            "selectedAddons":[{"productId":"AAA000000004","contentId":"22345678-1234-abcd-9876-123456789abc"}]})];
+        let first=queue.enqueue(Selection::parse(&bundle,"CZ").unwrap(),"CZ","inert",None,&[]).unwrap();
         let id="update-1234567890abcdef1234567890abcdef";
         let target=json!({"schema":1,"id":id,"gameId":"inert","baseProductId":"AAA000000002","productId":"AAA000000002",
-            "title":"Inert","destination":"/fixture/game","device":"11","inode":"22","packageName":"Fixture.Package","status":"pending"});
+            "title":"Inert","destination":target_path,"device":"11","inode":"22","packageName":"Fixture.Package","status":"pending"});
         queue.append(id.into(),"CZ","inert",json!({"kind":"update","productId":"AAA000000002","selectionMarket":"CZ","target":target})).unwrap();
         let third=add(&mut queue,"AAA000000003","inert").unwrap();
         assert!(add(&mut queue,"AAA000000002","inert").is_err());
-        assert_eq!(queue.admit_when("CZ",Some("inert"),true,None,|job,work|{assert_eq!(job.id,first["id"]);assert!(matches!(work,Work::Base(_)));Ok(())}),(Some(()),true));
+        let games=json!([]);
+        let allowed=|job:&Saved,work:&Work<'_>|play_allows(profile,&games,"inert",job,work,&active).unwrap_or(false);
+        assert_eq!(queue.admit_when("CZ",Some("inert"),None,allowed,|job,work|{
+            assert_eq!(job.id,first["id"]);assert!(matches!(work,Work::Base(s) if s.addons.len()==1));Ok(())
+        }),(Some(()),true));
         assert_eq!(queue.admit::<()>("CZ",Some("inert"),|_,_|panic!("An active worker owns the slot")),(None,false));
         queue.finish_worker(None);
-        assert_eq!(queue.admit_when::<()>("CZ",Some("inert"),true,None,|_,_|panic!("An update must not dispatch or be overtaken during play")),(None,false));
-        assert_eq!(queue.admit("CZ",Some("inert"),|job,work|{assert_eq!(job.id,id);assert!(matches!(work,Work::Update(_)));Ok(())}),(Some(()),true));
+        assert_eq!(queue.admit_when::<()>("CZ",Some("inert"),None,allowed,|_,_|panic!("An overlapping update must not dispatch or be overtaken")),(None,false));
+        let marker=target_path.join(".nexus-update-incomplete-v1");
+        std::fs::write(&marker,b"{}").unwrap();
+        assert_eq!(queue.admit_when::<()>("CZ",Some("inert"),None,
+            |job,work|play_allows(profile,&games,"different",job,work,&other).unwrap_or(false),
+            |_,_|panic!("Interrupted backend work must wait even with a disjoint game")),(None,false));
+        std::fs::remove_file(marker).unwrap();
+        assert_eq!(queue.admit_when("CZ",Some("inert"),None,
+            |job,work|play_allows(profile,&games,"different",job,work,&other).unwrap_or(false),
+            |job,work|{assert_eq!(job.id,id);assert!(matches!(work,Work::Update(_)));Ok(())}),(Some(()),true));
         queue.finish_worker(None);
         assert_eq!(queue.admit("CZ",Some("inert"),|job,_|{assert_eq!(job.id,third["id"]);Ok(())}),(Some(()),true));
     }
@@ -690,8 +751,8 @@ mod tests {
             "title":"Inert","destination":"/fixture/game","device":"11","inode":"22","packageName":"Fixture.Package","status":"pending"});
         queue.append(id.into(),"CZ","inert",json!({"kind":"update","productId":"AAA000000001","selectionMarket":"CZ","target":binding})).unwrap();
         let last=add(&mut queue,"AAA000000002","inert").unwrap();
-        assert_eq!(queue.admit_when::<()>("CZ",Some("inert"),false,Some("changed"),|_,_|panic!("a different entry may not take the handoff")),(None,false));
-        assert_eq!(queue.admit_when::<()>("CZ",Some("inert"),false,Some(id),|job,_|{
+        assert_eq!(queue.admit_when::<()>("CZ",Some("inert"),Some("changed"),|_,_|true,|_,_|panic!("a different entry may not take the handoff")),(None,false));
+        assert_eq!(queue.admit_when::<()>("CZ",Some("inert"),Some(id),|_,_|true,|job,_|{
             assert_eq!(job.id,id);
             Err(invalid("fixture: update target changed"))
         }),(None,true));

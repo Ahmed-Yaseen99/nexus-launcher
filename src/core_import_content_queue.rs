@@ -6,6 +6,16 @@ impl Queue{
   let reserved=Reservation::capture_queued(profile,parent,product,configured,key)?;
   Self::spawn_imported(reserved,parent.into(),product.into(),id.into(),false,Some((account.into(),content.map(str::to_owned))))
  }
+ pub(super) fn start_queued_content_during_play(
+     profile: &Path, configured: &str, parent: &str, product: &str, id: &str, key: &str,
+     account: &str, content: Option<&str>, transfer: crate::core_install::PlayTransfer,
+ ) -> io::Result<Self> {
+     if transfer.account != account {
+         return Err(invalid("The active Store account no longer matches this queued add-on"));
+     }
+     let reserved = Reservation::capture_queued_during_play(profile, parent, product, configured, key, id, transfer)?;
+     Self::spawn_imported(reserved, parent.into(), product.into(), id.into(), false, Some((account.into(), content.map(str::to_owned))))
+ }
  pub(crate) fn recover_content(profile:&Path,configured:&str,id:&str,account:&str)->io::Result<Self>{let row=crate::core_import_content::record_info(profile,id)?;let parent=row["game"]["id"].as_str().ok_or_else(||invalid("Missing imported content parent"))?;let product=row["productId"].as_str().ok_or_else(||invalid("Missing imported content product"))?;let reserved=Reservation::capture(profile,parent,product,configured)?;Self::spawn_imported(reserved,parent.into(),product.into(),id.into(),true,Some((account.into(),None)))}
  fn spawn_imported(reserved:Reservation,parent:String,product:String,id:String,recover:bool,expected:Option<(String,Option<String>)>)->io::Result<Self>{
   let row=Arc::new(Mutex::new(json!({"id":id,"title":product,"productId":product,"kind":"content","importedContent":true,"gameId":parent,"status":"queued","destination":null})));let(send,rx)=mpsc::sync_channel(4);let shared=row.clone();let task=id.clone();let profile=reserved.profile_path().to_owned();let live=Arc::new(Mutex::new(false));let transfer=live.clone();
@@ -21,7 +31,10 @@ impl Queue{
     if let Ok(mut slot) = loan.lock() {
         *slot = scoped_play;
     }
-    let result = drive_with_limit(&profile, &transfer, &mut command, |c| Job::spawn_imported(c, stage), &shared, &rx);
+    let result = drive_with_limit(&profile, &transfer, &mut command, |c| {
+        stage.check_before_spawn(c)?;
+        Job::spawn_imported(c, stage)
+    }, &shared, &rx);
     if let Ok(mut slot) = loan.lock() {
         *slot = None;
     }

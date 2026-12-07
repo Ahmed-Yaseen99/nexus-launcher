@@ -3,12 +3,15 @@ use crate::core::{beneath, descend, invalid, profile_directory};
 use crate::core_account::{cli, portable_command, status};
 use crate::core_entitlements::{self as rights, product_id};
 use crate::core_game_libraries::Location;
+use crate::core_install::PlayTransfer;
 use crate::core_package_plan::content_id;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use std::fs::{self, File};
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -63,6 +66,7 @@ pub(crate) struct Prepared {
     expires: DateTime<Utc>,
     metadata: Value,
     root: Location,
+    play: Option<(PlayTransfer, File)>,
     pub title: String,
 }
 impl Prepared {
@@ -74,6 +78,27 @@ impl Prepared {
         parent: &str,
         addon: Addon,
         bundle_lease: Option<&File>,
+    ) -> io::Result<Self> {
+        Self::capture_inner(profile, configured, market, parent, addon, bundle_lease, None)
+    }
+    pub(crate) fn capture_during_play(
+        profile: &Path,
+        configured: &str,
+        market: &str,
+        parent: &str,
+        addon: Addon,
+        transfer: &PlayTransfer,
+    ) -> io::Result<Self> {
+        Self::capture_inner(profile, configured, market, parent, addon, Some(&transfer.lease), Some(transfer))
+    }
+    fn capture_inner(
+        profile: &Path,
+        configured: &str,
+        market: &str,
+        parent: &str,
+        addon: Addon,
+        bundle_lease: Option<&File>,
+        transfer: Option<&PlayTransfer>,
     ) -> io::Result<Self> {
         if rights::effective_market(configured).as_deref() != Some(market) {
             return Err(invalid("Store market changed"));
@@ -92,7 +117,18 @@ impl Prepared {
             return Err(invalid("Unsafe profile permissions"));
         }
         let parallel = crate::core_settings::capture_parallel_downloads(&lease, owner)?;
-        let (saved, _) = crate::core_install_state::parent_game(&lease, owner, parent)?;
+        let (saved, parent_dir) = crate::core_install_state::parent_game(&lease, owner, parent)?;
+        let play = if let Some(transfer) = transfer {
+            transfer.check_path(&fs::read_link(beneath(&parent_dir))?)?;
+            transfer.check_directory_entry_write(&fs::read_link(beneath(&lease))?)?;
+            let auth = status(profile)?;
+            if auth["stored"] != true || auth["username"].as_str() != Some(transfer.account.as_str()) {
+                return Err(invalid("The active Store account changed"));
+            }
+            Some((transfer.duplicate()?, parent_dir))
+        } else {
+            None
+        };
         let base = saved["base"]
             .as_str()
             .filter(|s| product_id(s))
@@ -105,6 +141,9 @@ impl Prepared {
         let binary = cli(owner)?;
         let proof = rights::library_proof_locked(profile, market, &binary)
             .map_err(|_| invalid("Current Store access could not be verified"))?;
+        if transfer.is_some_and(|transfer| transfer.account != proof.account) {
+            return Err(invalid("The active Store account changed"));
+        }
         let metadata = crate::core_content_catalog::selected(
             &base,
             base_content,
@@ -153,6 +192,7 @@ impl Prepared {
             expires,
             metadata,
             root,
+            play,
             title,
         };
         value.current(configured)?;
@@ -180,8 +220,63 @@ impl Prepared {
         if account["stored"] != true || account["username"].as_str() != Some(&self.account) {
             return Err(invalid("The Store account changed"));
         }
-        crate::core_install_state::parent_game(&self.lease, self.owner, &self.parent)?;
+        self.check_parent()
+    }
+    fn check_parent(&self) -> io::Result<()> {
+        let (_, parent) = crate::core_install_state::parent_game(&self.lease, self.owner, &self.parent)?;
+        if let Some((play, original)) = &self.play {
+            if !same_inode(original, &parent)? {
+                return Err(invalid("The add-on parent changed"));
+            }
+            play.check_path(&fs::read_link(beneath(&parent))?)?;
+        }
         Ok(())
+    }
+    fn check_root(&self) -> io::Result<()> {
+        if fs::read_link(beneath(&self.root.dir))? != self.root.path
+            || !same_inode(&self.root.dir, &crate::core::directory(&self.root.path)?)?
+        {
+            return Err(invalid("The game library changed"));
+        }
+        Ok(())
+    }
+    fn check_play_stage(&self, leaf: &str) -> io::Result<()> {
+        if let Some((play, _)) = &self.play {
+            play.check_path(&self.root.path.join(leaf))?;
+            // Metadata temporaries are new regular siblings, never existing
+            // directories (such as an active game in profile/Games).
+            let profile = fs::read_link(beneath(&self.lease))?;
+            play.check_directory_entry_write(&profile)?;
+            play.check_path(&profile.join(format!("rust-install-{leaf}.json")))?;
+        }
+        Ok(())
+    }
+    pub(crate) fn check_before_spawn(
+        &self,
+        configured: &str,
+        leaf: &str,
+        receipt: &crate::core_install_state::Receipt<'_>,
+        command: &mut Command,
+    ) -> io::Result<()> {
+        if self.play.is_none() {
+            return Ok(());
+        }
+        // The claim already verified the live Store account under this same
+        // lease. Do not start an account reader under the queue's spawn lock.
+        rights::lease_owner(&self.profile, &self.lease)
+            .map_err(|_| invalid("The installation profile changed"))?;
+        if rights::effective_market(configured).as_deref() != Some(self.market.as_str()) || Utc::now() >= self.expires {
+            return Err(invalid("The add-on license or market changed"));
+        }
+        self.check_parent()?;
+        self.check_root()?;
+        let path = self.root.path.join(leaf);
+        self.check_play_stage(leaf)?;
+        let stage = self.open_stage(leaf)?;
+        if receipt.streaming_destination()? != path {
+            return Err(invalid("The add-on stage no longer matches its receipt"));
+        }
+        pin_streaming_cwd(command, &path, &self.addon.product, stage)
     }
     pub(crate) fn claim(
         &self,
@@ -196,11 +291,8 @@ impl Prepared {
             return Err(invalid("Invalid add-on stage"));
         }
         // Keep the public path and retained root descriptor bound until spawn.
-        let m = self.root.dir.metadata()?;
-        let actual = fs::metadata(&self.root.path)?;
-        if (m.dev(), m.ino()) != (actual.dev(), actual.ino()) {
-            return Err(invalid("The game library changed"));
-        }
+        self.check_root()?;
+        self.check_play_stage(leaf)?;
         let required = [
             self.metadata["downloadBytes"].as_u64(),
             self.metadata["installBytes"].as_u64(),
@@ -216,10 +308,16 @@ impl Prepared {
         if required > available {
             return Err(invalid("Not enough space for the selected add-on"));
         }
+        if self.play.is_some() {
+            self.check_root()?;
+            self.check_parent()?;
+            self.check_play_stage(leaf)?;
+        }
         fs::DirBuilder::new()
             .mode(0o700)
             .create(beneath(&self.root.dir).join(leaf))?;
         let command = self.command(leaf)?;
+        self.check_play_stage(leaf)?;
         let receipt = crate::core_install_state::Receipt::begin_content(
             &self.lease,
             self.owner,
@@ -236,6 +334,9 @@ impl Prepared {
         configured: &str,
         leaf: &str,
     ) -> io::Result<(Command, crate::core_install_state::Receipt<'_>)> {
+        if self.play.is_some() {
+            return Err(invalid("Resuming add-on content must wait until Play finishes"));
+        }
         self.current(configured)?;
         let receipt = crate::core_install_state::Receipt::recover(
             &self.lease,
@@ -254,23 +355,29 @@ impl Prepared {
         }
         Ok((self.command(leaf)?, receipt))
     }
-    fn command(&self, leaf: &str) -> io::Result<Command> {
+    fn open_stage(&self, leaf: &str) -> io::Result<File> {
         let stage = descend(
             self.root.dir.try_clone()?,
             Path::new(leaf),
             Some(self.owner),
         )?;
         let path = self.root.path.join(leaf);
-        let a = stage.metadata()?;
-        let b = fs::metadata(&path)?;
-        if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+        if fs::read_link(beneath(&stage))? != path
+            || !same_inode(&stage, &crate::core::directory(&path)?)?
+        {
             return Err(invalid("The add-on stage changed"));
         }
+        Ok(stage)
+    }
+    fn command(&self, leaf: &str) -> io::Result<Command> {
+        self.open_stage(leaf)?;
+        let path = self.root.path.join(leaf);
+        let target = if self.play.is_some() { Path::new(".") } else { &path };
         let mut c = portable_command(&self.profile, &self.binary);
         c.env("PATH", "/dev/null")
             .current_dir(&path)
             .args(["streaming", &self.addon.product])
-            .arg(&path)
+            .arg(target)
             .arg("--parallel").arg(self.parallel.to_string())
             .args([
                 "--market",
@@ -281,6 +388,29 @@ impl Prepared {
             ]);
         Ok(c)
     }
+}
+
+fn same_inode(a: &File, b: &File) -> io::Result<bool> {
+    let a = a.metadata()?;
+    let b = b.metadata()?;
+    Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
+pub(crate) fn pin_streaming_cwd(command: &mut Command, path: &Path, product: &str, stage: File) -> io::Result<()> {
+    let relative_output = matches!(command.get_args().collect::<Vec<_>>().as_slice(),
+        [store, portable, profile, _, subcommand, offer, output, ..]
+        if *store == "--credential-store" && *portable == "portable" && *profile == "--profile"
+            && *subcommand == "streaming" && *offer == product && *output == ".");
+    if !relative_output || command.get_current_dir() != Some(path) || fs::read_link(beneath(&stage))? != path {
+        return Err(invalid("The add-on command no longer matches the claimed stage"));
+    }
+    // The pinned CLI takes a relative output. CWD keeps the checked inode
+    // alive after exec, without inheriting the directory descriptor.
+    // SAFETY: the post-fork callback calls only fchdir and OS errno access.
+    unsafe { command.pre_exec(move || {
+        if nix::libc::fchdir(stage.as_raw_fd()) == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }) };
+    Ok(())
 }
 
 #[cfg(test)]
@@ -300,9 +430,46 @@ mod stream_tests {
         let plan=Prepared { profile, owner, lease, parallel, root, binary:File::open("/dev/null").unwrap(),
             parent:"inert".into(),base:"AAA000000001".into(),market:"US".into(),account:"inert".into(),title:"Inert DLC".into(),
             addon:Addon {product:"AAA000000002".into(),content:"12345678-1234-abcd-9876-123456789abc".into()},
-            metadata:Value::Null,expires:Utc::now() };
+            metadata:Value::Null,expires:Utc::now(),play:None };
         let command=plan.command("stage").unwrap();
         let args=command.get_args().map(|arg|arg.to_str().unwrap()).collect::<Vec<_>>();
         assert!(args.windows(2).any(|args|args==["--parallel","1"]));
+    }
+
+    #[test]
+    fn borrowed_managed_dlc_checks_exact_sibling_and_requires_relative_output() {
+        use crate::core_install::PlayPaths;
+        let slot = tempfile::tempdir_in(crate::core::profiles_root()).unwrap();
+        let profile = slot.path().join("service");
+        let library = profile.join("Games");
+        let active = library.join("active-game");
+        let parent = library.join("add-on-parent");
+        let stage = library.join("new-stage");
+        for path in [&active, &parent, &stage] {
+            fs::DirBuilder::new().mode(0o700).recursive(true).create(path).unwrap();
+        }
+        let owner = fs::metadata("/proc/self").unwrap().uid();
+        let lease = profile_directory(&profile, owner).unwrap();
+        lease.try_lock().unwrap();
+        let transfer = PlayTransfer {
+            lease: lease.try_clone().unwrap(),
+            account: "inert".into(),
+            protected: PlayPaths::capture(vec![active]).unwrap(),
+        };
+        let root = Location { id: "default".into(), dir: File::open(&library).unwrap(), path: library, marker: None };
+        let plan = Prepared {
+            profile, owner, lease, parallel: 1, root, binary: File::open("/dev/null").unwrap(),
+            parent: "inert".into(), base: "AAA000000001".into(), market: "US".into(),
+            account: "inert".into(), title: "Inert DLC".into(),
+            addon: Addon { product: "AAA000000002".into(), content: "12345678-1234-abcd-9876-123456789abc".into() },
+            metadata: Value::Null, expires: Utc::now(), play: Some((transfer, File::open(parent).unwrap())),
+        };
+        assert!(plan.check_play_stage("active-game").is_err());
+        assert!(plan.check_play_stage("new-stage").is_ok());
+        let mut command = plan.command("new-stage").unwrap();
+        assert!(pin_streaming_cwd(&mut command, &stage, &plan.addon.product, plan.open_stage("new-stage").unwrap()).is_ok());
+        let mut foreign_output = portable_command(&plan.profile, &plan.binary);
+        foreign_output.current_dir(&stage).args(["streaming", &plan.addon.product]).arg(&stage);
+        assert!(pin_streaming_cwd(&mut foreign_output, &stage, &plan.addon.product, plan.open_stage("new-stage").unwrap()).is_err());
     }
 }
