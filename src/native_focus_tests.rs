@@ -1882,6 +1882,39 @@ fn user_report_startup_reads_account_once_even_if_snapshots_share_one_tick() {
 }
 
 #[test]
+fn boot_spinner_is_centered_above_the_loading_label() {
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock=Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform{window:window.clone(),clock:clock.clone()})).unwrap();
+    let ui=crate::generated::App::new().unwrap();
+    ui.set_booting(true);
+    ui.set_boot_label("Loading Nexus Launcher".into());
+    ui.show().unwrap();
+    for (width,height) in [(1431,902),(1000,640)] {
+        window.set_size(PhysicalSize::new(width,height));
+        clock.set(clock.get()+Duration::from_millis(32));
+        slint::platform::update_timers_and_animations();
+        let w=width as usize;
+        let h=height as usize;
+        let mut pixels=vec![Rgb8Pixel::default();w*h];
+        assert!(window.draw_if_needed(|renderer|{renderer.render(&mut pixels,w);}));
+        let mut spinner=0;
+        let mut label=0;
+        for (i,p) in pixels.iter().enumerate() {
+            let (x,y)=(i%w,i/w);
+            if p.g.saturating_sub(p.r)>24 && p.g.saturating_sub(p.b)>24 {
+                assert!(x.abs_diff(w/2)<=12 && (h/2-32..h/2+2).contains(&y),"green pixels outside the centered spinner at {x},{y}");
+                spinner+=1;
+            }
+            if x.abs_diff(w/2)<110 && (h/2+2..h/2+33).contains(&y) && p.r>100 && p.r.abs_diff(p.g)<16 && p.g.abs_diff(p.b)<16 {
+                label+=1;
+            }
+        }
+        assert!(spinner>12 && label>30,"expected a visible spinner above the centered loading label");
+    }
+}
+
+#[test]
 fn user_report_home_hero_overlay_is_smooth_in_a_short_window() {
     use serde_json::json;
     let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);

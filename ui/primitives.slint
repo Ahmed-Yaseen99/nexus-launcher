@@ -1007,18 +1007,18 @@ export component LoadingBlock inherits Rectangle {
     }
 }
 
-// `boot`: brand mark, spinner, label.
+// `boot`: spinner and label centered together.
 export component BootScreen inherits Rectangle {
     in property <string> label;
     background: Tokens.canvas;
     VerticalLayout {
         alignment: center;
         spacing: 13px;
-        Rectangle {
-            width: 29px; height: 29px; border-radius: 26px; background: #348b32;
-            Text { x: 0px; width: parent.width; height: parent.height; text: "X"; color: #ffffff; font-size: 14px; font-weight: 900; vertical-alignment: center; horizontal-alignment: center; }
+        HorizontalLayout {
+            height: 22px;
+            alignment: center;
+            Spinner { spinner-size: 22px; }
         }
-        Spinner { spinner-size: 22px; }
         Text { text: root.label; color: Tokens.muted; font-size: 12px; horizontal-alignment: center; }
     }
 }
