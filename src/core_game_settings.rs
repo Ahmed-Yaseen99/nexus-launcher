@@ -1,9 +1,10 @@
 //! Per-game preferences. Writes only the native profile registry, never game
 //! directories, old launcher settings, runtime pointers, prefixes or saves.
 use crate::core::{directory, invalid, profile_directory, read_state};
+use crate::core_install::DownloadPlay;
 use serde_json::{json, Value};
 use std::{
-    fs, io,
+    fs::{self, File}, io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
@@ -166,6 +167,22 @@ pub(crate) fn prefix_root(game: &Value, runtime_root: &Path) -> io::Result<PathB
     Ok(path)
 }
 pub(crate) fn update(profile: &Path, id: &str, patch: &Value) -> io::Result<Value> {
+    let owner = fs::metadata("/proc/self")?.uid();
+    let dir = profile_directory(profile, owner)?;
+    dir.try_lock()
+        .map_err(|_| invalid("Finish the current operation before saving game preferences"))?;
+    update_locked(profile, &dir, owner, id, patch, None)
+}
+
+pub(crate) fn update_during_download(profile: &Path, id: &str, view: &Value, patch: &Value, download: DownloadPlay) -> io::Result<Value> {
+    let owner = fs::metadata("/proc/self")?.uid();
+    if crate::core_entitlements::lease_owner(profile, &download.lease).ok()!=Some(owner) {
+        return Err(invalid("The active download no longer owns this profile"));
+    }
+    update_locked(profile,&download.lease,owner,id,patch,Some((&download,view)))
+}
+
+fn update_locked(profile:&Path,dir:&File,owner:u32,id:&str,patch:&Value,borrow:Option<(&DownloadPlay,&Value)>)->io::Result<Value> {
     let mut patch = normalize(patch)?;
     if id.is_empty()
         || id.len() > 128
@@ -175,39 +192,74 @@ pub(crate) fn update(profile: &Path, id: &str, patch: &Value) -> io::Result<Valu
     {
         return Err(invalid("Invalid game identity"));
     }
-    let owner = fs::metadata("/proc/self")?.uid();
-    let dir = profile_directory(profile, owner)?;
-    dir.try_lock()
-        .map_err(|_| invalid("Finish the current operation before saving game preferences"))?;
-    let mut state = read_state(&dir, owner)?;
-    let snapshot = crate::core::snapshot(profile)?;
-    let mut matches = snapshot["games"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|g| g["id"] == id);
-    let current = matches
-        .next()
-        .ok_or_else(|| invalid("Game not found in this profile"))?;
-    if matches.next().is_some() {
-        return Err(invalid("Ambiguous saved game identity"));
-    }
+    // Install finalization and play history can share the active worker's
+    // profile lock. Serialize the registry's whole read-modify-write.
+    let _state_write=crate::core_import::concurrent_state_write()?;
+    let mut state = read_state(dir, owner)?;
+    let idle_snapshot;
+    let (mut current,snapshot)=if let Some((_,view))=borrow {
+        // The Core supplies its own visible game row, not request payload.
+        // Recheck this registration/receipt only, never scan another job's
+        // changing journals to save the settings of this installed game.
+        let mut visible=view["games"].as_array().into_iter().flatten().filter(|row|row["id"]==id);
+        let game=visible.next().ok_or_else(||invalid("Game not found in this profile"))?;
+        if visible.next().is_some(){return Err(invalid("Ambiguous saved game identity"));}
+        let current=if game["origin"]=="import" {
+            let mut matching=state["games"].as_array().into_iter().flatten().filter(|row|row["id"]==id);
+            let saved=matching.next().filter(|row|row["origin"]=="import" && row["path"]==game["path"] && row["importIdentity"]==game["importIdentity"])
+                .ok_or_else(||invalid("The imported game registration changed"))?;
+            if matching.next().is_some(){return Err(invalid("Ambiguous saved game identity"));}
+            crate::core_import::project(saved).ok_or_else(||invalid("The imported game is no longer available"))?
+        }else{game.clone()};
+        if !matches!(current["installState"].as_str(),Some("ready"|"staged")) {
+            return Err(invalid("Choose a completed installation to change its settings during a download"));
+        }
+        // The resolver can also infer the configured runtime from the
+        // sole legacy runtime root of the visible library.
+        (current,view)
+    }else{
+        idle_snapshot=crate::core::snapshot(profile)?;
+        let mut matching=idle_snapshot["games"].as_array().into_iter().flatten().filter(|row|row["id"]==id);
+        let current=matching.next().ok_or_else(||invalid("Game not found in this profile"))?.clone();
+        if matching.next().is_some(){return Err(invalid("Ambiguous saved game identity"));}
+        (current,&idle_snapshot)
+    };
+    project(&mut current,&state);
+    let download=borrow.map(|(download,_)|download);
+    let check_paths=|paths:&[&Path]|download.map_or(Ok(()),|active|active.check_paths(paths)
+        .map_err(|_|invalid("Wait for the related download before saving these game preferences")));
+    let mut protected=Vec::new();
+    let directory_identity=if download.is_some(){
+        let identity=crate::core_folders::game(profile,&current)?;
+        protected.push(PathBuf::from(identity["folder"].as_str().ok_or_else(||invalid("Missing installed game directory"))?));
+        protected.push(profile.join("launcher-state.json"));
+        check_paths(&protected.iter().map(PathBuf::as_path).collect::<Vec<_>>())?;
+        Some(identity)
+    }else{None};
     if let Some(selection) = patch["runtime"]
         .as_str()
-        .filter(|s| crate::core_prefix::selection(current).ok() != Some(*s))
+        .filter(|s| crate::core_prefix::selection(&current).ok() != Some(*s))
     {
-        let root = crate::core_runtime::root_for_game(&snapshot, current)?;
+        if download.is_some() && state["settings"]["runtimeRoot"].is_string()
+            && state["settings"]["runtimeRoot"]!=snapshot["settings"]["runtimeRoot"] {
+            return Err(invalid("The configured runtime changed. Open the game settings again"));
+        }
+        let root = crate::core_runtime::root_for_game(snapshot, &current)?;
+        check_paths(&[&root])?;
         // Capture the original location BEFORE changing its selected family.
-        let data_root = prefix_root(current, &root)?;
-        let identity = crate::core_prefix::capture(&data_root, id, current)?;
-        let runtime = crate::core_runtime::select_for_game(&root, selection, current)?;
-        if crate::core_runtime::requires_managed_import(current) {
+        let data_root = prefix_root(&current, &root)?;
+        let identity = crate::core_prefix::capture(&data_root, id, &current)?;
+        let paths=identity.paths(&data_root,id)?;
+        check_paths(&[&paths.compatibility,&paths.legacy_wine])?;
+        let runtime = crate::core_runtime::select_for_game(&root, selection, &current)?;
+        if crate::core_runtime::requires_managed_import(&current) {
             crate::core_prefix::verify_for_preparation(&data_root, id, &identity, runtime.prefix_schema)?;
         } else {
             crate::core_prefix::verify(&data_root, id, &identity, runtime.prefix_schema)?;
         }
         patch["runtimePrefixIdentity"] = identity.value();
         patch["runtimePrefixDataRoot"] = json!(data_root);
+        protected.extend([root,runtime.root,paths.compatibility,paths.legacy_wine]);
     }
     if state.get("gamePreferences").is_none() {
         state["gamePreferences"] = json!({});
@@ -227,14 +279,76 @@ pub(crate) fn update(profile: &Path, id: &str, patch: &Value) -> io::Result<Valu
     for (key, value) in patch.as_object().unwrap() {
         saved.insert(key.clone(), value.clone());
     }
-    crate::core_import::save(&dir, &state)?;
-    let mut result = current.clone();
-    project(&mut result, &state);
-    Ok(result)
+    if let Some(identity)=directory_identity {
+        if crate::core_folders::game(profile,&current)?!=identity {
+            return Err(invalid("The game folder changed before its preferences could be saved"));
+        }
+        check_paths(&protected.iter().map(PathBuf::as_path).collect::<Vec<_>>())?;
+        if crate::core_entitlements::lease_owner(profile,dir).ok()!=Some(owner) {
+            return Err(invalid("The active download no longer owns this profile"));
+        }
+    }
+    crate::core_import::save(dir, &state)?;
+    project(&mut current, &state);
+    Ok(current)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_preferences_save_under_a_disjoint_owned_download_without_touching_payloads() {
+        use std::os::unix::fs::DirBuilderExt;
+        let fixture=tempfile::Builder::new().prefix("game-settings-download-").tempdir_in(crate::core::profiles_root()).unwrap();
+        let profile=fixture.path().join("service");
+        let game=fixture.path().join("installed");
+        let transfer=fixture.path().join("downloading");
+        let other_profile=fixture.path().join("foreign");
+        for dir in [&profile,&game,&transfer,&other_profile] {
+            fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+        }
+        for path in [&game,&transfer] {
+            fs::write(path.join("MicrosoftGame.config"),br#"<Game><Identity Name="Fixture.Game" Version="1.0.0.0"/><StoreId>AAA000000001</StoreId><ExecutableList><Executable TargetDeviceFamily="PC" Name="Game.exe"/></ExecutableList></Game>"#).unwrap();
+            fs::write(path.join("Game.exe"),b"inert game file").unwrap();
+            fs::write(path.join(".xodus-streaming.msixvc"),b"inert container").unwrap();
+        }
+        let owner=fs::metadata("/proc/self").unwrap().uid();
+        let lease=profile_directory(&profile,owner).unwrap();
+        lease.try_lock().unwrap();
+        let lock=DownloadPlay::capture(&lease,"fixture",&transfer).unwrap();
+        let installed=crate::core_import::inspect(&game).unwrap();
+        let mut downloading=crate::core_import::inspect(&transfer).unwrap();
+        downloading["importedRuntimeContext"]=json!({"runtimeRoot":transfer});
+        let id=installed["id"].as_str().unwrap();
+        let transfer_id=downloading["id"].as_str().unwrap();
+        let view=json!({"games":[installed,downloading],"settings":{"market":"CZ"}});
+        let mut state=view.clone();
+        state["gamePreferences"][id]["lastPlayed"]="previous stamp".into();
+        crate::core_import::save(&lease,&state).unwrap();
+        let patch=json!({"locale":"cs-CZ","launchTools":{"launchOptions":"TEST=1 %command%"}});
+        assert!(update(&profile,id,&patch).is_err(),"The ordinary independent lock must still fail");
+        assert_ne!(id,transfer_id);
+        assert!(update_during_download(&other_profile,id,&view,&patch,lock.duplicate().unwrap()).is_err());
+        assert!(update_during_download(&profile,transfer_id,&view,&patch,lock.duplicate().unwrap()).is_err());
+        let runtime=update_during_download(&profile,id,&view,&json!({"runtime":"nexus-cachyos"}),lock.duplicate().unwrap()).unwrap_err();
+        assert!(runtime.to_string().contains("related download"));
+        assert_eq!(read_state(&lease,owner).unwrap(),state);
+        use std::{io::Write,os::unix::fs::OpenOptionsExt};
+        let journal=profile.join("rust-install-unrelated.json");
+        fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&journal).unwrap().write_all(b"unreadable unrelated receipt").unwrap();
+        assert!(crate::core::snapshot(&profile).is_err(),"Control: full download projection would block saving");
+        let updated=update_during_download(&profile,id,&view,&patch,lock).unwrap();
+        assert_eq!(updated["locale"],"cs-CZ");
+        assert_eq!(updated["launchTools"]["launchOptions"],"TEST=1 %command%");
+        state["gamePreferences"][id]["locale"]="cs-CZ".into();
+        state["gamePreferences"][id]["launchTools"]=patch["launchTools"].clone();
+        assert_eq!(read_state(&lease,owner).unwrap(),state);
+        assert!(profile_directory(&profile,owner).unwrap().try_lock().is_err());
+        assert_eq!(fs::read(game.join("Game.exe")).unwrap(),b"inert game file");
+        assert_eq!(fs::read(transfer.join(".xodus-streaming.msixvc")).unwrap(),b"inert container");
+        assert_eq!(fs::read(journal).unwrap(),b"unreadable unrelated receipt");
+    }
+
     #[test]
     fn play_history_updates_only_internal_metadata_without_replacing_preferences() {
         let slot = tempfile::Builder::new()

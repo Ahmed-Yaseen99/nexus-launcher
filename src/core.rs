@@ -1917,14 +1917,25 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
         }
         if method==Some("update-game"){
             let outcome=(||->io::Result<Value>{
-                if login.is_some()||install.is_some()||play.is_some(){return Err(invalid("Finish the current operation before changing game preferences"));}
+                if login.is_some()||play.is_some()||paused_handoff.is_some()||parked_update.is_some()||cancel_download.is_some(){return Err(invalid("Finish the current operation before changing game preferences"));}
                 let values=args.filter(|a|main_request&&a.len()==2).ok_or_else(||invalid("Invalid game preferences request"))?;
                 let game_id=values[0].as_str().ok_or_else(||invalid("Invalid game identity"))?;
+                if let Some(active)=&install {
+                    if active.row()["gameId"]==game_id {return Err(invalid("Wait for this game's download before changing its preferences"));}
+                    let loan=active.local_import_lease().ok_or_else(||io::Error::new(io::ErrorKind::WouldBlock,"Wait for the current download to finish preparing, then save the game preferences again."))?;
+                    return crate::core_game_settings::update_during_download(profile,game_id,&data,&values[1],loan);
+                }
                 crate::core_game_settings::update(profile,game_id,&values[1])
             })();
             match outcome{
-                Ok(game)=>{data["games"]=snapshot(profile)?["games"].clone();seq+=1;send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":true,"result":game}))?;}
-                Err(error)=>send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"GAME_PREFERENCES_UNAVAILABLE","message":error.to_string(),"retryable":false}}))?,
+                Ok(game)=>{
+                    // The preferences transaction already returned the exact
+                    // refreshed row; don't reopen changing transfer journals.
+                    if let Some(saved)=data["games"].as_array_mut().and_then(|games|games.iter_mut().find(|row|row["id"]==game["id"])) {*saved=game.clone();}
+                    seq+=1;send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;
+                    send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":true,"result":game}))?;
+                }
+                Err(error)=>send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"GAME_PREFERENCES_UNAVAILABLE","message":error.to_string(),"retryable":error.kind()==io::ErrorKind::WouldBlock}}))?,
             }continue;
         }
         if method==Some("game-locales"){
