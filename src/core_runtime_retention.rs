@@ -2,7 +2,7 @@
 //! foreign, unverifiable, or mounted generation. This runs after publication,
 //! not during discovery. Prefix contents are read-only during cleanup.
 use super::{Dir, owner, rename_new, runtime_lock, stamp};
-use crate::core::{beneath, invalid, profile_directory, read_state};
+use crate::core::{beneath, directory, invalid, profile_directory, read_state};
 use serde_json::Value;
 use std::{
     collections::{BTreeSet, HashSet},
@@ -184,7 +184,8 @@ fn budget(n: &mut usize, depth: usize) -> io::Result<()> {
     }
 }
 fn scan_links(
-    dir: &Path,
+    entry: &Path,
+    logical_path: &Path,
     releases: &Path,
     used: &mut HashSet<String>,
     count: &mut usize,
@@ -195,7 +196,7 @@ fn scan_links(
 ) -> io::Result<()> {
     check(cancel)?;
     budget(count, depth)?;
-    let info = match fs::symlink_metadata(dir) {
+    let info = match fs::symlink_metadata(entry) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound && depth == 0 => return Ok(()),
         Err(e) => return Err(e),
@@ -206,11 +207,11 @@ fn scan_links(
     if info.file_type().is_symlink() {
         // Do not follow directory symlinks. Standard Proton user folders can
         // link outside the prefix; resolve the link only to find runtime refs.
-        let link = fs::read_link(dir)?;
+        let link = fs::read_link(entry)?;
         let joined = if link.is_absolute() {
             link
         } else {
-            dir.parent().ok_or_else(deferred)?.join(link)
+            logical_path.parent().ok_or_else(deferred)?.join(link)
         };
         let target = lexical(&joined);
         visit(&target)?;
@@ -222,12 +223,19 @@ fn scan_links(
             return Err(deferred());
         }
     } else if info.is_dir() {
-        if info.mode() & 0o022 != 0 {
+        // Prefix directories are user data, not the managed runtime store.
+        // Wine and Proton can create directories under umask 0002. Check
+        // their links rather than rejecting or skipping the subtree.
+        let dir = directory(entry)?;
+        let opened = dir.metadata()?;
+        if stamp(&info) != stamp(&opened) || opened.uid() != uid || opened.mode() & 0o002 != 0 {
             return Err(deferred());
         }
-        for item in fs::read_dir(dir)? {
+        for item in fs::read_dir(beneath(&dir))? {
+            let item = item?;
             scan_links(
-                &item?.path(),
+                &item.path(),
+                &logical_path.join(item.file_name()),
                 releases,
                 used,
                 count,
@@ -236,6 +244,9 @@ fn scan_links(
                 cancel,
                 visit,
             )?;
+        }
+        if stamp(&fs::symlink_metadata(entry)?) != stamp(&opened) {
+            return Err(deferred());
         }
     }
     Ok(())
@@ -518,25 +529,40 @@ fn scan_store(
     let uid = owner()?;
     let mut count = 0;
     for dir in roots {
-        match Dir::capture(&dir) {
-            Ok(_) => (),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        }
-        for leaf in ["compatdata", "prefixes", "runtime-prefixes"] {
-            scan_links(
-                &dir.join(leaf),
-                releases,
-                keep,
-                &mut count,
-                0,
-                uid,
-                cancel,
-                &visit,
-            )?;
-        }
+        scan_data_root(&dir, releases, keep, &mut count, uid, cancel, &visit)?;
     }
     Ok(leases)
+}
+
+fn scan_data_root(
+    path: &Path,
+    releases: &Path,
+    keep: &mut HashSet<String>,
+    count: &mut usize,
+    uid: u32,
+    cancel: &AtomicBool,
+    visit: &impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let expected = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if path.canonicalize()? != path {
+        return Err(deferred());
+    }
+    let dir = directory(path)?;
+    let meta = dir.metadata()?;
+    if stamp(&expected) != stamp(&meta) || meta.uid() != uid || meta.mode() & 0o002 != 0 {
+        return Err(deferred());
+    }
+    for leaf in ["compatdata", "prefixes", "runtime-prefixes"] {
+        scan_links(&beneath(&dir).join(leaf), &path.join(leaf), releases, keep, count, 0, uid, cancel, visit)?;
+    }
+    if stamp(&fs::symlink_metadata(path)?) != stamp(&meta) {
+        return Err(deferred());
+    }
+    Ok(())
 }
 
 /// Existing stable pointers are switched only if the destination has each
@@ -610,4 +636,83 @@ pub(super) fn after_publication(
         |_| Ok(()),
     )?;
     prune(runtime, family, name, &keep, cancel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn prefix_scan_reads_owned_group_writable_directories_and_keeps_referenced_builds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().canonicalize().unwrap();
+        let cache = data.join("compatdata/game/pfx/drive_c/ProgramData/Package Cache");
+        fs::create_dir_all(&cache).unwrap();
+        for dir in [&data, &data.join("compatdata"), &cache] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o775)).unwrap();
+        }
+        let family = data.join("runtimes/variants/nexus");
+        let releases = family.join("releases");
+        let id = "a".repeat(64);
+        let files = releases.join(&id).join("files");
+        fs::create_dir_all(&files).unwrap();
+        fs::write(files.join("module.dll"), b"fixture").unwrap();
+        symlink(expected_target(&id), family.join(SHARED)).unwrap();
+        let stable = family.join(SHARED).join("module.dll");
+        symlink("../../../../../../runtimes/variants/nexus/.nexus-active-files/module.dll", cache.join("relative.dll")).unwrap();
+        symlink(files.join("module.dll"), cache.join("direct.dll")).unwrap();
+        // Never traverse a user symlink to a different directory.
+        let outside = data.join("unscanned");
+        fs::create_dir(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o777)).unwrap();
+        symlink(&outside, cache.join("user-folder")).unwrap();
+        let seen = RefCell::new(Vec::new());
+        let mut keep = HashSet::new();
+        scan_data_root(&data, &releases, &mut keep, &mut 0, owner().unwrap(), &AtomicBool::new(false), &|path| {
+            seen.borrow_mut().push(path.to_owned());
+            Ok(())
+        }).unwrap();
+        assert_eq!(keep, HashSet::from([id]));
+        assert!(seen.borrow().contains(&stable));
+        assert_eq!(fs::symlink_metadata(&cache).unwrap().mode() & 0o777, 0o775);
+    }
+
+    #[test]
+    fn prefix_scan_rejects_world_writable_foreign_and_symlinked_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().canonicalize().unwrap();
+        let cache = data.join("compatdata/game/pfx/Wine Cache");
+        fs::create_dir_all(&cache).unwrap();
+        let scan = |uid| scan_data_root(&data, &data.join("releases"), &mut HashSet::new(), &mut 0, uid, &AtomicBool::new(false), &|_| Ok(()));
+        let uid = owner().unwrap();
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(scan(uid).is_err());
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(scan(uid).is_ok());
+        assert!(scan(uid.wrapping_add(1)).is_err());
+        symlink(&cache, data.join("prefixes")).unwrap();
+        assert!(scan(uid).is_err());
+    }
+
+    #[test]
+    #[ignore = "explicit read-only audit of existing prefix directories"]
+    fn prefix_scan_read_only_existing_data_root() {
+        let data = PathBuf::from(std::env::var_os("NEXUS_PREFIX_SCAN_DATA_ROOT").unwrap());
+        let runtime = data.join("runtimes/variants");
+        let uid = owner().unwrap();
+        for name in FAMILIES {
+            let family = runtime.join(name);
+            let stable = family.join(SHARED);
+            let mut keep = HashSet::new();
+            let mut count = 0;
+            let followers = std::cell::Cell::new(0usize);
+            scan_data_root(&data, &family.join("releases"), &mut keep, &mut count, uid,
+                &AtomicBool::new(false), &|path| {
+                    if path.starts_with(&stable) { followers.set(followers.get()+1); }
+                    Ok(())
+                }).unwrap();
+            eprintln!("{name}: {count} prefix entries, {} stable followers, {} referenced generations", followers.get(), keep.len());
+        }
+    }
 }

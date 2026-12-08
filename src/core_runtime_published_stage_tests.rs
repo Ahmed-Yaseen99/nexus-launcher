@@ -244,10 +244,14 @@ fn published_batch_uses_only_installed_channel_and_reconciles_without_archive() 
 
 #[test]
 fn published_retention_retires_only_the_unreferenced_generation_after_three_updates() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
     let first=ReleaseFixture::new("retention-a");let second=ReleaseFixture::new("retention-b");
     let third=ReleaseFixture::new("retention-c");let fourth=ReleaseFixture::new("retention-d");
     let save=first._slot.path().join("compatdata/game/pfx/sentinel.sav");fs::create_dir_all(save.parent().unwrap()).unwrap();
     fs::write(&save,b"save stays").unwrap();
+    let cache=save.with_file_name("Wine Cache");
+    fs::create_dir(&cache).unwrap();
+    fs::set_permissions(&cache,fs::Permissions::from_mode(0o775)).unwrap();
     let mut retained=Vec::new();
     for release in [&first,&second,&third,&fourth] {
         let approval=release.approval_for(&first.state);let job=work();
@@ -256,15 +260,18 @@ fn published_retention_retires_only_the_unreferenced_generation_after_three_upda
         let current=crate::core_runtime::managed(&first.root,"nexus").unwrap().root;
         let lease=crate::core_runtime_import::hold_runtime(&first.root).unwrap().unwrap();
         assert!(lock_runtime_root(&Dir::capture(&first.root).unwrap()).is_err());drop(lease);
-        if retained.is_empty() {
-            std::os::unix::fs::symlink(current.join("files/bin/wine"),save.with_file_name("old-build-link")).unwrap();
-        }
         let alias=crate::core_runtime_import::current_files(&current).unwrap().unwrap();
         assert_eq!(alias.canonicalize().unwrap(),current.join("files"));
+        if retained.is_empty() {
+            symlink(current.join("files/bin/wine"),cache.join("old-build-link")).unwrap();
+            symlink(alias.join("bin/wine"),cache.join("follows-current")).unwrap();
+        }
         retained.push(current);
     }
     assert!(retained[0].exists(),"absolute link to old generation keeps it");
     assert!(!retained[1].exists(),"old non-referenced generation is reclaimed");
     assert!(retained[2].exists()&&retained[3].exists(),"rollback and active versions remain");
     assert_eq!(fs::read(save).unwrap(),b"save stays");
+    assert_eq!(fs::metadata(&cache).unwrap().permissions().mode()&0o777,0o775);
+    assert_eq!(cache.join("follows-current").canonicalize().unwrap(),retained[3].join("files/bin/wine"));
 }
