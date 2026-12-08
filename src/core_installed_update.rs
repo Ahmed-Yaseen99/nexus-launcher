@@ -442,7 +442,8 @@ impl Queue {
         during_play: Option<PlayTransfer>,
     ) -> io::Result<Self> {
         let row = Arc::new(Mutex::new(public_row(&binding, "queued")));
-        let (send, rx) = mpsc::sync_channel(4);
+        let (send, rx) = Controls::new();
+        let stopping = rx.stopping.clone();
         let (shared, task, profile, market) = (
             row.clone(),
             id.clone(),
@@ -470,6 +471,7 @@ impl Queue {
             row,
             live,
             play_loan,
+            stopping,
             send: Some(send),
             worker: Some(worker),
         })
@@ -485,7 +487,7 @@ fn run(
     queued_account: Option<&str>,
     during_play: Option<PlayTransfer>,
     row: &Mutex<Value>,
-    rx: &mpsc::Receiver<Control>,
+    rx: &Controls,
     live: &Mutex<bool>,
     play_loan: &Mutex<Option<DownloadPlay>>,
 ) -> io::Result<()> {

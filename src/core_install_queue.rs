@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -81,7 +81,18 @@ enum Control {
     Limit(u32, mpsc::Sender<bool>),
     Cancel(mpsc::Sender<bool>),
     Park,
-    Drain,
+}
+
+struct Controls {
+    commands: mpsc::Receiver<Control>,
+    stopping: Arc<AtomicBool>,
+}
+impl Controls {
+    fn new() -> (mpsc::SyncSender<Control>, Self) {
+        let (send, commands) = mpsc::sync_channel(4);
+        (send, Self { commands, stopping: Arc::new(AtomicBool::new(false)) })
+    }
+    fn stopping(&self) -> bool { self.stopping.load(Ordering::Acquire) }
 }
 
 /// A handoff protects the exact prepared receipt and keeps the original
@@ -129,6 +140,7 @@ pub(crate) struct Queue {
     row: Arc<Mutex<Value>>,
     live: Arc<Mutex<bool>>,
     play_loan: Arc<Mutex<Option<crate::core_install::DownloadPlay>>>,
+    stopping: Arc<AtomicBool>,
     send: Option<mpsc::SyncSender<Control>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -226,7 +238,8 @@ impl Queue {
         state["waiting"]=false.into();state["canCancel"]=false.into();
         state["phase"]="Preparing installation…".into();
         let row = Arc::new(Mutex::new(state));
-        let (send, receive) = mpsc::sync_channel(4);
+        let (send, receive) = Controls::new();
+        let stopping = receive.stopping.clone();
         let (profile, configured) = (profile.to_owned(), configured.to_owned());
         let (offer, content, market, library) = (
             s.offer.to_owned(),
@@ -252,6 +265,7 @@ impl Queue {
             row,
             live,
             play_loan,
+            stopping,
             send: Some(send),
             worker: Some(worker),
         })
@@ -326,23 +340,21 @@ impl Queue {
         self.send.as_ref()?.try_send(Control::Park).ok()?;
         Some(PausedHandoff {update:update.into(),transfer:self.id.clone(),checkpoint,stage,target:target.clone()})
     }
-    /// Normal shutdown settles the current transfer without resuming a paused
-    /// download or starting new add-on transfers.
+    /// Quit cannot be lost behind queued Pause/Resume/limit controls.
     pub(crate) fn drain(&self) {
-        if let Some(c) = &self.send {
-            let _ = c.try_send(Control::Drain);
-        }
+        self.stopping.store(true, Ordering::Release);
     }
 
     /// The window/channel has already gone away. Keep the control sender alive
     /// until the installer has settled, rather than dropping it mid-transfer.
     pub(crate) fn settle_after_host_exit(mut self) {
-        if let Some(send)=&self.send {let _=send.send(Control::Drain);}
+        self.drain();
         if let Some(worker)=self.worker.take(){let _=worker.join();}
     }
 }
 impl Drop for Queue {
     fn drop(&mut self) {
+        self.drain();
         self.send.take();
         if let Some(w) = self.worker.take() {
             let _ = w.join();
@@ -382,7 +394,7 @@ fn perform(
     account: Option<&str>,
     during_play: Option<crate::core_install::PlayTransfer>,
     row: &Mutex<Value>,
-    rx: &mpsc::Receiver<Control>,
+    rx: &Controls,
     live: &Mutex<bool>,
     play_loan: &Mutex<Option<crate::core_install::DownloadPlay>>,
 ) -> io::Result<()> {
@@ -443,16 +455,9 @@ fn perform(
         (p.addons.clone(), (!p.addons.is_empty()).then(||p.lease().try_clone()).transpose()?, p.account().to_owned())
     };
     for (index, addon) in addons.iter().enumerate() {
-        while let Ok(control) = rx.try_recv() {
-            match control {
-                Control::Drain => return Ok(()),
-                Control::Park => (),
-                Control::Limit(_, r) => { let _=r.send(true); }
-                Control::Pause(_, r) | Control::Cancel(r) => {
-                    let _ = r.send(false);
-                }
-            }
-        }
+        // Check before claiming a receipt. Once admitted, the CLI must be
+        // allowed to create the resume journal before Quit can interrupt it.
+        if imported::draining_before_spawn(rx) { return Ok(()); }
         let child = format!("{id}-{}", addon.product);
         {
             let mut state = row.lock().unwrap();
@@ -510,7 +515,7 @@ mod tests {
         let loan=crate::core_install::DownloadPlay::capture(&lease,"fixture",&download).unwrap();
         drop(lease);
         let queue=Queue{id:"bundle-task".into(),row:Arc::new(Mutex::new(Value::Null)),live:Arc::new(Mutex::new(true)),
-            play_loan:Arc::new(Mutex::new(Some(loan))),send:None,worker:None};
+            play_loan:Arc::new(Mutex::new(Some(loan))),stopping:Arc::new(AtomicBool::new(false)),send:None,worker:None};
         let auth=json!({"stored":true,"username":"fixture"});
         let game=json!({"id":"other-game","licenseAccount":"fixture"});
         for (kind,task,game_id) in [("install","bundle-task",Value::Null),("update","bundle-task",json!("updated-game")),
@@ -574,7 +579,7 @@ mod tests {
             receipt:crate::core_install_state::Receipt<'_>,line:&str,status:u8| {
             let mut child=std::process::Command::new("/bin/sh");
             child.env_clear().args(["-c",r#"printf '%s' "$1" >&2; exit "$2""#,"fixture",line,&status.to_string()]);
-            let (_tx,rx)=mpsc::sync_channel(4);
+            let (_tx,rx)=Controls::new();
             let row=Mutex::new(json!({"kind":"install"}));
             let error=drive(Job::spawn(&mut child,receipt).unwrap(),&row,&rx).unwrap_err();
             install_failure(&row.into_inner().unwrap(),&error)
@@ -592,15 +597,20 @@ mod tests {
 
     #[test]
     fn quit_does_not_resume_a_paused_download_and_keeps_its_checkpoint() {
-        paused_worker_checkpoint(false);
+        worker_checkpoint(true, false, false);
+    }
+
+    #[test]
+    fn quit_stops_a_running_download_even_with_a_full_control_queue() {
+        worker_checkpoint(false, false, true);
     }
 
     #[test]
     fn update_handoff_parks_only_a_different_target_and_keeps_checkpoint() {
-        paused_worker_checkpoint(true);
+        worker_checkpoint(true, true, false);
     }
 
-    fn paused_worker_checkpoint(park: bool) {
+    fn worker_checkpoint(paused: bool, park: bool, saturated: bool) {
         use std::{fs, os::unix::fs::DirBuilderExt, process::Command};
         let slot = tempfile::Builder::new().prefix("quit-paused-").tempdir_in(crate::core::profiles_root()).unwrap();
         let profile = slot.path().join("service");
@@ -617,23 +627,26 @@ mod tests {
         let checkpoint = stage.join(".nexus-streaming-v1.jsonl");
         fs::write(&checkpoint, b"untouched inert checkpoint").unwrap();
         let unexpected_control = slot.path().join("unexpected-control");
-        let mut child = Command::new("/bin/sh");
+        let frame = json!({"schema":1,"event":"progress","sequence":1,"phase":"downloading","completedBytes":7,
+            "totalBytes":20,"bytesPerSecond":10,"paused":paused,"canPause":true}).to_string();
+        let mut child = Command::new("/bin/bash");
         child.env_clear().arg("-c").arg(r#"
-            printf '%s\n' 'NEXUS_PROGRESS {"schema":1,"event":"progress","sequence":1,"phase":"downloading","completedBytes":7,"totalBytes":20,"bytesPerSecond":0,"paused":true,"canPause":true}'
-            if IFS= read -r line; then printf '%s\n' "$line" > "$1"; fi
+            printf 'NEXUS_PROGRESS %s\n' "$2"
+            if IFS= read -rt 3 line; then printf '%s\n' "$line" > "$1"; fi
             exit 42
-        "#).arg("inert-downloader").arg(&unexpected_control);
-        let (tx, rx) = mpsc::sync_channel(4);
+        "#).arg("inert-downloader").arg(&unexpected_control).arg(frame);
+        let (tx, rx) = Controls::new();
         let row = Arc::new(Mutex::new(json!({"id":"inert","kind":"install","status":"running","destination":stage})));
         let mut job = Job::spawn(&mut child, receipt).unwrap();
         let until = std::time::Instant::now() + Duration::from_secs(3);
-        while !job.paused() {
+        while job.phase() != "downloading" {
             assert_ne!(job.poll().unwrap(), Progress::Failed);
-            assert!(std::time::Instant::now() < until, "inert Pause acknowledgement missing");
+            assert!(std::time::Instant::now() < until, "inert download progress missing");
             thread::yield_now();
         }
+        assert_eq!(job.paused(), paused);
         job.update_row(&mut row.lock().unwrap());
-        let queue = Queue{id:"inert".into(),row:row.clone(),live:Arc::new(Mutex::new(true)),play_loan:Arc::new(Mutex::new(None)),send:Some(tx.clone()),worker:None};
+        let queue = Queue{id:"inert".into(),row:row.clone(),live:Arc::new(Mutex::new(true)),play_loan:Arc::new(Mutex::new(None)),stopping:rx.stopping.clone(),send:Some(tx.clone()),worker:None};
         let handoff = if park {
             let other = slot.path().join("other-installation");
             let child = stage.join("nested");
@@ -647,11 +660,17 @@ mod tests {
             row.lock().unwrap()["controlPending"] = false.into();
             Some(queue.park_for_update(&profile,"update",&target,"CZ").unwrap())
         } else {
-            tx.send(Control::Drain).unwrap();
+            if saturated {
+                for _ in 0..4 { tx.try_send(Control::Limit(0, mpsc::channel().0)).ok().unwrap(); }
+                assert!(matches!(tx.try_send(Control::Park), Err(mpsc::TrySendError::Full(_))));
+            }
+            queue.drain();
             None
         };
+        let started = std::time::Instant::now();
         assert!(!drive(job, &row, &rx).unwrap());
-        assert!(!unexpected_control.exists(), "Quit must not instruct the downloader to resume");
+        assert!(started.elapsed() < Duration::from_secs(2), "Quit must not wait for the full download");
+        assert!(!unexpected_control.exists(), "Quit must not send a queued stream control");
         let result=queue.row();
         assert_eq!(result["status"], "cancelled");
         if let Some(handoff) = handoff {
@@ -660,6 +679,65 @@ mod tests {
         }
         assert_eq!(crate::core_install_state::receipt_version(&dir, uid, "inert").unwrap(), stamp);
         assert_eq!(fs::read(checkpoint).unwrap(), b"untouched inert checkpoint");
+        assert_eq!(Queue::checkpoint(&profile, "inert").unwrap().0["status"], "paused");
+    }
+
+    #[test]
+    fn quit_does_not_interrupt_finalization_or_admit_a_followup() {
+        use std::{fs, os::unix::fs::DirBuilderExt, process::Command};
+        let slot = tempfile::Builder::new().prefix("quit-finalizing-").tempdir_in(crate::core::profiles_root()).unwrap();
+        let profile = slot.path().join("service");
+        let stage = profile.join("Games/inert");
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&stage).unwrap();
+        let uid = fs::metadata("/proc/self").unwrap().uid();
+        let dir = crate::core::profile_directory(&profile, uid).unwrap();
+        dir.try_lock().unwrap();
+        let receipt = crate::core_install_state::Receipt::begin(&dir, uid, "inert", "AAA000000001", "AAA000000001",
+            "12345678-1234-abcd-9876-123456789abc", "CZ", "Inert").unwrap();
+        let settled = slot.path().join("settled");
+        let mut cmd = Command::new("/bin/bash");
+        cmd.env_clear().args(["-c", r#"
+            printf '%s\n' 'NEXUS_PROGRESS {"schema":1,"event":"progress","sequence":1,"phase":"finalizing","completedBytes":20,"totalBytes":20,"bytesPerSecond":0,"paused":false,"canPause":false}'
+            IFS= read -rt 0.4 line
+            printf '%s' settled > "$1"
+            exit 42
+        "#, "fixture"]).arg(&settled);
+        let (_tx, rx) = Controls::new();
+        let job = Job::spawn(&mut cmd, receipt).unwrap();
+        rx.stopping.store(true, Ordering::Release);
+        let row = Mutex::new(json!({"kind":"install"}));
+        assert!(drive(job, &row, &rx).is_err()); // Fixture intentionally does not publish an actual package.
+        assert_eq!(fs::read(&settled).unwrap(), b"settled");
+        assert!(imported::draining_before_spawn(&rx));
+    }
+
+    #[test]
+    fn quit_during_first_admission_waits_for_the_resume_journal() {
+        use std::{fs, os::unix::fs::DirBuilderExt, process::Command};
+        let slot = tempfile::Builder::new().prefix("quit-initial-").tempdir_in(crate::core::profiles_root()).unwrap();
+        let profile = slot.path().join("service");
+        let stage = profile.join("Games/inert");
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&stage).unwrap();
+        let uid = fs::metadata("/proc/self").unwrap().uid();
+        let dir = crate::core::profile_directory(&profile, uid).unwrap();
+        dir.try_lock().unwrap();
+        let receipt = crate::core_install_state::Receipt::begin(&dir, uid, "inert", "AAA000000001", "AAA000000001",
+            "12345678-1234-abcd-9876-123456789abc", "CZ", "Inert").unwrap();
+        assert!(Queue::checkpoint(&profile, "inert").is_err());
+        let mut cmd = Command::new("/bin/bash");
+        cmd.env_clear().args(["-c", r#"
+            printf '%s\n' 'NEXUS_PROGRESS {"schema":1,"event":"progress","sequence":1,"phase":"metadata","completedBytes":0,"totalBytes":null,"bytesPerSecond":0,"paused":false,"canPause":false}'
+            IFS= read -rt 0.1 line
+            printf '%s' journal > "$1/.nexus-streaming-v1.jsonl"
+            printf '%s\n' 'NEXUS_PROGRESS {"schema":1,"event":"progress","sequence":2,"phase":"downloading","completedBytes":7,"totalBytes":20,"bytesPerSecond":10,"paused":false,"canPause":true}'
+            IFS= read -rt 3 line
+            exit 42
+        "#, "fixture"]).arg(&stage);
+        let (_tx, rx) = Controls::new();
+        rx.stopping.store(true, Ordering::Release);
+        let row = Mutex::new(json!({"kind":"install"}));
+        assert!(!drive_with_limit(&profile, &Mutex::new(false), &mut cmd, |c| Job::spawn(c, receipt), &row, &rx).unwrap());
+        assert_eq!(row.into_inner().unwrap()["status"], "cancelled");
         assert_eq!(Queue::checkpoint(&profile, "inert").unwrap().0["status"], "paused");
     }
 
@@ -678,7 +756,7 @@ mod tests {
         let record=|sequence, phase, completed, network| format!("NEXUS_PROGRESS {}",json!({"schema":1,"event":"progress","sequence":sequence,"phase":phase,"completedBytes":completed,"totalBytes":20,"bytesPerSecond":10,"networkBytes":network,"reusedBytes":3,"paused":false,"canPause":false}));
         let mut child=std::process::Command::new("/bin/sh");
         child.env_clear().args(["-c",r#"printf '%s\n%s\n' "$1" "$2"; exit 1"#,"fixture",&record(1,"downloading",7,4),&record(2,"failed",8,5)]);
-        let (_tx,rx)=mpsc::sync_channel(4);
+        let (_tx,rx)=Controls::new();
         let row=Mutex::new(json!({"kind":"install"}));
         assert!(drive(Job::spawn(&mut child,receipt).unwrap(),&row,&rx).is_err());
         let row=row.into_inner().unwrap();
@@ -697,7 +775,7 @@ mod tests {
         for path in [profile.clone(),profile.join("Games"),profile.join("Games/inert")] {std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();}
         crate::core_download_limit::save(&profile,&json!(0.5),true).unwrap();
         let output=slot.path().join("observed");let observed=output.clone();
-        let (tx,rx)=mpsc::sync_channel(4);let (started,started_rx)=mpsc::channel();
+        let (tx,rx)=Controls::new();let stopping=rx.stopping.clone();let (started,started_rx)=mpsc::channel();
         let live=Arc::new(Mutex::new(false));let running=live.clone();let worker_profile=profile.clone();
         let worker=thread::spawn(move||{
             let uid=std::fs::metadata("/proc/self").unwrap().uid();
@@ -713,7 +791,7 @@ mod tests {
             },&row,&rx);
             assert!(result.is_err(),"The inert process intentionally cannot finish an install");
         });
-        let mut queue=Queue{id:"fixture".into(),row:Arc::new(Mutex::new(json!({}))),live,play_loan:Arc::new(Mutex::new(None)),send:Some(tx),worker:Some(worker)};
+        let mut queue=Queue{id:"fixture".into(),row:Arc::new(Mutex::new(json!({}))),live,play_loan:Arc::new(Mutex::new(None)),stopping,send:Some(tx),worker:Some(worker)};
         started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         // This write must succeed while the installer owns the profile lease.
         crate::core_download_limit::save(&profile,&json!(2.25),true).unwrap();
@@ -760,8 +838,8 @@ fn set_destination(row: &Mutex<Value>, command: &std::process::Command) {
     }
 }
 fn drive_with_limit<'a>(profile: &Path, live: &Mutex<bool>, command: &mut std::process::Command,
-                      spawn: impl FnOnce(&mut std::process::Command) -> io::Result<Job<'a>>,
-                      row: &Mutex<Value>, rx: &mpsc::Receiver<Control>) -> io::Result<bool> {
+                       spawn: impl FnOnce(&mut std::process::Command) -> io::Result<Job<'a>>,
+                       row: &Mutex<Value>, rx: &Controls) -> io::Result<bool> {
     struct Active<'a>(&'a Mutex<bool>);
     impl Drop for Active<'_> { fn drop(&mut self) { *self.0.lock().unwrap()=false; } }
     let job = {
@@ -783,10 +861,8 @@ fn install_failure(row:&Value,error:&io::Error)->String {
     else {"The installation could not complete. Check the account, Store package and available disk space."}.into()
 }
 
-fn drive(mut job: Job<'_>, row: &Mutex<Value>, rx: &mpsc::Receiver<Control>) -> io::Result<bool> {
+fn drive(mut job: Job<'_>, row: &Mutex<Value>, rx: &Controls) -> io::Result<bool> {
     let mut cancel_reply: Option<mpsc::Sender<bool>> = None;
-    let mut draining = false;
-    let update = row.lock().unwrap()["kind"] == "update";
     let mut interrupted_on_close = false;
     let mut parked = false;
     loop {
@@ -804,7 +880,7 @@ fn drive(mut job: Job<'_>, row: &Mutex<Value>, rx: &mpsc::Receiver<Control>) -> 
                 state["status"] = "completed".into();
                 state["downloadedBytes"] = bytes.into();
                 for key in ["canPause", "canCancel", "cancelling", "controlPending"] { state[key] = false.into(); }
-                return Ok(!draining);
+                return Ok(!rx.stopping());
             }
             Progress::Cancelled => {
                 let mut state = row.lock().unwrap();
@@ -825,23 +901,29 @@ fn drive(mut job: Job<'_>, row: &Mutex<Value>, rx: &mpsc::Receiver<Control>) -> 
                 return Err(job.license_failure().map_or_else(||invalid(fallback),io::Error::other));
             }
         }
-        // A paused stream already holds an owned recoverable stage. Stop it
-        // through the existing keep-files path; resume would turn Quit into
-        // waiting for the entire download, and could start writing again.
-        if draining && !parked && (update || job.paused()) && !interrupted_on_close && cancel_reply.is_none()
-            && !job.control_pending() && job.cancel_keep().is_ok() {
+        // Poll first: cancel_keep only interrupts an observed, interruptible
+        // stream. Metadata and final publication still settle normally. An
+        // outstanding pause/resume does not have to acknowledge before Quit.
+        let draining = rx.stopping();
+        if draining && !parked && !interrupted_on_close && cancel_reply.is_none()
+            && job.cancel_keep().is_ok() {
             interrupted_on_close = true;
+            let mut state = row.lock().unwrap();
+            state["bytesPerSecond"] = Value::Null;
+            state["cancelling"] = true.into();
+            state["canPause"] = false.into();
+            state["canCancel"] = false.into();
         }
-        match rx.recv_timeout(Duration::from_millis(30)) {
+        match rx.commands.recv_timeout(Duration::from_millis(30)) {
             Ok(Control::Pause(paused, reply)) => {
-                let accepted = !draining && !parked && job.set_paused(paused).is_ok();
+                let accepted = !rx.stopping() && !parked && job.set_paused(paused).is_ok();
                 if accepted {
                     job.update_row(&mut row.lock().unwrap());
                 }
                 let _ = reply.send(accepted);
             }
             Ok(Control::Cancel(reply)) => {
-                if !draining
+                if !rx.stopping()
                     && !parked
                     && cancel_reply.is_none()
                     && !job.control_pending()
@@ -858,11 +940,11 @@ fn drive(mut job: Job<'_>, row: &Mutex<Value>, rx: &mpsc::Receiver<Control>) -> 
                 }
             }
             Ok(Control::Limit(kib,reply)) => {
-                let accepted=!draining && !parked && cancel_reply.is_none() && job.set_limit(kib).is_ok();
+                let accepted=!rx.stopping() && !parked && cancel_reply.is_none() && job.set_limit(kib).is_ok();
                 let _=reply.send(accepted);
             }
             Ok(Control::Park) => {
-                if !draining && !parked && cancel_reply.is_none() && !job.control_pending() && job.paused()
+                if !rx.stopping() && !parked && cancel_reply.is_none() && !job.control_pending() && job.paused()
                     && job.cancel_keep().is_ok() {
                     parked = true;
                     let mut state = row.lock().unwrap();
@@ -872,8 +954,8 @@ fn drive(mut job: Job<'_>, row: &Mutex<Value>, rx: &mpsc::Receiver<Control>) -> 
                     state["canPause"] = false.into();
                 }
             }
-            Ok(Control::Drain) => draining = true,
             Err(mpsc::RecvTimeoutError::Timeout) => (),
+            Err(mpsc::RecvTimeoutError::Disconnected) if rx.stopping() => thread::sleep(Duration::from_millis(30)),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(invalid("The installer controller closed"))
             }

@@ -18,7 +18,7 @@ impl Queue{
  }
  pub(crate) fn recover_content(profile:&Path,configured:&str,id:&str,account:&str)->io::Result<Self>{let row=crate::core_import_content::record_info(profile,id)?;let parent=row["game"]["id"].as_str().ok_or_else(||invalid("Missing imported content parent"))?;let product=row["productId"].as_str().ok_or_else(||invalid("Missing imported content product"))?;let reserved=Reservation::capture(profile,parent,product,configured)?;Self::spawn_imported(reserved,parent.into(),product.into(),id.into(),true,Some((account.into(),None)))}
  fn spawn_imported(reserved:Reservation,parent:String,product:String,id:String,recover:bool,expected:Option<(String,Option<String>)>)->io::Result<Self>{
-  let row=Arc::new(Mutex::new(json!({"id":id,"title":product,"productId":product,"kind":"content","importedContent":true,"gameId":parent,"status":"queued","destination":null})));let(send,rx)=mpsc::sync_channel(4);let shared=row.clone();let task=id.clone();let profile=reserved.profile_path().to_owned();let live=Arc::new(Mutex::new(false));let transfer=live.clone();
+   let row=Arc::new(Mutex::new(json!({"id":id,"title":product,"productId":product,"kind":"content","importedContent":true,"gameId":parent,"status":"queued","destination":null})));let(send,rx)=Controls::new();let stopping=rx.stopping.clone();let shared=row.clone();let task=id.clone();let profile=reserved.profile_path().to_owned();let live=Arc::new(Mutex::new(false));let transfer=live.clone();
   let play_loan = Arc::new(Mutex::new(None));
   let loan = play_loan.clone();
   let worker=thread::Builder::new().name("nexus-imported-content".into()).spawn(move||{
@@ -41,9 +41,9 @@ impl Queue{
     result.map(|_| ())
    })();
    if let Err(error)=result{let mut row=shared.lock().unwrap();row["status"]="failed".into();row["bytesPerSecond"]=Value::Null;row["error"]=format!("{error}. Existing game, prefix, saves and partial content were kept.").into();for key in ["canPause","canCancel","cancelling","controlPending"]{row[key]=false.into();}}
-  })?;Ok(Self{id,row,live,play_loan,send:Some(send),worker:Some(worker)})
+   })?;Ok(Self{id,row,live,play_loan,stopping,send:Some(send),worker:Some(worker)})
  }
 }
 pub(super) fn published(row:&Mutex<Value>,publication:Publication,bytes:u64){let mut row=row.lock().unwrap();row["destination"]=json!(publication.path);row["committed"]=json!(publication.committed);row["durability"]=json!(if publication.durable{"confirmed"}else{"unconfirmed"});row["downloadedBytes"]=json!(bytes);row["status"]=json!(if publication.durable{"completed"}else{"failed"});row["error"]=publication.error.map(|e|format!("Content was published but final durability could not be confirmed: {e}. Do not replace it automatically; verify the owned completion.")).into();for key in ["canPause","canCancel","cancelling","controlPending"]{row[key]=false.into();}}
 
-pub(super) fn draining_before_spawn(rx:&mpsc::Receiver<Control>)->bool{loop{match rx.try_recv(){Ok(Control::Drain)|Err(mpsc::TryRecvError::Disconnected)=>return true,Ok(Control::Limit(_,reply))=>{let _=reply.send(true);},Ok(Control::Pause(_,reply))|Ok(Control::Cancel(reply))=>{let _=reply.send(false);},Ok(Control::Park)=>(),Err(mpsc::TryRecvError::Empty)=>return false}}}
+pub(super) fn draining_before_spawn(rx:&Controls)->bool{loop{if rx.stopping(){return true;} match rx.commands.try_recv(){Err(mpsc::TryRecvError::Disconnected)=>return true,Ok(Control::Limit(_,reply))=>{let _=reply.send(true);},Ok(Control::Pause(_,reply))|Ok(Control::Cancel(reply))=>{let _=reply.send(false);},Ok(Control::Park)=>(),Err(mpsc::TryRecvError::Empty)=>return rx.stopping()}}}

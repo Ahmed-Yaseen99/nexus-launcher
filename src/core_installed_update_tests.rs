@@ -163,7 +163,7 @@ fn owned_sdk_child_interruption_then_resume_refreshes_both_game_types() {
             printf '%s\n' 'NEXUS_PROGRESS {"schema":1,"event":"progress","sequence":1,"phase":"complete","paused":false,"canPause":false,"completedBytes":24,"totalBytes":24,"bytesPerSecond":0}'
         "#);
         let row = Mutex::new(public_row(&reopened, "queued"));
-        let (_tx, rx) = mpsc::sync_channel(4);
+        let (_tx, rx) = Controls::new();
         drive(
             Job::spawn_installed_update(&mut resumed, f.completion(reopened)).unwrap(),
             &row,
