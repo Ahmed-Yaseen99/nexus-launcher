@@ -111,6 +111,19 @@ fn runtime_import_verifies_snapshot_shadow_payload_and_reuses_existing_build_wit
         .unwrap()
         .next()
         .is_some());
+
+    let private = slot.path().join("private-user-data");
+    let data = private.join("data");
+    fs::DirBuilder::new().mode(0o700).create(&private).unwrap();
+    fs::create_dir(&data).unwrap();
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o775)).unwrap();
+    let game = json!({"id":"game","runtimePrefixDataRoot":data});
+    let context = crate::core_runtime::capture(&root, Some(&data), &game).unwrap();
+    assert_eq!(context.runtime.root, resolved.root);
+    assert_eq!(context.paths.compatibility, data.join("compatdata/game"));
+    assert!(!data.join("compatdata").exists());
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(crate::core_runtime::capture(&root, Some(&data), &game).is_err());
 }
 #[test]
 fn runtime_import_rejects_published_provenance_and_modified_local_inventory_before_publication() {

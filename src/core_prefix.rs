@@ -403,10 +403,16 @@ fn verify_inner(
     if matches!(identity, Identity::Named(_)) {
         if allow_pending {
             let uid = fs::metadata("/proc/self")?.uid();
-            let dir = crate::core::descend(
+            let relative = paths.compatibility.strip_prefix(data_root).map_err(|_| bad())?;
+            let parent = relative.parent().ok_or_else(bad)?;
+            let container = crate::core::descend_game_data(
                 crate::core::directory(data_root)?,
-                paths.compatibility.strip_prefix(data_root).map_err(|_| bad())?,
-                Some(uid),
+                parent,
+                uid,
+            )?;
+            crate::core::check_game_data_container(&data_root.join(parent), &container.metadata()?, uid)?;
+            let dir = crate::core::descend(
+                container, Path::new(relative.file_name().ok_or_else(bad)?), Some(uid),
             )?;
             if crate::core_save_import::pending_prefix(&dir, id, uid)?.is_some() {
                 return Ok(paths);

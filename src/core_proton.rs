@@ -114,10 +114,12 @@ pub(crate) fn environment(
         .env_remove("STEAM_COMPAT_LIBRARY_PATHS");
     Ok(())
 }
-fn ensure(root: &File, relative: &Path, owner: u32) -> io::Result<File> {
+fn ensure(root: &File, root_path: &Path, relative: &Path, owner: u32, mut relaxed: bool) -> io::Result<(File, bool)> {
+    use crate::core_install_state::evidence::mount_id;
+
     let mut current = root.try_clone()?;
+    let mut path = root_path.to_owned();
     let mut parts = relative.components().peekable();
-    let mut behind_private_ancestor = false;
     while let Some(part) = parts.next() {
         let Component::Normal(leaf) = part else {
             return Err(fail());
@@ -130,17 +132,22 @@ fn ensure(root: &File, relative: &Path, owner: u32) -> io::Result<File> {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
             Err(error) => return Err(error),
         }
-        let parent = current.metadata()?;
-        behind_private_ancestor |= parent.uid() == owner && parent.mode() & 0o033 == 0;
-        current = if behind_private_ancestor && parts.peek().is_some() {
+        path.push(leaf);
+        let next = if parts.peek().is_some() {
             // E.g. an old 0775 compatdata container inside a private data root.
             // The actual compatibility directory and pfx stay protected.
-            descend_game_data(current, Path::new(leaf), owner)?
+            let next = descend_game_data(current.try_clone()?, Path::new(leaf), owner)?;
+            let info = next.metadata()?;
+            crate::core::check_game_data_container(&path, &info, owner)?;
+            relaxed |= info.mode() & 0o020 != 0;
+            next
         } else {
-            descend(current, Path::new(leaf), Some(owner))?
+            descend(current.try_clone()?, Path::new(leaf), Some(owner))?
         };
+        if relaxed && mount_id(&next)? != mount_id(&current)? { return Err(fail()); }
+        current = next;
     }
-    Ok(current)
+    Ok((current, relaxed))
 }
 fn private(dir: &File, owner: u32) -> io::Result<()> {
     let info = dir.metadata()?;
@@ -556,6 +563,8 @@ pub(crate) fn prepare(
     }
     let owner = fs::metadata("/proc/self")?.uid();
     let root = directory(&context.data_root)?;
+    let root_info = root.metadata()?;
+    crate::core::check_game_data_container(&context.data_root, &root_info, owner)?;
     let relative = context
         .paths
         .compatibility
@@ -576,7 +585,7 @@ pub(crate) fn prepare(
         context.runtime.prefix_schema,
     )?;
     prefix_idle(context, home, host, cancel)?;
-    let compat = ensure(&root, relative, owner)?;
+    let (compat, relaxed) = ensure(&root, &context.data_root, relative, owner, root_info.mode() & 0o020 != 0)?;
     compat
         .try_lock()
         .map_err(|_| invalid("This game prefix is already in use by another launcher session"))?;
@@ -595,7 +604,7 @@ pub(crate) fn prepare(
         )?;
     }
     bind(context, &compat)?;
-    let prefix = ensure(&compat, Path::new("pfx"), owner)?;
+    let (prefix, _) = ensure(&compat, &context.paths.compatibility, Path::new("pfx"), owner, relaxed)?;
     private(&prefix, owner)?;
 
     rebase(&prefix, &context.runtime, &compat)?;
@@ -733,6 +742,7 @@ mod tests {
             selection: "nexus".into(),
             managed_import: false,
         };
+        fs::set_permissions(&data, Permissions::from_mode(0o755)).unwrap();
         let before = fs::metadata(&prefix).unwrap();
         let guard = prepare(
             &context,
@@ -743,6 +753,9 @@ mod tests {
         )
         .unwrap();
         drop(guard);
+        fs::set_permissions(&data, Permissions::from_mode(0o775)).unwrap();
+        drop(prepare(&context, test.path(), &[], &std::sync::atomic::AtomicBool::new(false), None).unwrap());
+        assert_eq!(fs::metadata(&data).unwrap().mode() & 0o777, 0o775);
         assert_eq!(fs::read(&save).unwrap(), saved);
         assert_eq!(fs::read(system.join("libnghttp2.dll")).unwrap(), component);
         assert_eq!(

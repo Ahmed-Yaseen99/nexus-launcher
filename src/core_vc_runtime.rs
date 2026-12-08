@@ -319,9 +319,7 @@ fn cache_directory(data: &Path) -> io::Result<File> {
     let root = directory(data)?;
     let owner = fs::metadata("/proc/self")?.uid();
     let info = root.metadata()?;
-    if info.uid() != owner || info.mode() & 0o022 != 0 {
-        return Err(invalid("The prerequisite cache root is unsafe"));
-    }
+    crate::core::check_game_data_container(data, &info, owner)?;
     match fs::DirBuilder::new()
         .mode(0o700)
         .create(beneath(&root).join("prerequisites"))
@@ -330,7 +328,14 @@ fn cache_directory(data: &Path) -> io::Result<File> {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
         Err(e) => return Err(e),
     }
-    descend(root, Path::new("prerequisites"), Some(owner))
+    let cache = descend(root.try_clone()?, Path::new("prerequisites"), Some(owner))?;
+    if info.mode() & 0o020 != 0 {
+        use crate::core_install_state::evidence::mount_id;
+        if mount_id(&cache)? != mount_id(&root)? {
+            return Err(invalid("The prerequisite cache crosses a mount"));
+        }
+    }
+    Ok(cache)
 }
 fn verified(cache: &File) -> io::Result<Option<File>> {
     let path = beneath(cache).join(format!("vc_redist.x64-{VERSION}.exe"));

@@ -2,6 +2,18 @@ use super::*;
 use std::os::unix::fs::{symlink, PermissionsExt};
 
 #[test]
+fn private_prerequisite_cache_accepts_the_contained_group_writable_data_root() {
+    let private = tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+    let data = private.path().join("data");
+    fs::create_dir(&data).unwrap();
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o775)).unwrap();
+    let cache = cache_directory(&data).unwrap();
+    assert_eq!(cache.metadata().unwrap().mode() & 0o777, 0o700);
+    fs::set_permissions(data.join("prerequisites"), fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(cache_directory(&data).is_err());
+}
+
+#[test]
 fn cloud_capability_requires_both_runtime_flags_untampered_modules_and_the_pinned_service() {
     let fixture=tempfile::tempdir().unwrap();let root=fixture.path();
     let dlls=["files/lib/wine/x86_64-windows/xgameruntime.dll","files/lib/wine/i386-windows/xgameruntime.dll"];

@@ -708,7 +708,8 @@ impl Context {
 pub(crate) fn capture(root: &Path, data_root: Option<&Path>, game: &Value) -> io::Result<Context> {
     let root = real_directory(root)?;
     let data_root = data_root.unwrap_or(root.parent().ok_or_else(bad)?);
-    real_directory(data_root)?;
+    let data = crate::core::directory(data_root)?;
+    crate::core::check_game_data_container(data_root, &data.metadata()?, fs::metadata("/proc/self")?.uid())?;
     let id = game["id"].as_str().ok_or_else(bad)?;
     let identity = crate::core_prefix::capture(data_root, id, game)?;
     let selection = crate::core_prefix::selection(game)?;

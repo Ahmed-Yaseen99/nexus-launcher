@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{os::unix::fs::symlink, path::PathBuf};
+use std::{os::unix::fs::{symlink, PermissionsExt}, path::PathBuf};
 const BASE: &str = "BASE00000001";
 const ADDON: &str = "ADDON0000001";
 const CONTENT: &str = "12345678-1234-abcd-9876-123456789abc";
@@ -16,6 +16,7 @@ impl Fixture {
     fn new(layout: &str, src_config: bool, payload: &[&str]) -> Self {
         let root = tempfile::Builder::new()
             .prefix("legacy-content-check-")
+            .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("private"))
             .unwrap();
         let base = root.path().join("base");
@@ -59,6 +60,24 @@ impl Fixture {
             b"original base bytes"
         );
     }
+}
+
+#[test]
+fn legacy_dlc_accepts_group_writable_containers_but_requires_protected_marker() {
+    let f = Fixture::new(SOURCE_LAYOUT, true, &["SRC/data.pak"]);
+    let marker = f.addon.join(MARKER);
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+    let data = Path::new(f.game["importedRuntimeContext"]["dataRoot"].as_str().unwrap());
+    for path in f.addon.ancestors().take_while(|path| path.starts_with(data)) {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o775)).unwrap();
+    }
+    assert_eq!(roots(&f.game).unwrap().products, vec![ADDON]);
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o664)).unwrap();
+    assert!(roots(&f.game).unwrap().products.is_empty());
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(data.join("content"), fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(roots(&f.game).is_err());
+    f.preserved();
 }
 #[test]
 fn legacy_content_completed_markers_supply_only_scoped_discovery_roots() {

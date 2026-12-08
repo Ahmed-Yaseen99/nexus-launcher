@@ -1,7 +1,7 @@
 //! Read the original launcher's completed content registry for an imported game.
 //! Files/markers are discovery metadata, never proof of an account license.
 //! This module cannot install, remove, migrate or re-register any content.
-use crate::core::{beneath, descend, directory, invalid};
+use crate::core::{beneath, descend_game_data, directory, invalid, check_game_data_container};
 use serde_json::Value;
 use std::{
     fs::{self, File, OpenOptions},
@@ -98,13 +98,15 @@ pub(crate) fn roots(game: &Value) -> io::Result<Roots> {
         return Err(invalid("The imported base location changed"));
     }
     let canonical = Path::new(data).canonicalize()?;
-    let data = owned_root(&canonical, owner, 0o022)?;
+    let data = owned_root(&canonical, owner, crate::core::GAME_DATA_FORBIDDEN)?;
+    let data_info = data.metadata()?;
+    check_game_data_container(&canonical, &data_info, owner)?;
     let relative = bucket(id, base_path);
     let root_path = canonical.join(&relative);
     if root_path.starts_with(base_path) || Path::new(base_path).starts_with(&root_path) {
         return Err(invalid("Content storage overlaps the imported base game"));
     }
-    let root = match descend(data, &relative, Some(owner)) {
+    let (root, relaxed) = match content_container(data, &canonical, &relative, owner, data_info.mode() & 0o020 != 0) {
         Ok(dir) => dir,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(empty()),
         Err(e) => return Err(e),
@@ -129,7 +131,7 @@ pub(crate) fn roots(game: &Value) -> io::Result<Roots> {
         // Match the original installedIds contract: incomplete/foreign/tampered
         // children stay uninstalled. No synthetic native receipt is created.
         let validated = (|| -> io::Result<()> {
-            let child = descend(root.try_clone()?, Path::new(&product), Some(owner))?;
+            let (child, _) = content_container(root.try_clone()?, &root_path, Path::new(&product), owner, relaxed)?;
             let stamp = marker(&child, owner)?;
             if stamp["schema"] != 1
                 || stamp["parent"] != base_id
@@ -184,6 +186,25 @@ pub(crate) fn roots(game: &Value) -> io::Result<Roots> {
     }
     if !result.paths.is_empty() { result.protected_bucket = Some(root_path); }
     Ok(result)
+}
+
+fn content_container(mut dir: File, base: &Path, relative: &Path, owner: u32, mut relaxed: bool) -> io::Result<(File, bool)> {
+    use crate::core_install_state::evidence::mount_id;
+
+    let mut path = base.to_owned();
+    for part in relative.components() {
+        let std::path::Component::Normal(name) = part else { return Err(invalid("Invalid original content path")); };
+        path.push(name);
+        let next = descend_game_data(dir.try_clone()?, Path::new(name), owner)?;
+        let info = next.metadata()?;
+        check_game_data_container(&path, &info, owner)?;
+        relaxed |= info.mode() & 0o020 != 0;
+        if relaxed && mount_id(&next)? != mount_id(&dir)? {
+            return Err(invalid("The original content location crosses a mount"));
+        }
+        dir = next;
+    }
+    Ok((dir, relaxed))
 }
 #[cfg(test)]
 #[path = "core_legacy_content_tests.rs"]

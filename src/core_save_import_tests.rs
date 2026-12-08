@@ -12,7 +12,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new(titles: &[&str]) -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o700)).tempdir().unwrap();
         let home = temp.path().to_owned();
         let config = home.join("config");
         fs::create_dir_all(config.join("xodus-nexus")).unwrap();
@@ -56,6 +56,10 @@ impl Fixture {
             previous,
         };
         fs::write(f.previous_file(), serde_json::to_vec(&f.previous).unwrap()).unwrap();
+        for path in [f.previous_file(), f.locations.config.join("xodus-nexus")] {
+            let mode = if path.is_dir() { 0o700 } else { 0o600 };
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
         f
     }
     fn previous_file(&self) -> PathBuf {
@@ -86,6 +90,107 @@ impl Fixture {
     fn run(&self, plan: &Plan, cancel: &AtomicBool) -> io::Result<Value> {
         apply(plan, &mut self.read(), &self.profile, cancel)
     }
+}
+
+#[test]
+fn legacy_group_writable_registry_hives_are_copied_privately_without_touching_originals() {
+    let fx = Fixture::new(&["Final Fantasy VI"]);
+    let original = fx.old_prefix(0);
+    let names = ["user.reg", "system.reg"];
+    for name in names {
+        fs::set_permissions(original.join(name), fs::Permissions::from_mode(0o664)).unwrap();
+    }
+    for path in [fx.old.clone(), original.parent().unwrap().to_owned(), original.clone(), original.join("drive_c")] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o775)).unwrap();
+    }
+    fs::set_permissions(original.join(SLOT), fs::Permissions::from_mode(0o664)).unwrap();
+    fs::set_permissions(original.join(OFFLINE).parent().unwrap(), fs::Permissions::from_mode(0o775)).unwrap();
+    let before = names.map(|name| fs::read(original.join(name)).unwrap());
+    let plan = fx.plan();
+    assert_eq!(plan.rows.len(), 1);
+    assert!(!fx.locations.dest.exists());
+    assert_eq!(fx.run(&plan, &AtomicBool::new(false)).unwrap()["imported"], 1);
+    let compat = fx.locations.dest.join("compatdata").join(&plan.rows[0].name);
+    let draft = compat.join(PENDING);
+    for (name, bytes) in names.into_iter().zip(&before) {
+        let from = original.join(name);
+        let to = draft.join(name);
+        assert_eq!(&fs::read(&to).unwrap(), bytes);
+        assert_eq!(&fs::read(&from).unwrap(), bytes);
+        assert_eq!(fs::metadata(from).unwrap().mode() & 0o777, 0o664);
+        assert_eq!(fs::metadata(to).unwrap().mode() & 0o777, 0o600);
+    }
+    assert_eq!(fs::read(draft.join(SLOT)).unwrap(), fs::read(original.join(SLOT)).unwrap());
+    assert_eq!(fs::metadata(draft.join(SLOT)).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(fs::metadata(original.join(SLOT)).unwrap().mode() & 0o777, 0o664);
+    assert!(!compat.join("pfx").exists());
+}
+
+#[test]
+fn private_native_data_accepts_existing_0775_compatdata_but_not_0777() {
+    let fx = Fixture::new(&["Existing compatdata"]);
+    let data = &fx.locations.dest;
+    let compatdata = data.join("compatdata");
+    fs::create_dir_all(&compatdata).unwrap();
+    fs::set_permissions(data, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&compatdata, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(destination_compatdata(&directory(data).unwrap(), data, owner().unwrap(), false).is_err());
+    fs::set_permissions(&compatdata, fs::Permissions::from_mode(0o775)).unwrap();
+    let plan = fx.plan();
+    let id = plan.rows[0].game["id"].as_str().unwrap();
+    assert_eq!(fx.run(&plan, &AtomicBool::new(false)).unwrap()["imported"], 1);
+    let paths = core_prefix::verify_for_preparation(data, id, &Identity::Named(plan.rows[0].name.clone()), None).unwrap();
+    assert_eq!(fs::metadata(&compatdata).unwrap().mode() & 0o777, 0o775);
+    assert!(paths.compatibility.join(PENDING).is_dir());
+    assert!(!paths.compatibility.join("pfx").exists());
+}
+
+#[test]
+fn ordinary_group_writable_save_is_rejected_if_hard_linked() {
+    let fx = Fixture::new(&["Aliased save"]);
+    let src = fx.old_prefix(0).join(SLOT);
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o664)).unwrap();
+    let alias = fx.temp.path().join("linked.sav");
+    fs::hard_link(&src, &alias).unwrap();
+    let plan = fx.plan();
+    assert_eq!(plan.rows.len(), 1);
+    assert!(fx.run(&plan, &AtomicBool::new(false)).is_err());
+    assert!(fx.read()["games"].is_null());
+    assert_eq!(fs::read(alias).unwrap(), b"Save sentinel 0");
+}
+
+#[test]
+fn legacy_registry_exception_still_rejects_world_writable_and_aliased_hives() {
+    for unsafe_input in ["world-writable", "symlink", "hardlink"] {
+        let fx = Fixture::new(&["Unsafe fixture"]);
+        let prefix = fx.old_prefix(0);
+        let hive = prefix.join("user.reg");
+        match unsafe_input {
+            "world-writable" => fs::set_permissions(&hive, fs::Permissions::from_mode(0o666)).unwrap(),
+            "symlink" => {
+                let other = prefix.join("other.reg");
+                fs::rename(&hive, &other).unwrap();
+                symlink(&other, &hive).unwrap();
+            }
+            _ => fs::hard_link(&hive, prefix.join("other.reg")).unwrap(),
+        }
+        assert!(fx.plan().rows.is_empty(), "{unsafe_input}");
+        assert!(!fx.locations.dest.exists());
+    }
+}
+
+#[test]
+fn legacy_group_writable_registry_edit_invalidates_review_and_blocks_the_copy() {
+    let fx = Fixture::new(&["Changed registry"]);
+    let hive = fx.old_prefix(0).join("user.reg");
+    fs::set_permissions(&hive, fs::Permissions::from_mode(0o664)).unwrap();
+    let plan = fx.plan();
+    assert_eq!(plan.rows.len(), 1);
+    fs::write(&hive, b"WINE REGISTRY Version 2\nchanged after review").unwrap();
+    assert_ne!(fx.plan().review, plan.review);
+    assert!(fx.run(&plan, &AtomicBool::new(false)).is_err());
+    assert!(!fx.locations.dest.join("compatdata").join(&plan.rows[0].name).exists());
+    assert!(fx.read()["games"].is_null());
 }
 
 #[test]
@@ -636,10 +741,10 @@ fn real_proton_cache_modes_and_host_mappings_are_not_migrated() {
     let cancel = AtomicBool::new(false);
     let plan = fx.plan();
     let unsafe_save = source.join(SLOT);
-    fs::set_permissions(&unsafe_save, fs::Permissions::from_mode(0o664)).unwrap();
+    fs::set_permissions(&unsafe_save, fs::Permissions::from_mode(0o666)).unwrap();
     assert!(
         fx.run(&plan, &cancel).is_err(),
-        "do not relax mode checks on saves"
+        "do not accept world-writable saves"
     );
     let compat = fx.locations.dest.join("compatdata");
     assert!(!compat.exists() || fs::read_dir(&compat).unwrap().count() == 0);
@@ -707,7 +812,7 @@ fn reviewed_prefix_metadata_only() {
     let cancel = AtomicBool::new(false);
     for (i, row) in plan.rows.iter().enumerate() {
         let original = row.compat.join("pfx");
-        let prefix = open(&original, Some(uid)).unwrap();
+        let prefix = legacy_container(&original, uid).unwrap();
         let mut tree = BTreeMap::new();
         assert!(
             inventory(
@@ -718,7 +823,7 @@ fn reviewed_prefix_metadata_only() {
                 prefix.metadata().unwrap().dev(),
                 0,
                 &cancel,
-                InventoryRole::LegacySource
+                InventoryRole::LegacySource { confined: confined_legacy_source(&prefix, &original, row.runtime_root.parent().unwrap(), uid).unwrap() }
             )
             .is_ok(),
             "source inventory {i}"

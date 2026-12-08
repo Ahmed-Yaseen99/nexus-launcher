@@ -50,6 +50,52 @@ pub(crate) fn descend_game_data(dir: File, relative: &Path, owner: u32) -> io::R
     descend_with_mask(dir, relative, Some(owner), GAME_DATA_FORBIDDEN)
 }
 
+/// A group-writable game-data container is usable behind a non-searchable
+/// user-owned ancestor, not merely because the final child is private. Walk
+/// the absolute path without symlinks so a shared parent cannot replace it.
+pub(crate) fn private_game_data(path: &Path, owner: u32) -> io::Result<File> {
+    let bad = || invalid("The game data folder is outside a private user directory");
+    let mut dir = directory(Path::new("/"))?;
+    let mut confined = false;
+    for (i, part) in path.strip_prefix("/").map_err(|_| bad())?.components().enumerate() {
+        let Component::Normal(name) = part else { return Err(bad()); };
+        if i >= 128 { return Err(bad()); }
+        let next = directory(&beneath(&dir).join(name))?;
+        if confined && crate::core_install_state::evidence::mount_id(&next)?
+            != crate::core_install_state::evidence::mount_id(&dir)? {
+            return Err(bad());
+        }
+        let info = next.metadata()?;
+        let mode = info.mode();
+        if info.uid() == owner {
+            if mode & if confined { GAME_DATA_FORBIDDEN } else { 0o022 } != 0 {
+                return Err(bad());
+            }
+            confined |= mode & 0o011 == 0;
+        } else if info.uid() != 0 || (mode & 0o022 != 0 && mode & 0o1000 == 0) {
+            return Err(bad());
+        }
+        dir = next;
+    }
+    if !confined || !owned_game_data(&dir.metadata()?, owner) { return Err(bad()); }
+    Ok(dir)
+}
+
+/// Preserve old protected-container behavior, allowing group-write only
+/// when the same opened inode is behind a verified private directory.
+pub(crate) fn check_game_data_container(path: &Path, info: &std::fs::Metadata, owner: u32) -> io::Result<()> {
+    if !info.is_dir() || !owned_game_data(info, owner) {
+        return Err(invalid("The game data directory must belong to this user and must not be writable by everyone"));
+    }
+    if info.mode() & 0o020 != 0 {
+        let anchored = private_game_data(path, owner)?.metadata()?;
+        if (anchored.dev(), anchored.ino()) != (info.dev(), info.ino()) {
+            return Err(invalid("The game data folder changed during verification"));
+        }
+    }
+    Ok(())
+}
+
 fn descend_with_mask(mut dir: File, relative: &Path, owner: Option<u32>, forbidden: u32) -> io::Result<File> {
     for component in relative.components() {
         let Component::Normal(name) = component else { return Err(invalid("Unsafe profile path")); };

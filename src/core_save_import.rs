@@ -69,6 +69,24 @@ fn open(path: &Path, private: Option<u32>) -> io::Result<File> {
     }
     Ok(file)
 }
+
+fn legacy_container(path: &Path, uid: u32) -> io::Result<File> {
+    let dir = open(path, None)?;
+    crate::core::check_game_data_container(path, &dir.metadata()?, uid)?;
+    Ok(dir)
+}
+
+fn confined_legacy_source(dir: &File, path: &Path, data: &Path, uid: u32) -> io::Result<bool> {
+    let compat = legacy_container(path.parent().ok_or_else(denied)?, uid)?;
+    let data = legacy_container(data, uid)?;
+    let confined = crate::core::private_game_data(path, uid).and_then(|current| {
+        Ok(Stamp::new(&current.metadata()?) == Stamp::new(&dir.metadata()?))
+    }).unwrap_or(false);
+    if !confined && (compat.metadata()?.mode() | data.metadata()?.mode()) & 0o020 != 0 {
+        return Err(denied());
+    }
+    Ok(confined)
+}
 fn trusted(info: &fs::Metadata, uid: u32) -> io::Result<()> {
     if info.uid() != uid || info.mode() & 0o022 != 0 {
         Err(denied())
@@ -231,6 +249,7 @@ struct Row {
     runtime_root: PathBuf,
     name: String,
     stamp: (u64, u64),
+    registries: [Stamp; 2],
     schema: Option<u64>,
 }
 #[derive(Clone)]
@@ -260,7 +279,7 @@ fn path_setting(value: &Value) -> Option<PathBuf> {
 fn names(locations: &Locations, uid: u32) -> io::Result<HashSet<String>> {
     let compat = locations
         .destination(false, uid)
-        .and_then(|d| child(&d, OsStr::new("compatdata"), uid, false));
+        .and_then(|d| destination_compatdata(&d, &locations.dest, uid, false));
     match compat {
         Ok(dir) => fs::read_dir(beneath(&dir))?
             .map(|e| e.map(|e| e.file_name().to_string_lossy().to_lowercase()))
@@ -269,6 +288,19 @@ fn names(locations: &Locations, uid: u32) -> io::Result<HashSet<String>> {
         Err(e) => Err(e),
     }
 }
+
+fn destination_compatdata(dest: &File, path: &Path, uid: u32, create: bool) -> io::Result<File> {
+    let leaf = beneath(dest).join("compatdata");
+    let dir = match directory(&leaf) {
+        Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+            child(dest, OsStr::new("compatdata"), uid, true)?
+        }
+        result => result?,
+    };
+    crate::core::check_game_data_container(&path.join("compatdata"), &dir.metadata()?, uid)?;
+    Ok(dir)
+}
+
 fn selected(
     row: &Value,
     old_root: &Path,
@@ -289,7 +321,7 @@ fn selected(
     }
     let id = fresh["id"].as_str().ok_or_else(denied)?.to_owned();
     let old_data = old_root.parent().ok_or_else(denied)?;
-    let _ = open(old_data, Some(uid))?;
+    let _ = legacy_container(old_data, uid)?;
     // This is Electron input, never a native named-prefix mapping.
     let old_id = core_prefix::capture(old_data, &id, row)?;
     if matches!(old_id, Identity::Named(_)) {
@@ -304,16 +336,14 @@ fn selected(
             Ok(None)
         };
     }
-    let prefix = open(&old_prefix, Some(uid))?;
+    let prefix = legacy_container(&old_prefix, uid)?;
     let stamp = prefix.metadata()?;
     let _ = crate::core::descend_game_data(prefix.try_clone()?, Path::new("drive_c"), uid)?;
-    for name in ["user.reg", "system.reg"] {
-        let info = regular(&beneath(&prefix).join(name))?.metadata()?;
-        if !info.is_file() || info.len() == 0 {
-            return Err(denied());
-        }
-        trusted(&info, uid)?;
-    }
+    let confined = confined_legacy_source(&prefix, &old_prefix, old_data, uid)?;
+    let registries = [
+        legacy_registry(&prefix, Path::new("user.reg"), uid, confined)?.1,
+        legacy_registry(&prefix, Path::new("system.reg"), uid, confined)?.1,
+    ];
     let schema = core_prefix::saved_schema(&from.compatibility)?;
     let current_games = snapshot["games"].as_array().ok_or_else(denied)?;
     let mut matches = current_games
@@ -398,6 +428,7 @@ fn selected(
         runtime_root: old_root.into(),
         name: String::new(),
         stamp: (stamp.dev(), stamp.ino()),
+        registries,
         schema,
     }))
 }
@@ -468,7 +499,7 @@ fn scan(locations: Locations, snapshot: &Value, automatic: bool) -> io::Result<P
     let review: Vec<_> = plan
         .rows
         .iter()
-        .map(|r| json!([r.game, r.compat, r.runtime_root, r.stamp, r.schema, r.name]))
+        .map(|r| json!([r.game, r.compat, r.runtime_root, r.stamp, r.registries, r.schema, r.name]))
         .collect();
     plan.review = format!(
         "{:x}",
@@ -491,7 +522,7 @@ fn cancelled(cancel: &AtomicBool) -> io::Result<()> {
         Ok(())
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 struct Stamp(u64, u64, u64, u32, i64, i64, i64, i64);
 impl Stamp {
     fn new(m: &fs::Metadata) -> Self {
@@ -519,7 +550,7 @@ enum Node {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InventoryRole {
-    LegacySource,
+    LegacySource { confined: bool },
     PendingCopy,
 }
 
@@ -613,7 +644,7 @@ fn inventory(
         }
         let stamp = Stamp::new(&metadata);
         if metadata.is_dir() {
-            let fd = if role == InventoryRole::LegacySource {
+            let fd = if matches!(role, InventoryRole::LegacySource { .. }) {
                 // This copy never mutates the selected legacy tree. Validate the
                 // captured inode before/after, but don't reject its mkdir umask.
                 crate::core::descend_game_data(from.try_clone()?, Path::new(&entry.file_name()), uid)?
@@ -623,14 +654,28 @@ fn inventory(
             if Stamp::new(&fd.metadata()?) != stamp {
                 return Err(denied());
             }
+            if matches!(role, InventoryRole::LegacySource { confined: true }) && !same_mount(from, &fd)? {
+                return Err(denied());
+            }
             inventory(&fd, &path, nodes, uid, device, depth + 1, cancel, role)?;
             nodes.insert(path, Node::Dir(stamp));
         } else if metadata.is_file() {
-            if role == InventoryRole::LegacySource
+            if matches!(role, InventoryRole::LegacySource { .. }) && legacy_registry_name(&path) {
+                let confined = matches!(role, InventoryRole::LegacySource { confined: true });
+                let (_, opened) = legacy_registry(from, &path, uid, confined)?;
+                if opened != stamp {
+                    return Err(denied());
+                }
+                nodes.insert(path, Node::File(stamp));
+            } else if matches!(role, InventoryRole::LegacySource { .. })
                 && metadata.mode() & 0o7022 == 0o020
                 && generated_runtime_file(&path)
             {
                 nodes.insert(path, Node::Generated(stamp));
+            } else if matches!(role, InventoryRole::LegacySource { confined: true }) && metadata.mode() & 0o020 != 0 {
+                let (_, opened) = legacy_data_file(from, Path::new(&entry.file_name()), uid, false)?;
+                if opened != stamp { return Err(denied()); }
+                nodes.insert(path, Node::File(stamp));
             } else {
                 trusted(&metadata, uid)?;
                 nodes.insert(path, Node::File(stamp));
@@ -959,6 +1004,42 @@ fn regular(path: &Path) -> io::Result<File> {
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(path)
 }
+fn legacy_registry_name(path: &Path) -> bool {
+    path == Path::new("user.reg") || path == Path::new("system.reg")
+}
+
+/// Wine can write these exact legacy prefix hives with umask 0002. Read
+/// them as data from the pinned prefix, never inherit their write modes.
+fn legacy_registry(prefix: &File, name: &Path, uid: u32, confined: bool) -> io::Result<(File, Stamp)> {
+    if !legacy_registry_name(name) {
+        return Err(denied());
+    }
+    let (file, stamp) = legacy_data_file(prefix, name, uid, true)?;
+    if !confined && stamp.3 & 0o020 != 0 { return Err(denied()); }
+    Ok((file, stamp))
+}
+
+fn same_mount(a: &File, b: &File) -> io::Result<bool> {
+    use crate::core_install_state::evidence::mount_id;
+    Ok(mount_id(a)? == mount_id(b)?)
+}
+
+fn legacy_data_file(parent: &File, name: &Path, uid: u32, nonempty: bool) -> io::Result<(File, Stamp)> {
+    let file = regular(&beneath(parent).join(name))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || (nonempty && metadata.len() == 0)
+        || metadata.uid() != uid
+        || metadata.mode() & 0o7002 != 0
+        || metadata.nlink() != 1
+        || metadata.dev() != parent.metadata()?.dev()
+        || !same_mount(&file, parent)?
+    {
+        return Err(denied());
+    }
+    Ok((file, Stamp::new(&metadata)))
+}
+
 fn copy_tree(
     from: &File,
     to: &File,
@@ -968,6 +1049,10 @@ fn copy_tree(
     cancel: &AtomicBool,
 ) -> io::Result<([u8; 32], Stamp, BTreeMap<PathBuf, PathBuf>)> {
     let before = Stamp::new(&from.metadata()?);
+    let old_prefix = row.compat.join("pfx");
+    let old_data = row.runtime_root.parent().ok_or_else(denied)?;
+    let confined = confined_legacy_source(from, &old_prefix, old_data, uid)?;
+    let role = InventoryRole::LegacySource { confined };
     let mut nodes = BTreeMap::new();
     inventory(
         from,
@@ -977,11 +1062,12 @@ fn copy_tree(
         before.0,
         0,
         cancel,
-        InventoryRole::LegacySource,
+        role,
     )?;
     if !matches!(nodes.get(Path::new("drive_c")), Some(Node::Dir(_)))
-        || !matches!(nodes.get(Path::new("user.reg")), Some(Node::File(_)))
-        || !matches!(nodes.get(Path::new("system.reg")), Some(Node::File(_)))
+        || ["user.reg", "system.reg"].into_iter().zip(&row.registries).any(|(name, expected)| {
+            !matches!(nodes.get(Path::new(name)), Some(Node::File(actual)) if actual == expected)
+        })
     {
         return Err(denied());
     }
@@ -998,7 +1084,6 @@ fn copy_tree(
             "There is not enough free space to copy the saved data. The originals were kept.",
         ));
     }
-    let old_prefix = row.compat.join("pfx");
     let mut deferred = BTreeMap::new();
     let mut buf = vec![0u8; 256 * 1024];
     for (relative, node) in &nodes {
@@ -1023,14 +1108,25 @@ fn copy_tree(
             }
             Node::File(stamp) => {
                 let src = crate::core::descend_game_data(from.try_clone()?, parent, uid)?;
-                let mut input = regular(&beneath(&src).join(leaf))?;
-                if Stamp::new(&input.metadata()?) != *stamp {
+                let hive = legacy_registry_name(relative);
+                let (mut input, opened) = if hive {
+                    legacy_registry(&src, relative, uid, confined)?
+                } else if stamp.3 & 0o020 != 0 {
+                    if !same_mount(from, &src)? { return Err(denied()); }
+                    legacy_data_file(&src, Path::new(leaf), uid, false)?
+                } else {
+                    let input = regular(&beneath(&src).join(leaf))?;
+                    if confined && !same_mount(from, &input)? { return Err(denied()); }
+                    let opened = Stamp::new(&input.metadata()?);
+                    (input, opened)
+                };
+                if opened != *stamp {
                     return Err(denied());
                 }
                 let mut file = OpenOptions::new()
                     .write(true)
                     .create_new(true)
-                    .mode(0o600 | (stamp.3 & 0o100))
+                    .mode(0o600 | if hive { 0 } else { stamp.3 & 0o100 })
                     .open(&output)?;
                 let mut left = stamp.2;
                 let mut digest = Sha256::new();
@@ -1067,7 +1163,7 @@ fn copy_tree(
         before.0,
         0,
         cancel,
-        InventoryRole::LegacySource,
+        role,
     )?;
     if nodes != after || before != Stamp::new(&from.metadata()?) {
         return Err(invalid(
@@ -1674,7 +1770,7 @@ fn apply(plan: &Plan, state: &mut Value, lease: &File, cancel: &AtomicBool) -> i
     }
     state["saveImportOfferDismissed"] = true.into();
     let dest = plan.locations.destination(true, uid)?;
-    let compat = child(&dest, OsStr::new("compatdata"), uid, true)?;
+    let compat = destination_compatdata(&dest, &plan.locations.dest, uid, true)?;
     compat
         .try_lock()
         .map_err(|_| invalid("Another Nexus save import is using the destination."))?;
@@ -1682,7 +1778,7 @@ fn apply(plan: &Plan, state: &mut Value, lease: &File, cancel: &AtomicBool) -> i
     for row in &plan.rows {
         cancelled(cancel)?;
         closed(&old)?;
-        let from = open(&row.compat, Some(uid))?;
+        let from = legacy_container(&row.compat, uid)?;
         from.try_lock()
             .map_err(|_| invalid("Close the other launcher or game before importing its saves."))?;
         let _proton_lock = match regular(&beneath(&from).join("pfx.lock")) {
@@ -1695,8 +1791,9 @@ fn apply(plan: &Plan, state: &mut Value, lease: &File, cancel: &AtomicBool) -> i
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        let pfx = child(&from, OsStr::new("pfx"), uid, false)?;
+        let pfx = directory(&beneath(&from).join("pfx"))?;
         let info = pfx.metadata()?;
+        crate::core::check_game_data_container(&row.compat.join("pfx"), &info, uid)?;
         if (info.dev(), info.ino()) != row.stamp || entry_exists(&beneath(&compat).join(&row.name))?
         {
             return Err(denied());
@@ -1731,8 +1828,11 @@ fn apply(plan: &Plan, state: &mut Value, lease: &File, cancel: &AtomicBool) -> i
     closed(&old)?;
     for (row, _, _, _, pfx, expected, root) in &staged {
         let mut current = BTreeMap::new();
+        let path = row.compat.join("pfx");
+        let old_data = row.runtime_root.parent().ok_or_else(denied)?;
+        let reopened = legacy_container(&path, uid)?;
         if Stamp::new(&pfx.metadata()?) != *root
-            || Stamp::new(&open(&row.compat.join("pfx"), Some(uid))?.metadata()?) != *root
+            || Stamp::new(&reopened.metadata()?) != *root
         {
             return Err(denied());
         }
@@ -1744,7 +1844,7 @@ fn apply(plan: &Plan, state: &mut Value, lease: &File, cancel: &AtomicBool) -> i
             root.0,
             0,
             cancel,
-            InventoryRole::LegacySource,
+            InventoryRole::LegacySource { confined: confined_legacy_source(&reopened, &path, old_data, uid)? },
         )?;
         if Stamp::new(&pfx.metadata()?) != *root || inventory_fingerprint(&current) != *expected {
             return Err(denied());

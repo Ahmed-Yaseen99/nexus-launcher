@@ -161,9 +161,7 @@ pub(crate) fn prefix_root(game: &Value, runtime_root: &Path) -> io::Result<PathB
         return Err(invalid("Invalid saved prefix location"));
     }
     let info = directory(&path)?.metadata()?;
-    if info.uid() != fs::metadata("/proc/self")?.uid() || info.mode() & 0o022 != 0 {
-        return Err(invalid("The saved prefix data location is not safe"));
-    }
+    crate::core::check_game_data_container(&path, &info, fs::metadata("/proc/self")?.uid())?;
     Ok(path)
 }
 pub(crate) fn update(profile: &Path, id: &str, patch: &Value) -> io::Result<Value> {
@@ -295,6 +293,22 @@ fn update_locked(profile:&Path,dir:&File,owner:u32,id:&str,patch:&Value,borrow:O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_prefix_container_accepts_group_write_behind_a_private_parent() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let private = tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+        let data = private.path().join("data");
+        let alias = private.path().join("alias");
+        fs::create_dir(&data).unwrap();
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(prefix_root(&json!({"runtimePrefixDataRoot":data}), Path::new("/unused")).unwrap(), data);
+        assert_eq!(prefix_root(&json!({}), &data.join("runtime")).unwrap(), data);
+        symlink(&data, &alias).unwrap();
+        assert!(prefix_root(&json!({"runtimePrefixDataRoot":alias}), Path::new("/unused")).is_err());
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(prefix_root(&json!({"runtimePrefixDataRoot":data}), Path::new("/unused")).is_err());
+    }
 
     #[test]
     fn game_preferences_save_under_a_disjoint_owned_download_without_touching_payloads() {

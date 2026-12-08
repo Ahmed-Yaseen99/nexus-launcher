@@ -85,7 +85,15 @@ fn owned_directory(path: &Path, owner: u32, private: bool, canonical: bool) -> i
     Ok(())
 }
 pub(crate) fn validate_home(home: &Path) -> io::Result<()> {
-    owned_directory(home, fs::metadata("/proc/self")?.uid(), false, false)
+    let owner = fs::metadata("/proc/self")?.uid();
+    if owned_directory(home, owner, false, false).is_ok() { return Ok(()); }
+    if !home.is_absolute() || home.components().skip(1).any(|p| !matches!(p, std::path::Component::Normal(_))) {
+        return Err(bad());
+    }
+    // Keep an ordinary existing HOME alias unchanged. The compatibility
+    // allowance, however, requires an anchored path, not a mutable alias.
+    let info = fs::symlink_metadata(home)?;
+    crate::core::check_game_data_container(home, &info, owner)
 }
 impl Shared {
     /// Called only AFTER full runtime verification and the prefix lease. Keep
@@ -101,7 +109,7 @@ impl Shared {
         let owner = fs::metadata("/proc/self")?.uid();
         owned_directory(root, owner, false, true)?;
         owned_directory(compat, owner, true, true)?;
-        owned_directory(home, owner, false, false)?;
+        validate_home(home)?;
         Ok(Self {
             schema: 1,
             root: root.into(),
@@ -128,7 +136,7 @@ impl Shared {
         }
         owned_directory(&self.root, owner, false, true)?;
         owned_directory(&self.compat, owner, true, true)?;
-        owned_directory(&self.home, owner, false, false)?;
+        validate_home(&self.home)?;
         if digest(&self.root.join("proton"), owner)? != self.proton
             || digest(&self.root.join("files/bin/wineserver"), owner)? != self.wineserver
         {
@@ -285,6 +293,30 @@ impl Shared {
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+    #[test]
+    fn group_writable_home_requires_a_private_path_and_keeps_runtime_strict() {
+        let private = tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+        let home = private.path().join("desktop");
+        let compat = private.path().join("compat");
+        let runtime = private.path().join("runtime");
+        for path in [&home, &compat, &runtime] {
+            fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        }
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(runtime.join("files/bin")).unwrap();
+        for p in [runtime.join("proton"), runtime.join("files/bin/wineserver")] {
+            fs::write(&p, b"inert fixture").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o775)).unwrap();
+        let context = Shared::capture(&runtime, &compat, &home, false, String::new()).unwrap();
+        assert_eq!(context.home, home);
+        context.verify().unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(context.verify().is_err());
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(context.verify().is_err());
+    }
     #[test]
     fn ordinary_desktop_umask_keeps_new_runner_handoff_private() {
         let slot = tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o700))
