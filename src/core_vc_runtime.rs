@@ -220,6 +220,7 @@ pub(crate) fn options(profile: &Path, game: &Value, isolated_runtime:bool) -> Va
         Err(error)=>{let mut result=unavailable(error);result["cloudSync"]="installation-unverified".into();return result;}
     };
     let checked=crate::core::snapshot(profile).and_then(|snapshot|launch_options_context(&snapshot,game));
+    let elytra=crate::core_elytra::status(&path,checked.as_ref().ok(),isolated_runtime);
     let mut result=match checked {
         Ok(context)=>{
             let cloud=if isolated_runtime {"isolated-runtime"}else{cloud_status(&context.runtime,||{
@@ -232,6 +233,7 @@ pub(crate) fn options(profile: &Path, game: &Value, isolated_runtime:bool) -> Va
         Err(error)=>unavailable(error),
     };
     if isolated_runtime {result["cloudSync"]="isolated-runtime".into();}
+    if let Some(elytra)=elytra {result["elytraStatus"]=elytra.into();}
     if let Some(observation)=compatibility::installed(profile,game,id,&path) {result["compatibility"]=observation;}
     result
 }
@@ -293,7 +295,7 @@ pub(crate) fn blocks_mutation(method: &str) -> bool {
     )
 }
 pub(crate) type Progress = Arc<Mutex<String>>;
-fn phase(progress: &Progress, message: impl Into<String>) {
+pub(crate) fn phase(progress: &Progress, message: impl Into<String>) {
     if let Ok(mut value) = progress.lock() {
         *value = message.into();
     }
@@ -465,14 +467,32 @@ fn execute(
     cancel: &AtomicBool,
     progress: &Progress,
 ) -> io::Result<()> {
-    check(cancel)?;
+    run_quiet_prefix_installer(plan, installer, display, cancel, progress, "Microsoft VC++")?;
+    Ok(())
+}
+
+/// Run a previously verified standalone prerequisite under the caller's
+/// captured prefix lease. Never start the title or any named service here.
+pub(crate) fn run_quiet_prefix_installer(
+    plan: &Shared,
+    installer: &Path,
+    display: &[(&'static str, std::ffi::OsString)],
+    cancel: &AtomicBool,
+    progress: &Progress,
+    component: &'static str,
+) -> io::Result<std::process::ExitStatus> {
+    let check = || if cancel.load(Ordering::Acquire) {
+        Err(io::Error::new(io::ErrorKind::Interrupted, format!("{component} installation cancelled.")))
+    } else { Ok(()) };
+    check()?;
     phase(
         progress,
-        "Installing Microsoft VC++ into this game's existing Proton prefix...",
+        format!("Installing {component} into this game's Proton prefix..."),
     );
     let mut owner = crate::core_proton::ServerOwner::capture(plan, display)?;
     let mut child = OwnedChild(
         command(plan, &plan.root.join("proton"), display)?
+            .current_dir(installer.parent().ok_or_else(|| invalid("Missing private installer directory"))?)
             .args([
                 std::ffi::OsStr::new("run"),
                 installer.as_os_str(),
@@ -484,29 +504,29 @@ fn execute(
     );
     let deadline = Instant::now() + Duration::from_secs(300);
     let mut interrupted = false;
-    loop {
+    let status = loop {
         if !interrupted && (cancel.load(Ordering::Acquire) || Instant::now() >= deadline) {
             interrupted = true;
             stop_group(&child.0);
             phase(
                 progress,
-                "Stopping the owned VC++ installer and waiting for its prefix to settle...",
+                format!("Stopping the owned {component} installer and waiting for its prefix to settle..."),
             );
         }
-        if child.0.try_wait()?.is_some() {
-            break;
+        if let Some(status) = child.0.try_wait()? {
+            break status;
         }
         std::thread::sleep(Duration::from_millis(30));
-    }
+    };
     let stopped = owner.settle(cancel, deadline)?;
-    check(cancel)?;
+    check()?;
     if interrupted || stopped || Instant::now() >= deadline {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "Microsoft VC++ installation timed out. The owned prefix was stopped before release.",
+            format!("{component} installation timed out. The owned prefix was stopped before release."),
         ));
     }
-    Ok(())
+    Ok(status)
 }
 fn confirm(compat: &Path) -> io::Result<String> {
     installed(compat)?.filter(|v|at_least(v,VERSION)).ok_or_else(||invalid("The installer exited without registering the required Microsoft VC++ version. Installation was not marked complete."))

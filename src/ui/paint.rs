@@ -1289,6 +1289,14 @@ fn paint_detail(ctrl: &mut Controller, ui: &App) {
             _ => String::new(),
         };
         fact("Microsoft VC++".into(), value);
+        let elytra = match hint.text("elytraStatus") {
+            Some("installed") => t.text_cs("Installed in the Proton prefix", "Nainstalováno v prefixu Proton"),
+            Some("install-on-play") => t.text_cs("Installed as needed on Play", "Doplní se automaticky při spuštění"),
+            Some("runtime-required") => t.text_cs("Requires a managed Proton runtime", "Vyžaduje spravovaný runtime Proton"),
+            Some("unavailable") => t.text_cs("Installation could not be verified", "Instalaci se nepodařilo ověřit"),
+            _ => String::new(),
+        };
+        fact("Elytra".into(), elytra);
     }
     ui.set_detail_facts(model(facts));
 

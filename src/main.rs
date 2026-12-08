@@ -91,6 +91,7 @@ mod core_prefix;
 mod core_save_import;
 mod core_proton;
 mod core_vc_runtime;
+mod core_elytra;
 mod core_signer;
 mod play_log;
 mod play_runner;

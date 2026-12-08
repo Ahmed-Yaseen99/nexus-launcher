@@ -498,6 +498,7 @@ impl Session {
             }
             check()?;
             let vc_required=crate::core_vc_runtime::automatic_prerequisite(&path,&context,download.is_some())?;
+            let elytra=crate::core_elytra::for_play(&path,&context,download.is_some())?;
             access=if download.is_some() {crate::core_offline_launch::Access::default()}else{
                 crate::core_offline_launch::Access::prepare(network,context.runtime.supports_offline_identity(),&auth,profile,&lease,&backend,cancel)?
             };
@@ -567,6 +568,8 @@ impl Session {
                 prepared.wine_overrides.clone(),
             )?;
             crate::core_vc_runtime::automatic_after_prepare(vc_required,&context,&plan,&display,offline,download.is_some(),cancel,prerequisite_progress)?;
+            check()?;
+            crate::core_elytra::after_prepare(elytra,&plan,runner_dir.path(),&display,download.is_some(),cancel,prerequisite_progress)?;
             check()?;
             plan.steam = steam;
             plan.tools = Some(tools);
