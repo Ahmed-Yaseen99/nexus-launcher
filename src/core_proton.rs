@@ -114,7 +114,11 @@ pub(crate) fn environment(
         .env_remove("STEAM_COMPAT_LIBRARY_PATHS");
     Ok(())
 }
-fn ensure(root: &File, root_path: &Path, relative: &Path, owner: u32, mut relaxed: bool) -> io::Result<(File, bool)> {
+fn ensure(root: &File, root_path: &Path, relative: &Path, owner: u32, relaxed: bool) -> io::Result<(File, bool)> {
+    walk_directories(root, root_path, relative, owner, relaxed, true)
+}
+
+fn walk_directories(root: &File, root_path: &Path, relative: &Path, owner: u32, mut relaxed: bool, create: bool) -> io::Result<(File, bool)> {
     use crate::core_install_state::evidence::mount_id;
 
     let mut current = root.try_clone()?;
@@ -124,13 +128,15 @@ fn ensure(root: &File, root_path: &Path, relative: &Path, owner: u32, mut relaxe
         let Component::Normal(leaf) = part else {
             return Err(fail());
         };
-        match fs::DirBuilder::new()
-            .mode(0o700)
-            .create(beneath(&current).join(leaf))
-        {
-            Ok(()) => current.sync_all()?,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-            Err(error) => return Err(error),
+        if create {
+            match fs::DirBuilder::new()
+                .mode(0o700)
+                .create(beneath(&current).join(leaf))
+            {
+                Ok(()) => current.sync_all()?,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(error) => return Err(error),
+            }
         }
         path.push(leaf);
         let next = if parts.peek().is_some() {
@@ -148,6 +154,16 @@ fn ensure(root: &File, root_path: &Path, relative: &Path, owner: u32, mut relaxe
         current = next;
     }
     Ok((current, relaxed))
+}
+
+/// Browse the same layout as Play without creating or changing any directory.
+pub(crate) fn existing_prefix(root: &File, data: &Path, compatibility: &Path, owner: u32) -> io::Result<(File, File)> {
+    let info = root.metadata()?;
+    crate::core::check_game_data_container(data, &info, owner)?;
+    let relative = compatibility.strip_prefix(data).map_err(|_| fail())?;
+    let (compat, relaxed) = walk_directories(root, data, relative, owner, info.mode() & 0o020 != 0, false)?;
+    let (prefix, _) = walk_directories(&compat, compatibility, Path::new("pfx"), owner, relaxed, false)?;
+    Ok((compat, prefix))
 }
 fn private(dir: &File, owner: u32) -> io::Result<()> {
     let info = dir.metadata()?;

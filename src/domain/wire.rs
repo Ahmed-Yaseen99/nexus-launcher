@@ -17,6 +17,7 @@ pub const SET_STORE_MARKET: &str = "set-store-market";
 pub const SET_LIBRARY_FILTERS: &str = "set-library-filters";
 pub const ACKNOWLEDGE_CLOUD_WARNING: &str = "acknowledge-cloud-warning";
 pub const GAME_FOLDER: &str = "game-folder";
+pub const SAVE_FOLDER: &str = "save-folder";
 pub const DOWNLOAD_FOLDER: &str = "download-folder";
 pub const RUNTIME_FOLDER: &str = "runtime-folder";
 pub const BACKEND_FOLDER: &str = "backend-folder";

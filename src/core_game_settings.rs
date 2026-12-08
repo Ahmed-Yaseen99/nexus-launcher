@@ -144,12 +144,23 @@ pub(crate) fn project(game: &mut Value, state: &Value) {
     }
 }
 pub(crate) fn prefix_root(game: &Value, runtime_root: &Path) -> io::Result<PathBuf> {
+    prefix_root_with(game, || Ok(runtime_root.to_path_buf()))
+}
+
+pub(crate) fn browse_prefix_root(snapshot: &Value, game: &Value) -> io::Result<PathBuf> {
+    prefix_root_with(game, || crate::core_runtime::root_for_game(snapshot, game))
+}
+
+fn prefix_root_with(game: &Value, runtime_root: impl FnOnce() -> io::Result<PathBuf>) -> io::Result<PathBuf> {
     let path = game["runtimePrefixDataRoot"]
         .as_str()
         .or_else(|| game["importedRuntimeContext"]["dataRoot"].as_str())
-        .map(PathBuf::from)
-        .or_else(|| runtime_root.parent().map(Path::to_path_buf))
-        .ok_or_else(|| invalid("Missing prefix data location"))?;
+        .map(PathBuf::from);
+    let path = match path {
+        Some(path) => path,
+        None => runtime_root()?.parent().map(Path::to_path_buf)
+            .ok_or_else(|| invalid("Missing prefix data location"))?,
+    };
     if !path.is_absolute()
         || path.components().any(|c| {
             !matches!(

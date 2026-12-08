@@ -621,7 +621,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
     if party_supported {methods.extend(crate::core_party::METHODS.iter().copied());}
     methods.extend([crate::core_game_invite::SEND,crate::core_game_invite::ACCEPT,crate::core_game_invite::CHOOSE,crate::core_game_invite::CANCEL]);
     methods.extend(["check-game-updates","stop-game-update-check","game-update-preview"]);
-    methods.extend([crate::domain::wire::RUNTIME_FOLDER,crate::domain::wire::BACKEND_FOLDER,crate::domain::wire::SET_SIGNIN_BROWSER,crate::core_logout::METHOD,crate::core_saved_accounts::READ,crate::core_saved_accounts::USE,crate::core_saved_accounts::FORGET]);
+    methods.extend([crate::domain::wire::SAVE_FOLDER,crate::domain::wire::RUNTIME_FOLDER,crate::domain::wire::BACKEND_FOLDER,crate::domain::wire::SET_SIGNIN_BROWSER,crate::core_logout::METHOD,crate::core_saved_accounts::READ,crate::core_saved_accounts::USE,crate::core_saved_accounts::FORGET]);
     if crate::core_login::can_offer() { methods.extend(["login", "cancel-login"]); }
     methods.extend(["game-runtime-readiness","game-launch-options","install-game-vc-runtime","launch-game","cancel-game"]);
     send(json!({"v":wire::VERSION,"kind":"ready","protocol":wire::PROTOCOL,
@@ -1876,7 +1876,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             }
             continue;
         }
-        if matches!(method,Some("game-folder"|"download-folder"|crate::domain::wire::RUNTIME_FOLDER|crate::domain::wire::BACKEND_FOLDER)){
+        if matches!(method,Some("game-folder"|"download-folder"|crate::domain::wire::SAVE_FOLDER|crate::domain::wire::RUNTIME_FOLDER|crate::domain::wire::BACKEND_FOLDER)){
             let outcome=(||->io::Result<Value>{
                 if method==Some(crate::domain::wire::BACKEND_FOLDER){
                     if !main_request || !args.is_some_and(Vec::is_empty){return Err(invalid("Open only the active backend folder"));}
@@ -1890,6 +1890,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 if method==Some("download-folder"){return crate::core_folders::download(profile,target);}
                 let fresh=snapshot(profile)?;let mut rows=fresh["games"].as_array().ok_or_else(||invalid("Saved library is unavailable"))?.iter().filter(|g|g["id"]==target);
                 let game=rows.next().ok_or_else(||invalid("Game not found in this profile"))?;if rows.next().is_some(){return Err(invalid("The saved game identity is ambiguous"));}
+                if method==Some(crate::domain::wire::SAVE_FOLDER){return crate::core_folders::saves(&fresh,game);}
                 crate::core_folders::game(profile,game)
             })();
             match outcome{Ok(result)=>send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":true,"result":result}))?,Err(error)=>send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"FOLDER_UNAVAILABLE","message":error.to_string(),"retryable":false}}))?,}continue;

@@ -67,6 +67,34 @@ pub(crate) fn game(profile: &Path, game: &Value) -> io::Result<Value> {
         game_projection(id, &actual, &dir)
     }
 }
+
+/// No per-game Windows save subpath is assumed. The game-bound prefix is the
+/// smallest known common location for local saves across all Windows titles.
+pub(crate) fn saves(snapshot: &Value, game: &Value) -> io::Result<Value> {
+    let id = game["id"].as_str().filter(|s| crate::game_shortcuts::valid_id(s))
+        .ok_or_else(|| invalid("Invalid saved game identity"))?;
+    let data = crate::core_game_settings::browse_prefix_root(snapshot, game)?;
+    let root = directory(&data)?;
+    if fs::read_link(crate::core::beneath(&root))? != data {
+        return Err(invalid("The saved prefix data folder changed"));
+    }
+    let identity = crate::core_prefix::capture(&crate::core::beneath(&root), id, game)?;
+    let paths = identity.paths(&data, id)?;
+    let owner = fs::metadata("/proc/self")?.uid();
+    let pfx = paths.compatibility.join("pfx");
+    let (compat, dir) = match crate::core_proton::existing_prefix(&root, &data, &paths.compatibility, owner) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(invalid("There is no active Proton save folder yet. Start this game once to prepare it.")),
+        Err(e) => return Err(e),
+    };
+    crate::core_prefix::verify_open_binding(&compat, id, &identity)?;
+    if fs::read_link(crate::core::beneath(&dir))? != pfx {
+        return Err(invalid("The Proton folder changed before it could be opened"));
+    }
+    // Never open a detached import stage, an empty container or a drive link.
+    crate::core::descend_game_data(dir.try_clone()?, Path::new("drive_c"), owner)?;
+    projection(id, &pfx, &dir)
+}
 pub(crate) fn download(profile: &Path, id: &str) -> io::Result<Value> {
     if crate::core_install_queue::installed_update::valid_task(id) {
         return crate::core_install_queue::installed_update::folder(profile, id);

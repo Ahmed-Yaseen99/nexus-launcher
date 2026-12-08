@@ -1,5 +1,5 @@
 use super::*;
-use std::os::unix::fs::{symlink, DirBuilderExt};
+use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
 fn profile() -> (tempfile::TempDir, std::path::PathBuf) {
     let root = tempfile::Builder::new()
         .prefix("folder-check-")
@@ -111,4 +111,56 @@ fn folder_native_receipt_resolves_partial_stage_and_rejects_foreign_or_replaced_
         fs::read(backup.join("original.sav")).unwrap(),
         b"nonempty fixture save"
     );
+}
+
+#[test]
+fn browse_saves_resolves_the_saved_named_proton_prefix_without_runtime_or_writes() {
+    let (_slot, profile) = profile();
+    let data = profile.join("user data");
+    let compat = data.join("compatdata/Fixture Game");
+    let pfx = compat.join("pfx");
+    let save = pfx.join("drive_c/users/steamuser/Saved Games/original.sav");
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(save.parent().unwrap()).unwrap();
+    fs::write(&save, b"fixture save bytes").unwrap();
+    let binding = compat.join(".nexus-runtime-family.json");
+    fs::write(&binding, br#"{"schema":4,"layout":"named","gameId":"fixture-game","name":"Fixture Game"}"#).unwrap();
+    fs::set_permissions(binding, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut game = json!({"id":"fixture-game","runtimePrefixDataRoot":data,"runtimePrefixIdentity":{"layout":"named","name":"Fixture Game"}});
+    let projected = saves(&json!({"settings":{}}), &game).unwrap();
+    assert_eq!(projected["id"], "fixture-game");
+    assert_eq!(projected["folder"], json!(pfx));
+    assert_eq!(projected["inode"], fs::metadata(&pfx).unwrap().ino().to_string());
+    assert_eq!(fs::read(save).unwrap(), b"fixture save bytes");
+    fs::set_permissions(&pfx, fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(saves(&json!({}), &game).is_err());
+    fs::set_permissions(&pfx, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&compat, fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(saves(&json!({}), &game).is_err());
+    fs::set_permissions(&compat, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(compat.parent().unwrap(), fs::Permissions::from_mode(0o775)).unwrap();
+    assert_eq!(saves(&json!({}), &game).unwrap()["folder"], json!(pfx));
+    game["id"] = "other-game".into();
+    assert!(saves(&json!({}), &game).is_err());
+}
+
+#[test]
+fn browse_saves_does_not_create_a_prefix_open_a_staged_copy_or_follow_a_link() {
+    let (_slot, profile) = profile();
+    let runtime = profile.join("runtimes");
+    let state = json!({"settings":{"runtimeRoot":runtime}});
+    let game = json!({"id":"fixture-game"});
+    let compat = profile.join("compatdata/fixture-game");
+    let pfx = compat.join("pfx");
+    assert!(saves(&state, &game).is_err());
+    assert!(!compat.exists());
+    let legacy = profile.join("prefixes/fixture-game/drive_c");
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(&legacy).unwrap();
+    assert!(saves(&state, &game).is_err(), "legacy-only Wine save directories aren't the active Proton prefix");
+    assert!(!compat.exists());
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(compat.join(".nexus-pending-pfx/drive_c")).unwrap();
+    assert!(saves(&state, &game).is_err());
+    assert!(!pfx.exists());
+    symlink(compat.join(".nexus-pending-pfx"), &pfx).unwrap();
+    assert!(saves(&state, &game).is_err());
+    assert!(fs::symlink_metadata(&pfx).unwrap().is_symlink());
 }

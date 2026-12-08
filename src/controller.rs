@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 
 use crate::domain::json::{Fields, Json};
 use crate::domain::snapshot::{self, AuthVm, BackendVm, SettingsVm};
-use crate::domain::wire::{BACKEND_FOLDER,DOWNLOAD_FOLDER, EXPORT_APPLICATION_SHORTCUT, EXPORT_DESKTOP_SHORTCUT, EXPORT_DETAIL_SHORTCUT, EXPORT_FOLDER_SHORTCUT, EXPORT_STEAM_SHORTCUT, GAME_FOLDER, RUNTIME_FOLDER};
+use crate::domain::wire::{BACKEND_FOLDER,DOWNLOAD_FOLDER, EXPORT_APPLICATION_SHORTCUT, EXPORT_DESKTOP_SHORTCUT, EXPORT_DETAIL_SHORTCUT, EXPORT_FOLDER_SHORTCUT, EXPORT_STEAM_SHORTCUT, GAME_FOLDER, RUNTIME_FOLDER, SAVE_FOLDER};
 use crate::i18n::Lang;
 use crate::wire::{self, Ready, Wire};
 use crate::generated::App;
@@ -1025,6 +1025,7 @@ impl Controller {
             DOWNLOAD_FOLDER=>self.lang.text("Download folder opened."),
             RUNTIME_FOLDER=>self.lang.text_cs("Runtime folder opened.","Složka runtime otevřena."),
             BACKEND_FOLDER=>self.lang.text_cs("Backend folder opened.","Složka backendu otevřena."),
+            SAVE_FOLDER=>self.lang.text_cs("The Proton folder for local saves was opened.","Otevřena složka Proton s místními savy."),
             _=>self.lang.text("Game folder opened."),
         };
         self.game_folder_result = None;
@@ -1365,7 +1366,7 @@ impl Controller {
     fn known_channel(method:&str)->bool{
         crate::domain::wire::INVOKE_CHANNELS.contains(&method)
         || matches!(method, crate::core_catalog::ARTWORK | crate::core_social::GAME_INBOX_PREVIEW)
-        || matches!(method,"shutdown"|crate::domain::wire::FINISH_LOCAL_SETUP|crate::domain::wire::CANCEL_LOGIN|crate::domain::wire::SET_SIGNIN_BROWSER|crate::domain::wire::SET_STORE_MARKET|crate::domain::wire::SET_LIBRARY_FILTERS|crate::domain::wire::ACKNOWLEDGE_CLOUD_WARNING|crate::domain::wire::CREDENTIAL_PROVIDER_STATUS|GAME_FOLDER|DOWNLOAD_FOLDER|RUNTIME_FOLDER|BACKEND_FOLDER|EXPORT_FOLDER_SHORTCUT|EXPORT_DETAIL_SHORTCUT|EXPORT_APPLICATION_SHORTCUT|EXPORT_DESKTOP_SHORTCUT|EXPORT_STEAM_SHORTCUT)
+         || matches!(method,"shutdown"|crate::domain::wire::FINISH_LOCAL_SETUP|crate::domain::wire::CANCEL_LOGIN|crate::domain::wire::SET_SIGNIN_BROWSER|crate::domain::wire::SET_STORE_MARKET|crate::domain::wire::SET_LIBRARY_FILTERS|crate::domain::wire::ACKNOWLEDGE_CLOUD_WARNING|crate::domain::wire::CREDENTIAL_PROVIDER_STATUS|GAME_FOLDER|SAVE_FOLDER|DOWNLOAD_FOLDER|RUNTIME_FOLDER|BACKEND_FOLDER|EXPORT_FOLDER_SHORTCUT|EXPORT_DETAIL_SHORTCUT|EXPORT_APPLICATION_SHORTCUT|EXPORT_DESKTOP_SHORTCUT|EXPORT_STEAM_SHORTCUT)
         || matches!(method,"xbox-social-profile"|crate::core_saved_accounts::READ|crate::core::GAME_REMOVAL_PREVIEW|crate::core::GAME_DELETE_FILES)
         || matches!(method,crate::core_save_import::PREVIEW|crate::core_save_import::APPLY|crate::core_save_import::DISMISS|crate::core_save_import::CANCEL)
         || matches!(method,crate::core_runtime_import::rollback::REVIEW)
@@ -2123,7 +2124,7 @@ impl Controller {
                 return;
             }
         }
-        if matches!(method.as_str(), GAME_FOLDER | DOWNLOAD_FOLDER | RUNTIME_FOLDER | BACKEND_FOLDER) {
+        if matches!(method.as_str(), GAME_FOLDER | SAVE_FOLDER | DOWNLOAD_FOLDER | RUNTIME_FOLDER | BACKEND_FOLDER) {
             let Some((request, target, expected_method)) = &self.game_folder_query else { return };
             if request != id || method != *expected_method { return; }
             let expected_method = *expected_method;
@@ -4647,6 +4648,10 @@ impl Controller {
         }
         push("browse", self.lang.t("ui.browse_game_files_3df9898"), game.is_some()
             && self.folder_available(GAME_FOLDER), false);
+        if self.implemented(SAVE_FOLDER) {
+            push("browse-saves", self.lang.text_cs("Browse save files", "Procházet uložené pozice"), game.is_some()
+                && self.folder_available(SAVE_FOLDER), false);
+        }
         push("content", self.lang.t("ui.manage_content_459a3de"), queueable && has_store && self.library_available()
             && self.implemented("game-content") && game.as_ref().is_some_and(|game| game.ready()), false);
         push("settings", self.lang.t("ui.game_settings_fece860"), self.implemented("update-game"), false);
@@ -4671,13 +4676,7 @@ impl Controller {
     }
 
     pub(crate) fn detail_has_manage_menu(&self) -> bool {
-        snapshot::game(&self.snapshot, &self.detail.id).is_some() || self.detail_store_page_in_menu() || self.detail_can_offer_activity_refresh()
-    }
-
-    fn detail_can_offer_activity_refresh(&self) -> bool {
-        self.detail.open && self.implemented("game-activity") &&
-            if self.detail.kind == "catalog" { self.detail_has_store_page() }
-            else { snapshot::game(&self.snapshot, &self.detail.id).is_some() }
+        snapshot::game(&self.snapshot, &self.detail.id).is_some() || self.detail_store_page_in_menu()
     }
 
     fn detail_menu_specs(&self) -> Vec<MenuItemSpec> {
@@ -4685,11 +4684,6 @@ impl Controller {
         if self.detail_store_page_in_menu() {
             let focus_id = 7500 + items.len() as i32;
             items.push(MenuItemSpec { action: "store-page".into(), label: self.lang.t("ui.store_page_9c667df"), enabled: true, danger: false, focus_id });
-        }
-        if self.detail_can_offer_activity_refresh() {
-            let focus_id = 7500 + items.len() as i32;
-            items.push(MenuItemSpec { action: "refresh-activity".into(), label: self.lang.text_cs("Refresh play activity", "Obnovit herní aktivitu"),
-                enabled: !self.detail.activity_loading, danger: false, focus_id });
         }
         items
     }
@@ -5912,11 +5906,11 @@ impl Controller {
         self.paint(ui);
         match item.action.as_str() {
             "store-page" => self.detail_store_page(ui, wire),
-            "refresh-activity" => self.detail_load_activity(ui, wire, true),
             "check-update" => self.check_game_updates(ui, wire, Some(&game_id)),
             "preview-update" => self.preview_game_update(ui, wire, &game_id),
             "update-downloads" | "apply-game-update" => self.open_game_update(ui,wire,&game_id),
             "browse" => self.request_folder(ui, wire, &game_id, false),
+            "browse-saves" => self.request_saved_folder(ui, wire, SAVE_FOLDER, &game_id, vec![json!(game_id)]),
             "applications" | "desktop"=>{
                 if let Err(reason)=self.send(ui,wire,"create-game-shortcut",vec![json!(game_id),json!(item.action)],"game-shortcut"){
                     self.toast(ui,"error",&self.lang.text(&reason));

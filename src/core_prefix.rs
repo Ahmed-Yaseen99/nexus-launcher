@@ -355,7 +355,38 @@ fn verify_inner(
             }
         }
     }
-    let current = marker(&paths.compatibility)?;
+    verify_binding(&paths.compatibility, id, identity, prefix_schema)?;
+    if matches!(identity, Identity::Named(_)) {
+        if allow_pending {
+            let uid = fs::metadata("/proc/self")?.uid();
+            let relative = paths.compatibility.strip_prefix(data_root).map_err(|_| bad())?;
+            let parent = relative.parent().ok_or_else(bad)?;
+            let container = crate::core::descend_game_data(
+                crate::core::directory(data_root)?,
+                parent,
+                uid,
+            )?;
+            crate::core::check_game_data_container(&data_root.join(parent), &container.metadata()?, uid)?;
+            let dir = crate::core::descend(
+                container, Path::new(relative.file_name().ok_or_else(bad)?), Some(uid),
+            )?;
+            if crate::core_save_import::pending_prefix(&dir, id, uid)?.is_some() {
+                return Ok(paths);
+            }
+        }
+        if !fs::symlink_metadata(paths.compatibility.join("pfx")).is_ok_and(|info| info.is_dir()) {
+            return Err(invalid("The imported save prefix is missing. Restore it before playing."));
+        }
+    }
+    Ok(paths)
+}
+
+pub(crate) fn verify_open_binding(compat: &fs::File, id: &str, identity: &Identity) -> io::Result<()> {
+    verify_binding(&crate::core::beneath(compat), id, identity, None)
+}
+
+fn verify_binding(compat: &Path, id: &str, identity: &Identity, prefix_schema: Option<u64>) -> io::Result<()> {
+    let current = marker(compat)?;
     if let Some(current) = current {
         let mut expected = match identity {
             Identity::Game => json!({"schema":3,"layout":"game","gameId":id}),
@@ -395,32 +426,10 @@ fn verify_inner(
         if &expected != &Value::Object(current.clone()) {
             return Err(bad());
         }
-    } else if matches!(identity, Identity::Named(_)) || (*identity != Identity::Game && present(&paths.compatibility)?) {
+    } else if matches!(identity, Identity::Named(_)) || (*identity != Identity::Game && present(compat)?) {
         return Err(invalid(
             "Experimental prefix has no runtime binding. Existing files were preserved.",
         ));
     }
-    if matches!(identity, Identity::Named(_)) {
-        if allow_pending {
-            let uid = fs::metadata("/proc/self")?.uid();
-            let relative = paths.compatibility.strip_prefix(data_root).map_err(|_| bad())?;
-            let parent = relative.parent().ok_or_else(bad)?;
-            let container = crate::core::descend_game_data(
-                crate::core::directory(data_root)?,
-                parent,
-                uid,
-            )?;
-            crate::core::check_game_data_container(&data_root.join(parent), &container.metadata()?, uid)?;
-            let dir = crate::core::descend(
-                container, Path::new(relative.file_name().ok_or_else(bad)?), Some(uid),
-            )?;
-            if crate::core_save_import::pending_prefix(&dir, id, uid)?.is_some() {
-                return Ok(paths);
-            }
-        }
-        if !fs::symlink_metadata(paths.compatibility.join("pfx")).is_ok_and(|info| info.is_dir()) {
-            return Err(invalid("The imported save prefix is missing. Restore it before playing."));
-        }
-    }
-    Ok(paths)
+    Ok(())
 }

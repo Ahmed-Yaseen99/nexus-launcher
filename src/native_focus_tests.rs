@@ -2999,24 +2999,27 @@ fn detail_05c_backdrop_fills_page_and_achievement_actions_stay_clickable() {
 }
 
 #[test]
-fn detail_activity_remains_refreshable_from_overflow() {
+fn detail_menu_browses_the_selected_games_saves_without_an_activity_refresh_button() {
     use serde_json::{json,Value};
     use slint::Model;
     let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     slint::platform::set_platform(Box::new(ScenePlatform{window,clock:Rc::new(Cell::new(Duration::ZERO))})).unwrap();
     let ui=crate::generated::App::new().unwrap();let mut c=Controller::new(crate::i18n::Lang::new("en"));c.page="library".into();
-    c.implemented.push("game-activity".into());
+    c.implemented.extend(["game-activity", "game-folder", "save-folder"].map(str::to_owned));
     c.apply_snapshot(&ui,&json!({"settings":{"firstRunCompleted":true},"games":[{"id":"fixture-game","title":"Local fixture","installState":"ready"}]}));
     c.detail.open=true;c.detail.kind="game".into();c.detail.id="fixture-game".into();
     c.detail.activity=Some(crate::domain::json::Json::from_value(&json!({"status":"available","minutesPlayed":3})));
     c.paint(&ui);assert_eq!(ui.get_detail_activity_label(),"Time played");assert_eq!(ui.get_detail_activity_note(),"");
     let (wire,frames)=crate::wire::Wire::capturing_for_tests();let ready=&crate::domain::connection::Connection::Ready;
     c.intent(&ui,&wire,"fixture",ready,"detail-manage","","900,400");
-    let row=ui.get_menu_items().iter().position(|row|row.enabled && row.label=="Refresh play activity").unwrap();
+    let menu=ui.get_menu_items();
+    assert!(menu.iter().any(|row|row.enabled && row.label=="Browse game files"));
+    assert!(!menu.iter().any(|row|row.label=="Refresh play activity"));
+    let row=menu.iter().position(|row|row.enabled && row.label=="Browse save files").unwrap();
     c.intent(&ui,&wire,"fixture",ready,"menu-pick","",&row.to_string());
     let frame:Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
-    assert_eq!(frame["method"],"game-activity");assert_eq!(frame["args"],json!(["fixture-game",true]));
-    assert!(!c.manage_menu_open && ui.get_detail_activity_loading());
+    assert_eq!(frame["method"],"save-folder");assert_eq!(frame["args"],json!(["fixture-game"]));
+    assert!(!c.manage_menu_open && !ui.get_detail_activity_loading());
 }
 
 #[test]
