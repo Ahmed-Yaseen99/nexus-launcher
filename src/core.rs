@@ -896,6 +896,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
         }
         if let Some(result)=prepared_launch {
             let (request,game_id,job)=launching.take().unwrap();let cancelled=job.cancelled();
+            if crate::core_game_settings::refresh_prefix_binding(profile,&mut data,&game_id).is_err(){eprintln!("[nexus] The saved Proton folder could not be refreshed");}
             if data["auth"]["action"]==crate::core_saved_accounts::READ {
                 // Permission was granted, but the switch did not produce a
                 // readback, e.g. cancellation before the SDK write.
@@ -939,6 +940,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
         }
         if let Some(result)=vc.as_mut().and_then(|job|job.poll()){
             let active=vc.take().unwrap();let mut terminal=active.projection();
+            if crate::core_game_settings::refresh_prefix_binding(profile,&mut data,&active.game_id).is_err(){eprintln!("[nexus] The saved Proton folder could not be refreshed");}
             terminal["status"]=if result.is_ok(){"complete"}else if active.cancelled(){"cancelled"}else{"failed"}.into();
             terminal["phase"]=match &result{Ok(_)=>"Microsoft VC++ is ready. Press Play.".to_owned(),Err(error)=>error.to_string()}.into();
             if let Err(error)=&result{terminal["error"]=error.to_string().into();}

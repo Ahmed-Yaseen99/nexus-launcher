@@ -477,12 +477,17 @@ impl Session {
             let root = crate::core_runtime::root_for_game(&fresh,game)?;
             runtime_lease=crate::core_runtime_import::hold_runtime(&root)?;
             let data_root = crate::core_game_settings::prefix_root(game, &root)?;
-            let context = crate::core_runtime::capture(&root, Some(&data_root), game)?;
+            let original = crate::core_runtime::capture(&root, Some(&data_root), game)?;
+            let title_prefix = crate::core_proton::title_prefix(&original, game,&fresh)?;
+            let context = title_prefix.as_ref().unwrap_or(&original);
             // Fail before any prefix preparation: an unavailable disable must
             // never change the prefix or start a half-configured session.
             cloud_saves_disabled = cloud_save_policy(game, &context.runtime)?;
             transfer_paths.extend([path.clone(),context.paths.compatibility.clone(),context.paths.legacy_wine.clone(),root.clone()]);
             if let Some(transfer)=download.as_ref() {
+                if title_prefix.is_some() {
+                    transfer.check_paths(&[&data_root.join("compatdata"), &profile.join("launcher-state.json")])?;
+                }
                 if game["origin"]=="import" {
                     // Capture once. If optional discovery failed (or found
                     // nothing), Play will not consume the DLC location.
@@ -497,8 +502,8 @@ impl Session {
                 transfer.check_paths(&transfer_paths.iter().map(PathBuf::as_path).collect::<Vec<_>>())?;
             }
             check()?;
-            let vc_required=crate::core_vc_runtime::automatic_prerequisite(&path,&context,download.is_some())?;
-            let elytra=crate::core_elytra::for_play(&path,&context,download.is_some())?;
+            let vc_required=crate::core_vc_runtime::automatic_prerequisite(&path,&original,download.is_some())?;
+            let elytra=crate::core_elytra::for_play(&path,context,download.is_some())?;
             access=if download.is_some() {crate::core_offline_launch::Access::default()}else{
                 crate::core_offline_launch::Access::prepare(network,context.runtime.supports_offline_identity(),&auth,profile,&lease,&backend,cancel)?
             };
@@ -549,7 +554,11 @@ impl Session {
             let bootstrap_path = runner_dir.path().join("prefix-bootstrap.log");
             let bootstrap_log = fs::OpenOptions::new().write(true).create_new(true)
                 .mode(0o600).open(&bootstrap_path)?;
-            let prepared = match crate::core_proton::prepare(&context, &home, &prefix_display, cancel, Some(bootstrap_log)) {
+            if let Some(proposed) = title_prefix.as_ref() {
+                check()?;
+                crate::core_proton::reserve_title_prefix(profile, &lease, game, &original, proposed)?;
+            }
+            let prepared = match crate::core_proton::prepare(context, &home, &prefix_display, cancel, Some(bootstrap_log)) {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     if error.kind() != io::ErrorKind::Interrupted
@@ -567,7 +576,7 @@ impl Session {
                 prepared.host_libraries,
                 prepared.wine_overrides.clone(),
             )?;
-            crate::core_vc_runtime::automatic_after_prepare(vc_required,&context,&plan,&display,offline,download.is_some(),cancel,prerequisite_progress)?;
+            crate::core_vc_runtime::automatic_after_prepare(vc_required,context,&plan,&display,offline,download.is_some(),cancel,prerequisite_progress)?;
             check()?;
             crate::core_elytra::after_prepare(elytra,&plan,runner_dir.path(),&display,download.is_some(),cancel,prerequisite_progress)?;
             check()?;
@@ -605,11 +614,11 @@ impl Session {
             plan.write(&file)?;
             (
                 Runtime {
-                    path: context.runtime.root,
+                    path: context.runtime.root.clone(),
                     display,
                     shared: Some((plan, file)),
                 },
-                context.paths.compatibility,
+                context.paths.compatibility.clone(),
                 Some(prepared),
             )
         };

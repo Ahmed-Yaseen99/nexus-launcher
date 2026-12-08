@@ -228,7 +228,7 @@ pub(crate) fn title_name(title: &str) -> String {
     }
     name
 }
-fn allocate(base: &str, used: &mut HashSet<String>) -> io::Result<String> {
+pub(crate) fn allocate(base: &str, used: &mut HashSet<String>) -> io::Result<String> {
     for i in 1..=4096 {
         let name = if i == 1 {
             base.to_string()

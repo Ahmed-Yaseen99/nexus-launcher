@@ -175,6 +175,142 @@ fn private(dir: &File, owner: u32) -> io::Result<()> {
     }
     Ok(())
 }
+
+fn prefix_container(data: &Path, owner: u32, create: bool) -> io::Result<File> {
+    use crate::core_install_state::evidence::mount_id;
+
+    let root = directory(data)?;
+    if fs::read_link(beneath(&root))? != data { return Err(fail()); }
+    crate::core::check_game_data_container(data, &root.metadata()?, owner)?;
+    if create {
+        match fs::DirBuilder::new().mode(0o700).create(beneath(&root).join("compatdata")) {
+            Ok(()) => root.sync_all()?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error),
+        }
+    }
+    let dir = descend_game_data(root.try_clone()?, Path::new("compatdata"), owner)?;
+    let info = dir.metadata()?;
+    let path = data.join("compatdata");
+    crate::core::check_game_data_container(&path, &info, owner)?;
+    if fs::read_link(beneath(&dir))? != path
+        || (root.metadata()?.mode() | info.mode()) & 0o020 != 0 && mount_id(&dir)? != mount_id(&root)?
+    { return Err(fail()); }
+    Ok(dir)
+}
+
+fn unused_title(data: &Path, container: Option<&File>, title: &str, snapshot: &Value) -> io::Result<String> {
+    let mut used: std::collections::HashSet<_> = snapshot["games"].as_array().into_iter().flatten()
+        .chain(snapshot["downloads"].as_array().into_iter().flatten())
+        .filter_map(|row| row["id"].as_str().map(str::to_lowercase)).collect();
+    let base = crate::core_save_import::title_name(title);
+    // Keep the on-disk namespace for future imported IDs and native receipts
+    // distinct even if a game title happens to look exactly like one of them.
+    let hex = |s: &str, len| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if hex(&base, 16) || base.split_once('-').is_some_and(|(product, nonce)| {
+        product.len() == 12 && product.bytes().all(|b| b.is_ascii_alphanumeric()) && hex(nonce, 32)
+    }) { used.insert(base.to_lowercase()); }
+    let legacy = match directory(&data.join("prefixes")) {
+        Ok(dir) => Some(dir),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    for dir in [container, legacy.as_ref()].into_iter().flatten() {
+        for (i, row) in fs::read_dir(beneath(dir))?.enumerate() {
+            if i >= 16_384 { return Err(invalid("The Proton folder has too many entries to choose an unused name.")); }
+            if let Some(name) = row?.file_name().to_str() { used.insert(name.to_lowercase()); }
+        }
+    }
+    crate::core_save_import::allocate(&base, &mut used)
+}
+
+/// Old ID-based directories, including empty ones, remain at their original
+/// path. Only an uncreated normal game prefix is eligible for a new name.
+fn has_existing_location(context: &Context) -> io::Result<bool> {
+    for path in [&context.paths.compatibility, &context.paths.legacy_wine] {
+        match fs::symlink_metadata(path) {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn title_prefix(context: &Context, game: &Value, snapshot: &Value) -> io::Result<Option<Context>> {
+    if context.identity != Identity::Game || has_existing_location(context)? { return Ok(None); }
+    let Some(title) = game["title"].as_str().filter(|title| !title.trim().is_empty()) else { return Ok(None); };
+    let owner = fs::metadata("/proc/self")?.uid();
+    let dir = match prefix_container(&context.data_root, owner, false) {
+        Ok(dir) => Some(dir),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let name = unused_title(&context.data_root, dir.as_ref(), title, snapshot)?;
+    let mut proposed = context.clone();
+    proposed.identity = Identity::Named(name);
+    proposed.paths = proposed.identity.paths(&proposed.data_root, &proposed.game_id)?;
+    Ok(Some(proposed))
+}
+
+/// Reserve a fully bound empty prefix before any Wine process can write saves.
+/// Caller holds the profile/runtime reservations and checked the planned paths.
+pub(crate) fn reserve_title_prefix(
+    profile: &Path, lease: &File, game: &Value, original: &Context, proposed: &Context,
+) -> io::Result<()> {
+    use crate::core_install_state::evidence::mount_id;
+
+    let changed = || invalid("The Proton folder name or game settings changed. Try again. Existing saves were kept.");
+    let _state_write = crate::core_import::concurrent_state_write()?;
+    let owner = crate::core_entitlements::lease_owner(profile, lease).map_err(|_| changed())?;
+    let live = crate::core::snapshot(profile)?;
+    if !live["games"].as_array().is_some_and(|games| games.iter().any(|row| row == game))
+        || original.identity != Identity::Game || has_existing_location(original)?
+        || original.game_id != proposed.game_id || original.data_root != proposed.data_root
+    { return Err(changed()); }
+    let Identity::Named(name) = &proposed.identity else { return Err(changed()); };
+    let compat_path = proposed.data_root.join("compatdata").join(name);
+    if proposed.paths.compatibility != compat_path { return Err(changed()); }
+    let parent = prefix_container(&proposed.data_root, owner, true)?;
+    parent.try_lock().map_err(|_| changed())?;
+    if has_existing_location(original)?
+        || unused_title(&proposed.data_root, Some(&parent), game["title"].as_str().ok_or_else(changed)?, &live)? != *name {
+        return Err(changed());
+    }
+    let mut state = crate::core::read_state(lease, owner)?;
+    if state["gamePreferences"].is_null() { state["gamePreferences"] = json!({}); }
+    let preferences = state["gamePreferences"].as_object_mut().ok_or_else(changed)?;
+    if !preferences.contains_key(&proposed.game_id) && preferences.len() >= 2048 { return Err(changed()); }
+    let row = preferences.entry(&proposed.game_id).or_insert_with(|| json!({})).as_object_mut().ok_or_else(changed)?;
+    row.insert("runtimePrefixIdentity".into(), proposed.identity.value());
+    row.insert("runtimePrefixDataRoot".into(), json!(proposed.data_root));
+
+    let stage = tempfile::Builder::new().prefix(".nexus-prefix-")
+        .permissions(Permissions::from_mode(0o700)).tempdir_in(beneath(&parent))?;
+    let dir = directory(stage.path())?;
+    if mount_id(&dir)? != mount_id(&parent)? { return Err(changed()); }
+    // Include the game-bound marker and an empty pfx in the same no-replace
+    // publication so ordinary verification never sees a half-bound prefix.
+    let mut binding = json!({"schema":4,"layout":"named","gameId":proposed.game_id,"name":name});
+    if let Some(schema) = proposed.runtime.prefix_schema {
+        binding["prefixSchema"] = schema.into();
+        binding["arch"] = "x64".into();
+    }
+    let mut marker = OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .open(beneath(&dir).join(".nexus-runtime-family.json"))?;
+    marker.write_all(&serde_json::to_vec(&binding)?)?;
+    marker.sync_all()?;
+    fs::DirBuilder::new().mode(0o700).create(beneath(&dir).join("pfx"))?;
+    dir.sync_all()?;
+    crate::core_runtime_import::rename_new(stage.path(), &beneath(&parent).join(name))?;
+    let _ = stage.keep(); // Its old staging name is no longer ours to remove.
+    parent.sync_all()?;
+    if fs::read_link(beneath(&dir))? != compat_path { return Err(changed()); }
+    // If writing the binding fails, return before booting Wine. A reserved
+    // empty folder can be left behind, but no save can become undiscoverable.
+    crate::core_import::save(lease, &state)
+}
+
 fn bind(context: &Context, compat: &File) -> io::Result<()> {
     let marker = beneath(compat).join(".nexus-runtime-family.json");
     match fs::symlink_metadata(&marker) {
@@ -690,6 +826,86 @@ pub(crate) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn location(data: &Path, game: &Value) -> Context {
+        let id = game["id"].as_str().unwrap();
+        let identity = crate::core_prefix::capture(data, id, game).unwrap();
+        Context {
+            runtime: crate::core_runtime::Resolved {
+                family: "nexus".into(), root: data.join("runtime"), wine: data.join("runtime/files/bin/wine"),
+                source_commit: String::new(), build_id: None, manifest_sha256: String::new(), prefix_schema: Some(1), legacy: false,
+            },
+            paths: identity.paths(data, id).unwrap(), identity, data_root: data.to_owned(),
+            game_id: id.into(), selection: "default".into(), managed_import: false,
+        }
+    }
+
+    #[test]
+    fn new_prefix_uses_title_and_saves_a_stable_binding_without_replacing_a_collision() {
+        let slot = tempfile::Builder::new().permissions(Permissions::from_mode(0o700))
+            .tempdir_in(crate::core::profiles_root()).unwrap();
+        let profile = slot.path().join("service");
+        let data = slot.path().join("data");
+        for path in [&profile, &data] { fs::DirBuilder::new().mode(0o700).create(path).unwrap(); }
+        let lease = crate::core::profile_directory(&profile, fs::metadata("/proc/self").unwrap().uid()).unwrap();
+        lease.try_lock().unwrap();
+        let mut rows = Vec::new();
+        for id in ["first", "second", "old"] {
+            let installed = profile.join("Games").join(id);
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(&installed).unwrap();
+            rows.push(json!({"id":id,"path":installed,"title":"ARC: Riders / Demo","installState":"ready"}));
+        }
+        crate::core_import::save(&lease, &json!({"games":rows,"gamePreferences":{"first":{"runtimePrefixIdentity":{"layout":"game"},"lastPlayed":"old value"}}})).unwrap();
+        let snapshot = crate::core::snapshot(&profile).unwrap();
+        let first = &snapshot["games"][0];
+        let second = &snapshot["games"][1];
+        let old = &snapshot["games"][2];
+        let original = location(&data, first);
+        let candidate = title_prefix(&original, first, &snapshot).unwrap().unwrap();
+        assert_eq!(candidate.paths.compatibility, data.join("compatdata/ARC Riders Demo"));
+        assert!(!data.join("compatdata").exists(), "planning is read-only");
+
+        let collided = data.join("compatdata/arc riders demo");
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&collided).unwrap();
+        fs::write(collided.join("do not replace.sav"), b"not ours").unwrap();
+        assert!(reserve_title_prefix(&profile, &lease, first, &original, &candidate).is_err());
+        assert!(!candidate.paths.compatibility.exists());
+        let candidate = title_prefix(&original, first, &snapshot).unwrap().unwrap();
+        assert_eq!(candidate.paths.compatibility, data.join("compatdata/ARC Riders Demo (2)"));
+        reserve_title_prefix(&profile, &lease, first, &original, &candidate).unwrap();
+        assert_eq!(fs::read(collided.join("do not replace.sav")).unwrap(), b"not ours");
+        assert!(!original.paths.compatibility.exists());
+        crate::core_prefix::verify(&data, "first", &candidate.identity, Some(1)).unwrap();
+        let prefix = candidate.paths.compatibility.join("pfx");
+        fs::create_dir(prefix.join("drive_c")).unwrap();
+        fs::write(prefix.join("drive_c/original.sav"), b"new save").unwrap();
+        let view = crate::core::snapshot(&profile).unwrap();
+        let mut cached = snapshot.clone();
+        crate::core_game_settings::refresh_prefix_binding(&profile, &mut cached, "first").unwrap();
+        assert_eq!(cached["games"][0], view["games"][0], "a second operation in the same process sees the saved binding");
+        assert_eq!(cached["games"][1], snapshot["games"][1]);
+        let mut renamed = view["games"][0].clone();
+        renamed["title"] = "Name changed later".into();
+        renamed["runtime"] = "nexus-cachyos".into();
+        assert_eq!(renamed["lastPlayed"], "old value");
+        let reopened = location(&data, &renamed);
+        assert_eq!(reopened.paths.compatibility, candidate.paths.compatibility);
+        assert!(title_prefix(&reopened, &renamed, &view).unwrap().is_none());
+        assert_eq!(crate::core_folders::saves(&view, &renamed).unwrap()["folder"], json!(prefix));
+        assert_eq!(fs::read(prefix.join("drive_c/original.sav")).unwrap(), b"new save");
+
+        let another = location(&data, second);
+        let next = title_prefix(&another, second, &view).unwrap().unwrap();
+        assert_eq!(next.paths.compatibility, data.join("compatdata/ARC Riders Demo (3)"));
+        let old = location(&data, old);
+        fs::create_dir(&old.paths.compatibility).unwrap();
+        assert!(title_prefix(&old, &snapshot["games"][2], &view).unwrap().is_none(), "even an empty existing ID directory is preserved");
+        assert_eq!(unused_title(&data, None, "SECOND", &view).unwrap(), "SECOND (2)");
+        assert_eq!(unused_title(&data, None, "0123456789abcdef", &view).unwrap(), "0123456789abcdef (2)");
+        let future_native = format!("BASE00000001-{}", "a".repeat(32));
+        assert_eq!(unused_title(&data, None, &future_native, &view).unwrap(), format!("{future_native} (2)"));
+    }
+
     #[test]
     fn existing_prefix_and_save_bytes_survive_module_refresh_and_failure() {
         let test = tempfile::Builder::new()

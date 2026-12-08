@@ -143,6 +143,20 @@ pub(crate) fn project(game: &mut Value, state: &Value) {
         }
     }
 }
+
+/// A prefix may have been reserved by a worker that later failed or was
+/// cancelled. Refresh only that game's binding, not the live queue/session.
+pub(crate) fn refresh_prefix_binding(profile: &Path, snapshot: &mut Value, id: &str) -> io::Result<()> {
+    let owner = fs::metadata("/proc/self")?.uid();
+    let dir = crate::core::profile_directory(profile, owner)?;
+    let state = crate::core::read_state(&dir, owner)?;
+    let Some(game) = snapshot["games"].as_array_mut().and_then(|rows| rows.iter_mut().find(|row| row["id"] == id)) else { return Ok(()); };
+    let saved = &state["gamePreferences"][id];
+    for key in ["runtimePrefixIdentity", "runtimePrefixDataRoot"] {
+        if let Some(value) = saved.get(key) { game[key] = value.clone(); }
+    }
+    Ok(())
+}
 pub(crate) fn prefix_root(game: &Value, runtime_root: &Path) -> io::Result<PathBuf> {
     prefix_root_with(game, || Ok(runtime_root.to_path_buf()))
 }

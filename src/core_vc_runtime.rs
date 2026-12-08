@@ -608,8 +608,10 @@ fn run(
         None
     };
     let data = crate::core_game_settings::prefix_root(game, &root)?;
-    let context = crate::core_runtime::capture(&root, Some(&data), game)?;
-    if let Some(current) = installed_for_context(&context)?.filter(|v| at_least(v, VERSION))
+    let original = crate::core_runtime::capture(&root, Some(&data), game)?;
+    let title_prefix = crate::core_proton::title_prefix(&original, game, &fresh)?;
+    let context = title_prefix.as_ref().unwrap_or(&original);
+    if let Some(current) = installed_for_context(&original)?.filter(|v| at_least(v, VERSION))
     {
         return Ok(json!({"status":"complete","changed":false,"version":current}));
     }
@@ -644,7 +646,11 @@ fn run(
         return Err(invalid("The desktop display is unavailable"));
     }
     phase(progress, "Preparing the captured Proton prefix...");
-    let prepared = crate::core_proton::prepare(&context, &home, &display, cancel, None)?;
+    if let Some(proposed) = title_prefix.as_ref() {
+        check(cancel)?;
+        crate::core_proton::reserve_title_prefix(profile, &lease, game, &original, proposed)?;
+    }
+    let prepared = crate::core_proton::prepare(context, &home, &display, cancel, None)?;
     let plan = Shared::capture(
         &context.runtime.root,
         &context.paths.compatibility,
