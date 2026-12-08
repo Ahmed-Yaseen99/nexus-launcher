@@ -710,6 +710,8 @@ fn real_proton_cache_modes_and_host_mappings_are_not_migrated() {
     fs::create_dir(&outside).unwrap();
     fs::write(outside.join("save.bin"), b"outside bytes").unwrap();
     let output = "drive_c/windows/system32/dxgi.dll";
+    let intel = "drive_c/windows/system32/driverstore/filerepository/igd_faux.inf_1/igdext64.dll";
+    let nearby = "drive_c/windows/system32/driverstore/filerepository/igd_faux.inf_2/igdext64.dll";
     fs::create_dir_all(source.join(output).parent().unwrap()).unwrap();
     for path in ["drive_c", "drive_c/windows", "drive_c/windows/system32"] {
         fs::set_permissions(source.join(path), fs::Permissions::from_mode(0o775)).unwrap();
@@ -720,10 +722,17 @@ fn real_proton_cache_modes_and_host_mappings_are_not_migrated() {
     )
     .unwrap();
     fs::set_permissions(source.join(output), fs::Permissions::from_mode(0o775)).unwrap();
+    for (path, bytes) in [(intel, b"generated Intel bytes".as_slice()), (nearby, b"not an allowlisted cache file".as_slice())] {
+        let path = source.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o775)).unwrap();
+    }
     for (key, target) in [
         ("d:", outside.as_path()),
         ("d::", Path::new("/dev/sdc1")),
         ("com1", Path::new("/dev/ttyS0")),
+        ("com33", Path::new("/dev/ttyACM0")),
     ] {
         symlink(target, source.join("dosdevices").join(key)).unwrap();
     }
@@ -749,12 +758,12 @@ fn real_proton_cache_modes_and_host_mappings_are_not_migrated() {
     let compat = fx.locations.dest.join("compatdata");
     assert!(!compat.exists() || fs::read_dir(&compat).unwrap().count() == 0);
     fs::set_permissions(&unsafe_save, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::set_permissions(source.join(output), fs::Permissions::from_mode(0o777)).unwrap();
+    fs::set_permissions(source.join(intel), fs::Permissions::from_mode(0o777)).unwrap();
     assert!(
         fx.run(&plan, &cancel).is_err(),
-        "do not normalize arbitrary world-writable files"
+        "case folding does not allow world-writable cache files"
     );
-    fs::set_permissions(source.join(output), fs::Permissions::from_mode(0o775)).unwrap();
+    fs::set_permissions(source.join(intel), fs::Permissions::from_mode(0o775)).unwrap();
     assert_eq!(fx.run(&plan, &cancel).unwrap()["activationPending"], true);
     let copy = compat.join("Legacy Proton fixture").join(PENDING);
     assert_eq!(fs::metadata(source.join("drive_c/windows")).unwrap().mode() & 0o777, 0o775);
@@ -773,14 +782,19 @@ fn real_proton_cache_modes_and_host_mappings_are_not_migrated() {
         0o775
     );
     assert!(!entry_exists(&copy.join(output)).unwrap());
+    assert!(!entry_exists(&copy.join(intel)).unwrap());
+    assert_eq!(fs::read(source.join(intel)).unwrap(), b"generated Intel bytes");
+    assert_eq!(fs::metadata(source.join(intel)).unwrap().mode() & 0o777, 0o775);
+    assert_eq!(fs::read(copy.join(nearby)).unwrap(), b"not an allowlisted cache file");
     assert!(!entry_exists(&copy.join("drive_c/windows/system32/legacy.dll")).unwrap());
     assert_eq!(fs::read_link(&generated_alias).unwrap(), backing);
     assert!(copy.join("creation_sync_guard").is_file());
     assert!(!copy.parent().unwrap().join("tracked_files").exists());
-    for key in ["d:", "d::", "com1"] {
+    for key in ["d:", "d::", "com1", "com33"] {
         assert!(entry_exists(&source.join("dosdevices").join(key)).unwrap());
         assert!(!entry_exists(&copy.join("dosdevices").join(key)).unwrap());
     }
+    assert_eq!(fs::read_link(source.join("dosdevices/com33")).unwrap(), Path::new("/dev/ttyACM0"));
     assert_eq!(
         fs::read_link(copy.join("dosdevices/c:")).unwrap(),
         Path::new("../drive_c")
@@ -789,6 +803,24 @@ fn real_proton_cache_modes_and_host_mappings_are_not_migrated() {
         fs::read_link(copy.join("dosdevices/z:")).unwrap(),
         Path::new("/")
     );
+}
+
+#[test]
+fn extra_serial_ports_only_skip_literal_dosdevices_mappings_to_acm_devices() {
+    assert!(host_dos_mapping(Path::new("dosdevices/com256"), Path::new("/dev/ttyACM255")));
+    for (path, target) in [
+        ("dosdevices/com33", "/dev/ttyS0"),
+        ("dosdevices/com33", "/dev/ttyACM256"),
+        ("dosdevices/com33", "/dev/ttyACM00"),
+        ("dosdevices/com33", "/dev/./ttyACM0"),
+        ("dosdevices/com33", "/dev/subdir/ttyACM0"),
+        ("dosdevices/com33", "/home/someone/ttyACM0"),
+        ("dosdevices/com033", "/dev/ttyACM0"),
+        ("dosdevices/com257", "/dev/ttyACM0"),
+        ("drive_c/com33", "/dev/ttyACM0"),
+    ] {
+        assert!(link_path(Path::new(path), Path::new(target), Path::new("/old/pfx"), Path::new("/old/runtime"), Path::new("/old/home")).is_err(), "{path} -> {target}");
+    }
 }
 
 #[test]

@@ -555,6 +555,13 @@ enum InventoryRole {
 }
 
 fn generated_runtime_file(path: &Path) -> bool {
+    // Wine can spell the Windows DriverStore path in different cases. Keep
+    // this exception scoped to the exact generated Intel payload.
+    if path.as_os_str().as_encoded_bytes().eq_ignore_ascii_case(
+        b"drive_c/windows/system32/DriverStore/FileRepository/igd_faux.inf_1/igdext64.dll",
+    ) {
+        return true;
+    }
     let Some(leaf) = path.file_name().and_then(OsStr::to_str) else {
         return false;
     };
@@ -573,9 +580,6 @@ fn generated_runtime_file(path: &Path) -> bool {
         "drive_c/vrclient/bin" => matches!(leaf, "vrclient.dll" | "vrclient_x64.dll"),
         "drive_c/openxr" => leaf == "wineopenxr64.json",
         "drive_c/windows/system32/discord" => leaf == "bridge.exe",
-        "drive_c/windows/system32/DriverStore/FileRepository/igd_faux.inf_1" => {
-            leaf == "igdext64.dll"
-        }
         "drive_c/windows/system32" => {
             common_graphics_output(leaf) || matches!(leaf, "nvapi64.dll" | "nvofapi64.dll")
         }
@@ -878,11 +882,20 @@ fn host_dos_mapping(path: &Path, target: &Path) -> bool {
             .is_ok_and(|p| !p.as_os_str().is_empty()),
         _ => name
             .strip_prefix("com")
-            .and_then(|s| s.parse::<u8>().ok())
+            .and_then(|s| s.parse::<u16>().ok())
             .is_some_and(|port| {
-                (1..=32).contains(&port)
-                    && name == format!("com{port}")
-                    && target == Path::new(&format!("/dev/ttyS{}", port - 1))
+                if !(1..=256).contains(&port) || name != format!("com{port}") {
+                    return false;
+                }
+                if port <= 32 && target == Path::new(&format!("/dev/ttyS{}", port - 1)) {
+                    return true;
+                }
+                // USB CDC serial devices can be assigned a higher COM port.
+                // Recognize only the literal device name; neither open the
+                // device nor consult its existence on the importing host.
+                target.to_str().and_then(|t| t.strip_prefix("/dev/ttyACM"))
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .is_some_and(|id| target.as_os_str() == OsStr::new(&format!("/dev/ttyACM{id}")))
             }),
     }
 }
