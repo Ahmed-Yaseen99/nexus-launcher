@@ -150,10 +150,10 @@ pub(crate) fn verified_game(dir: &File, base: &str, owner: u32) -> io::Result<(S
         // The platform may be implicit in a PC package. Confirm it and the
         // same Windows entry point in the desktop manifest; do not infer an
         // entry point from the filesystem or use an explicit non-PC entry.
-        None => desktop_default_executable(&mut appx, name, entries.filter(|node| {
+        None => desktop_default_executable(&mut appx, name, game, entries.filter(|node| {
             node.attribute("TargetDeviceFamily").is_none()
                 && matches!(node.attribute("IsDevOnly").map(str::trim), None | Some("false" | "0"))
-        }).filter_map(|node| node.attribute("Name")))?,
+        }))?,
     }.filter(|(name, _)| name.len() <= 240 && name.is_ascii() && name.to_ascii_lowercase().ends_with(".exe"))
         .ok_or_else(||invalid("Installed PC executable is missing"))?;
     let (path, mut binary) = open_windows_package_path(dir, executable, owner, require_unique,
@@ -164,36 +164,91 @@ pub(crate) fn verified_game(dir: &File, base: &str, owner: u32) -> io::Result<(S
     Ok((name.into(),path))
 }
 
-fn desktop_default_executable<'a>(appx: &mut File, identity: &str,
-    entries: impl Iterator<Item = &'a str>) -> io::Result<Option<(&'a str, bool)>> {
+const APPX_NS: &str = "http://schemas.microsoft.com/appx/manifest/foundation/windows10";
+const APPX_UAP: &str = "http://schemas.microsoft.com/appx/manifest/uap/windows10";
+
+fn desktop_default_executable<'a, 'input: 'a>(appx: &mut File, identity: &str,
+    game: roxmltree::Node<'_, '_>, entries: impl Iterator<Item = roxmltree::Node<'a, 'input>>,
+) -> io::Result<Option<(&'a str, bool)>> {
     const LIMIT: u64 = 1024 * 1024;
-    const NS: &str = "http://schemas.microsoft.com/appx/manifest/foundation/windows10";
     let mut xml = String::new();
     appx.take(LIMIT + 1).read_to_string(&mut xml)?;
     if xml.len() as u64 > LIMIT { return Err(invalid("App package manifest is too large")); }
     let doc = roxmltree::Document::parse(&xml).map_err(|_| invalid("Invalid app package manifest"))?;
     let pkg = doc.root_element();
-    if !pkg.has_tag_name((NS, "Package"))
-        || pkg.children().find(|n| n.has_tag_name((NS, "Identity"))).and_then(|n| n.attribute("Name")) != Some(identity)
-        || !pkg.children().filter(|n| n.has_tag_name((NS, "Dependencies"))).flat_map(|n| n.children())
-            .any(|n| n.has_tag_name((NS, "TargetDeviceFamily")) && n.attribute("Name") == Some("Windows.Desktop")) {
+    if !pkg.has_tag_name((APPX_NS, "Package"))
+        || pkg.children().find(|n| n.has_tag_name((APPX_NS, "Identity"))).and_then(|n| n.attribute("Name")) != Some(identity)
+        || !pkg.children().filter(|n| n.has_tag_name((APPX_NS, "Dependencies"))).flat_map(|n| n.children())
+            .any(|n| n.has_tag_name((APPX_NS, "TargetDeviceFamily")) && n.attribute("Name") == Some("Windows.Desktop")) {
         return Ok(None);
     }
-    let apps: std::collections::HashSet<_> = pkg.children().filter(|n| n.has_tag_name((NS, "Applications"))).flat_map(|n| n.children())
-        .filter(|n| n.has_tag_name((NS, "Application"))).filter_map(|n| n.attribute("Executable"))
-        .filter(|entry| entry.len() <= 240).map(|entry| entry.replace('\\', "/")).collect();
-    let entries: Vec<_> = entries.filter(|name| name.len() <= 240)
-        .map(|name| (name, name.replace('\\', "/"))).collect();
-    let mut exact = entries.iter().filter(|(_, path)| apps.contains(path));
-    if let Some((selected, path)) = exact.next() {
-        return Ok(exact.all(|(_, other)| other == path).then_some((*selected, false)));
+    let app_nodes: Vec<_> = pkg.children().filter(|n| n.has_tag_name((APPX_NS, "Applications"))).flat_map(|n| n.children())
+        .filter(|n| n.has_tag_name((APPX_NS, "Application"))).collect();
+    let apps: std::collections::HashSet<_> = app_nodes.iter().filter_map(|n| n.attribute("Executable"))
+        .filter(|name| name.len() <= 240).map(|name| name.replace('\\', "/")).collect();
+    let entries: Vec<_> = entries.filter_map(|node| {
+        let name = node.attribute("Name").filter(|name| name.len() <= 240)?;
+        Some((node, name, name.replace('\\', "/")))
+    }).collect();
+    let folded_paths = || apps.iter().map(|name| name.to_ascii_lowercase()).collect::<std::collections::HashSet<_>>();
+    let exact: Vec<_> = entries.iter().filter(|(_, _, path)| apps.contains(path)).collect();
+    if let Some((_, selected, path)) = exact.first() {
+        if exact.iter().all(|(_, _, other)| other == path) {
+            return Ok(Some((*selected, false)));
+        }
+        // A folded-only match must not silently disappear from the new
+        // multi-app proof. Leave the established single-exact lane unchanged.
+        let folded = folded_paths();
+        if exact.len() > 64 || entries.iter().any(|(_, _, path)| {
+            !apps.contains(path) && folded.contains(&path.to_ascii_lowercase())
+        }) { return Ok(None); }
+        return Ok(desktop_named_default(game, pkg, &app_nodes, &exact).map(|path| (path, true)));
     }
-    let folded: std::collections::HashSet<_> = apps.iter().map(|name| name.to_ascii_lowercase()).collect();
-    let mut matching = entries.iter().filter(|(_, path)| folded.contains(&path.to_ascii_lowercase()));
-    let Some((selected, path)) = matching.next() else { return Ok(None); };
+    let folded = folded_paths();
+    let mut matching = entries.iter().filter(|(_, _, path)| folded.contains(&path.to_ascii_lowercase()));
+    let Some((_, selected, path)) = matching.next() else { return Ok(None); };
     // On Linux, differently cased declarations can name distinct existing
     // files. Require a unique physical path when accepting their equivalence.
-    Ok(matching.all(|(_, other)| path.eq_ignore_ascii_case(other)).then_some((*selected, true)))
+    Ok(matching.all(|(_, _, other)| path.eq_ignore_ascii_case(other)).then_some((*selected, true)))
+}
+
+/// A package may declare separately named alternate desktop applications.
+/// Require both manifests to identify the same default and each alternative;
+/// neither document order nor the files available on disk decide which to run.
+fn desktop_named_default<'a>(
+    game: roxmltree::Node<'_, '_>, pkg: roxmltree::Node<'_, '_>, apps: &[roxmltree::Node<'_, '_>],
+    exact: &[&(roxmltree::Node<'a, '_>, &'a str, String)],
+) -> Option<&'a str> {
+    let mut visuals = game.children().filter(|n| n.has_tag_name("ShellVisuals"));
+    let default = visuals.next()?.attribute("DefaultDisplayName")?;
+    if default.trim().is_empty() || visuals.next().is_some() { return None; }
+    let mut package_names = pkg.children().filter(|n| n.has_tag_name((APPX_NS, "Properties")))
+        .flat_map(|n| n.children().filter(|n| n.has_tag_name((APPX_NS, "DisplayName"))));
+    let mut name_nodes = package_names.next()?.children();
+    if name_nodes.next().filter(|n| n.is_text()).and_then(|n| n.text()) != Some(default)
+        || name_nodes.next().is_some() || package_names.next().is_some() { return None; }
+
+    let mut primary = None;
+    let mut ids = std::collections::HashSet::new();
+    let mut paths = std::collections::HashSet::new();
+    for (entry, name, path) in exact.iter().copied() {
+        let id = entry.attribute("Id").filter(|id| !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.'))?;
+        if !ids.insert(id.to_ascii_lowercase()) || !paths.insert(path.to_ascii_lowercase()) { return None; }
+        let mut matches = apps.iter().filter(|app| app.attribute("Id").is_some_and(|s| s.eq_ignore_ascii_case(id)));
+        let app = matches.next()?;
+        if matches.next().is_some() || app.attribute("Id") != Some(id)
+            || app.attribute("EntryPoint") != Some("Windows.FullTrustApplication")
+            || app.attribute("Executable")?.replace('\\', "/") != *path { return None; }
+        let mut visuals = app.children().filter(|n| n.has_tag_name((APPX_UAP, "VisualElements")));
+        let display = visuals.next()?.attribute("DisplayName")?;
+        if visuals.next().is_some() { return None; }
+        match entry.attribute("OverrideDisplayName") {
+            None if display == default && primary.is_none() => primary = Some(*name),
+            Some(alt) if !alt.trim().is_empty() && alt != default && display == alt => (),
+            _ => return None,
+        }
+    }
+    primary
 }
 
 fn equivalent_package_path(left: &str, right: &str) -> bool {
@@ -1090,6 +1145,82 @@ mod tests {
         }
         set_config(&format!(r#"{entries}<Executable Name="Game/Explicit.exe" TargetDeviceFamily="PC"/>"#));
         assert_eq!(verified_game(&dir,store,owner).unwrap().1,"Game/Explicit.exe");
+    }
+
+    #[test]
+    fn desktop_package_resumes_existing_files_with_its_manifest_default() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = File::open(root.path()).unwrap();
+        let owner = profile.metadata().unwrap().uid();
+        let path = root.path().join("Games/inert");
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(path.join("Bin")).unwrap();
+        let dir = File::open(&path).unwrap();
+        let offer = "AAA000000001";
+        let content = "12345678-1234-abcd-9876-123456789abc";
+        drop(Receipt::begin(&profile, owner, "inert", offer, offer, content, "CZ", "Fixture Game").unwrap());
+
+        let config = r#"<Game><Identity Name="Fixture.Game"/><StoreId>AAA000000001</StoreId><ExecutableList>
+            <Executable Id="Alternate" Name="Bin\Extra.exe" IsDevOnly="false" OverrideDisplayName="Fixture Game (Alternate)"/>
+            <Executable Id="Default" Name="Launch.exe" IsDevOnly="false"/>
+            </ExecutableList><ShellVisuals DefaultDisplayName="Fixture Game"/></Game>"#;
+        let appx = r#"<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10" xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10">
+            <Identity Name="Fixture.Game"/><Properties><DisplayName>Fixture Game</DisplayName></Properties>
+            <Dependencies><TargetDeviceFamily Name="Windows.Desktop"/></Dependencies><Applications>
+            <Application Id="Alternate" Executable="Bin/Extra.exe" EntryPoint="Windows.FullTrustApplication"><uap:VisualElements DisplayName="Fixture Game (Alternate)"/></Application>
+            <Application Id="Default" Executable="Launch.exe" EntryPoint="Windows.FullTrustApplication"><uap:VisualElements DisplayName="Fixture Game"/></Application>
+            </Applications></Package>"#;
+        let payload = vec![0x4d; 4096];
+        let logical = 4078;
+        let checkpoint = json!({"schema":1,"file":"Launch.exe","checkpoint":{
+            "offset":logical,"tailSha256":format!("{:x}",Sha256::digest(&payload[..logical]))
+        }}).to_string();
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600)
+            .open(path.join(".nexus-streaming-v1.jsonl")).unwrap();
+        file.write_all(checkpoint.as_bytes()).unwrap();
+        fs::write(path.join(".xodus-streaming.msixvc"), b"fixture container").unwrap();
+        fs::write(path.join("Bin/Extra.exe"), b"MZ inert alternate").unwrap();
+        fs::write(path.join("Launch.exe"), &payload).unwrap();
+        fs::write(path.join("MicrosoftGame.config"), config).unwrap();
+        fs::write(path.join("appxmanifest.xml"), appx).unwrap();
+        assert_eq!(verified_game(&dir, offer, owner).unwrap().1, "Launch.exe");
+
+        for bad in [
+            appx.replace("Id=\"Default\"", "Id=\"Other\""),
+            appx.replace("Id=\"Default\"", "Id=\"alternate\""),
+            appx.replace("<DisplayName>Fixture Game</DisplayName>", "<DisplayName>Other Game</DisplayName>"),
+            appx.replace("<DisplayName>Fixture Game</DisplayName>", "<DisplayName>Fixture Game<x/>Other Game</DisplayName>"),
+            appx.replace("DisplayName=\"Fixture Game (Alternate)\"", "DisplayName=\"Fixture Game\""),
+        ] {
+            fs::write(path.join("appxmanifest.xml"), bad).unwrap();
+            assert!(verified_game(&dir, offer, owner).is_err());
+        }
+        let rival_config = config.replace("</ExecutableList>", r#"<Executable Id="Rival" Name="Rival.exe"/></ExecutableList>"#);
+        let rival_appx = appx.replace("</Applications>", r#"<Application Id="Rival" Executable="RIVAL.EXE" EntryPoint="Windows.FullTrustApplication"><uap:VisualElements DisplayName="Fixture Game"/></Application></Applications>"#);
+        fs::write(path.join("Rival.exe"), b"MZ inert rival").unwrap();
+        fs::write(path.join("MicrosoftGame.config"), rival_config).unwrap();
+        fs::write(path.join("appxmanifest.xml"), rival_appx).unwrap();
+        assert!(verified_game(&dir, offer, owner).is_err());
+        fs::write(path.join("appxmanifest.xml"), appx).unwrap();
+        fs::write(path.join("MicrosoftGame.config"), config.replace(" OverrideDisplayName=\"Fixture Game (Alternate)\"", "")).unwrap();
+        assert!(verified_game(&dir, offer, owner).is_err());
+        fs::write(path.join("MicrosoftGame.config"), config).unwrap();
+        fs::write(path.join("Launch.exe"), vec![0x4e; payload.len()]).unwrap();
+        assert!(verified_game(&dir, offer, owner).is_err(), "do not fall back to the alternate when the default is invalid");
+        fs::write(path.join("Launch.exe"), &payload).unwrap();
+
+        let (games, rows) = projection(root.path(), &profile, owner).unwrap();
+        assert!(games.is_empty());
+        assert_eq!(rows[0]["canResumeRecovered"], true);
+        let receipt = Receipt::recover(&profile, owner, "inert", offer, offer, content, "CZ").unwrap();
+        assert_eq!(receipt.finish(br#"NEXUS_PROGRESS {"schema":1,"event":"progress","sequence":1,"phase":"complete","completedBytes":0,"totalBytes":0}"#).unwrap(), 0);
+        let (games, rows) = projection(root.path(), &profile, owner).unwrap();
+        assert_eq!(games[0]["executable"], "Launch.exe");
+        assert_eq!(games[0]["installState"], "ready");
+        assert_eq!(rows[0]["status"], "completed");
+        assert_eq!(fs::read(path.join("Launch.exe")).unwrap(), payload);
+        assert_eq!(fs::read_to_string(path.join(".nexus-streaming-v1.jsonl")).unwrap(), checkpoint);
     }
 
     #[test]
