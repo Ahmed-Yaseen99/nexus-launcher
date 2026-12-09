@@ -903,6 +903,13 @@ fn wire_host_callbacks(ui: &App, host: &Rc<Host>) {
                     return;
                 }
                 if !crate::scene_input::intent_allowed(){return;}
+                if action == "settings-quit" {
+                    if ui.get_page() == "settings" && !ui.get_shutdown_pending() && !ui.get_detail_open()
+                        && !ui.get_dialog_open() && !ui.get_picker_open() {
+                        host.request_close(&ui);
+                    }
+                    return;
+                }
                 if action=="dialog-confirm" && host.confirm_download_close(&ui) {return;}
                 host.controller.borrow_mut().intent(&ui, &host.wire, &host.expected_profile, &host.connection.borrow().clone(), &action, &target, &value);
                 #[cfg(debug_assertions)]
@@ -1540,20 +1547,13 @@ mod tray_tests {
     use slint::platform::{software_renderer::{MinimalSoftwareWindow, RepaintBufferType}, Platform, PlatformError, WindowAdapter};
     use std::cell::Cell;
 
-    struct FixturePlatform(Rc<MinimalSoftwareWindow>);
+    struct FixturePlatform(Rc<MinimalSoftwareWindow>, Rc<Cell<Duration>>);
     impl Platform for FixturePlatform {
         fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> { Ok(self.0.clone()) }
+        fn duration_since_start(&self) -> Duration { self.1.get() }
     }
 
-    #[test]
-    fn tray_pages_restore_existing_window_use_live_routes_and_respect_pending_quit() {
-        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-        slint::platform::set_platform(Box::new(FixturePlatform(window))).unwrap();
-        let ui = App::new().unwrap();
-        ui.show().unwrap();
-        // A visible software fixture has no native focus, and Hide must not
-        // rely on a compositor event or on the presence of a controller.
-        assert_eq!(notification_window_state(&ui), (true, false));
+    fn fixture_host(connection: Connection) -> (Rc<Host>, std::sync::mpsc::Receiver<Vec<u8>>) {
         let (wire, requests) = Wire::capturing_for_tests();
         let (_exited, exit_rx) = std::sync::mpsc::channel();
         let controller = Controller::new(Lang::new("en"));
@@ -1563,9 +1563,22 @@ mod tray_tests {
             force_tx: None, has_child: Cell::new(true), close_requested: Cell::new(false),
             component_restart: Cell::new(false), component_restart_allowed: false,
             hidden_to_tray: Cell::new(false), shortcut_promoted: Cell::new(false), window_active: Cell::new(false), window_visible: Cell::new(true),
-            connection: RefCell::new(Connection::Connecting), expected_profile: "inert".into(),
+            connection: RefCell::new(connection), expected_profile: "inert".into(),
             keyboard: RefCell::default(), download_notices: RefCell::default(), cloud_notice: RefCell::default(), started: Instant::now(),
         };
+        (Rc::new(host), requests)
+    }
+
+    #[test]
+    fn tray_pages_restore_existing_window_use_live_routes_and_respect_pending_quit() {
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(FixturePlatform(window, Rc::new(Cell::new(Duration::ZERO))))).unwrap();
+        let ui = App::new().unwrap();
+        ui.show().unwrap();
+        // A visible software fixture has no native focus, and Hide must not
+        // rely on a compositor event or on the presence of a controller.
+        assert_eq!(notification_window_state(&ui), (true, false));
+        let (host, requests) = fixture_host(Connection::Connecting);
         host.controller.borrow_mut().set_tray_capability(TrayCapability::Published);
         host.apply_tray_intent(&ui, TrayIntent::Hide);
         assert!(host.hidden_to_tray.get());
@@ -1611,5 +1624,90 @@ mod tray_tests {
         host.apply_tray_intent(&ui, TrayIntent::Open(TrayPage::Home));
         assert_eq!(ui.get_page(), "settings");
         assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn settings_quit_is_controller_reachable_and_reuses_safe_download_confirmation() {
+        use crate::input::{Direction, PadAction};
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        slint::platform::set_platform(Box::new(FixturePlatform(window.clone(), clock.clone()))).unwrap();
+        let ui = App::new().unwrap();
+        let (host, requests) = fixture_host(Connection::Ready);
+        wire_host_callbacks(&ui, &host);
+        window.set_size(slint::PhysicalSize::new(1280, 800));
+        ui.show().unwrap();
+        {
+            let mut c = host.controller.borrow_mut();
+            c.page = "settings".into();
+            c.implemented.extend(["prepare-steam-shortcut", "add-to-steam"].map(str::to_owned));
+            c.set_tray_capability(TrayCapability::Published);
+            c.input_mode_changed(&ui, true);
+            c.apply_snapshot(&ui, &serde_json::json!({"settings":{"firstRunCompleted":true,"closeToTray":true}}));
+        }
+        let mut pixels = vec![slint::Rgb8Pixel::default(); 1280 * 800];
+        let mut draw = || {
+            for _ in 0..5 {
+                clock.set(clock.get() + Duration::from_millis(40));
+                slint::platform::update_timers_and_animations();
+                window.draw_if_needed(|r| { r.render(&mut pixels, 1280); });
+                let mut c = host.controller.borrow_mut();
+                GEOMETRY_QUEUE.with(|slot| {
+                    for rect in slot.borrow().as_ref().unwrap().lock().unwrap().drain(..) {
+                        c.publish_geometry(rect);
+                    }
+                });
+                c.flush_geometry();
+                ui.global::<crate::generated::Focus>().set_focused(c.focused);
+            }
+        };
+        let press = |action| {
+            let effect = host.controller.borrow_mut().pad_action(&ui, &host.wire, action);
+            host.apply_input(&ui, effect);
+        };
+        let next = || -> serde_json::Value { serde_json::from_slice(&requests.try_recv().unwrap()[4..]).unwrap() };
+        draw();
+        assert_eq!(ui.get_settings_launcher_quit_label(), "Quit Nexus");
+        {
+            let mut c = host.controller.borrow_mut();
+            let steam = c.registry.rect(6121).unwrap();
+            let quit = c.registry.rect(6125).unwrap();
+            assert_eq!(steam.top, quit.top);
+            assert!(steam.right < quit.left);
+            c.focus_moved(&ui, 6121);
+        }
+        press(PadAction::Direction(Direction::Right));
+        assert_eq!(host.controller.borrow().focused, 6125);
+        press(PadAction::Accept);
+        assert!(host.close_requested.get() && ui.get_shutdown_pending());
+        assert!(!host.hidden_to_tray.get());
+        let request = next();
+        assert_eq!(request["method"], "shutdown");
+        assert_eq!(request["args"], serde_json::json!([]));
+
+        let warning = || {
+            assert!(host.lifecycle.borrow_mut().shutdown_needs_review(&host.wire));
+            host.show_download_close_warning(&ui, "owned-download");
+        };
+        warning();
+        draw();
+        assert_eq!(host.controller.borrow().focused, 8800, "default to Keep Nexus open");
+        press(PadAction::Accept);
+        draw();
+        assert!(!ui.get_dialog_open() && !host.close_requested.get());
+        assert!(requests.try_recv().is_err());
+
+        assert_eq!(host.controller.borrow().focused, 6125);
+        press(PadAction::Accept);
+        assert_eq!(next()["args"], serde_json::json!([]));
+        warning();
+        draw();
+        press(PadAction::Direction(Direction::Right));
+        assert_eq!(host.controller.borrow().focused, 8830);
+        press(PadAction::Accept);
+        let request = next();
+        assert_eq!(request["method"], "shutdown");
+        assert_eq!(request["args"], serde_json::json!(["owned-download"]));
+        assert!(ui.get_shutdown_pending() && !ui.get_shutdown_can_force());
     }
 }

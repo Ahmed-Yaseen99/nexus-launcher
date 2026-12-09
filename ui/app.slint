@@ -262,6 +262,7 @@ export component App inherits Window {
     in property <string> settings-launcher-steam-label;
     in property <bool> settings-launcher-steam-enabled: false;
     in property <bool> settings-launcher-steam-busy: false;
+    in property <string> settings-launcher-quit-label;
     in property <bool> settings-auto-steam-on;
     in property <bool> settings-auto-steam-enabled;
     in property <string> settings-auto-steam-label;
@@ -1246,7 +1247,8 @@ export component App inherits Window {
                     launcher-check-busy: root.settings-launcher-check-busy;
                     launcher-steam-label: root.settings-launcher-steam-label;
                     launcher-steam-enabled: root.settings-launcher-steam-enabled;
-                    launcher-steam-busy: root.settings-launcher-steam-busy;
+                     launcher-steam-busy: root.settings-launcher-steam-busy;
+                     launcher-quit-label: root.settings-launcher-quit-label;
                      auto-steam-on: root.settings-auto-steam-on; auto-steam-enabled: root.settings-auto-steam-enabled;
                      auto-steam-label: root.settings-auto-steam-label; auto-steam-help: root.settings-auto-steam-help;
                      auto-steam-toggled(value) => { root.intent("settings-auto-steam", "", value ? "true" : "false"); }
@@ -1443,7 +1445,8 @@ export component App inherits Window {
                     save-language-clicked => { root.intent("settings-save-language", "", ""); }
                     tray-toggled(value) => { root.intent("settings-tray", value ? "true" : "false", ""); }
                     check-updates => { root.intent("settings-check-updates", "", ""); }
-                    launcher-steam-clicked => { root.intent("add-launcher-to-steam", "", ""); }
+                     launcher-steam-clicked => { root.intent("add-launcher-to-steam", "", ""); }
+                     launcher-quit-clicked => { root.intent("settings-quit", "", ""); }
                     account-login => { root.intent("settings-account-sign-in", "", ""); }
                     account-logout => { root.intent("settings-account-sign-out", "", ""); }
                     player-logout => { root.intent("settings-player-sign-out", "", ""); }

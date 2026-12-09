@@ -1736,6 +1736,7 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
     ui.set_settings_launcher_steam_label(t.text("Add launcher to Steam").into());
     ui.set_settings_launcher_steam_enabled(ctrl.launcher_steam_available());
     ui.set_settings_launcher_steam_busy(ctrl.steam_shortcut_pending());
+    ui.set_settings_launcher_quit_label(t.text_cs("Quit Nexus", "Ukončit Nexus").into());
     ui.set_settings_auto_steam_label(t.text_cs("Import installed games to Steam", "Importovat nainstalované hry do Steamu").into());
     ui.set_settings_auto_steam_help(t.text_cs("Automatically imports games into your Steam Library after you install them in Nexus.", "Po instalaci hry v Nexusu ji automaticky přidá do knihovny Steamu.").into());
     ui.set_settings_auto_steam_on(snapshot.child("settings").and_then(|s|s.flag(crate::core_settings::AUTO_STEAM))==Some(true));

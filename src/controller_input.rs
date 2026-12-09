@@ -157,7 +157,8 @@ impl Controller{
     else if entering && self.pad_mode {
         // The layout publishes buttons and repeater rows separately. Make
         // the intended landing target logical before any rect can settle focus.
-        if self.focus_scope.starts_with("dialog:package-location:"){self.focused=8821;}
+         if self.focus_scope.starts_with("dialog:quit-active-download:"){self.focused=8800;}
+         else if self.focus_scope.starts_with("dialog:package-location:"){self.focused=8821;}
         else if self.focus_scope.starts_with("dialog:package-content:") {
             self.focused=ui.get_install_content_items().iter().take(201).position(|row|row.enabled)
                 .map_or(if ui.get_dialog_show_confirm() {11899} else {11898},|index|11900+index as i32);
