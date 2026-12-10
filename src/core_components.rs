@@ -370,6 +370,20 @@ fn backend_only_plan(current:Option<&str>,cancel:&AtomicBool,read:impl FnMut(&st
     Ok((plan,Vec::new()))
 }
 
+/// A separate approval ID, but the exact same verified Backend release as
+/// discovery for Update all. The backend card must never apply a batch plan.
+fn backend_from_batch(plan:&Value)->Option<Value> {
+    if plan["nativeApplySupported"]!=true {return None;}
+    let id=plan["id"].as_str().filter(|id|!id.is_empty()&&id.len()<=72)?;
+    let row=plan["items"].as_array()?.iter().find(|row|
+        row["id"]=="backend"&&row["component"]=="backend"&&row["state"]=="ready")?;
+    let review=&plan["backendReview"];
+    if !plan["createdAt"].is_string() || !review["version"].is_string() || row["targetVersion"]!=review["version"] || !review["sdk"].is_string()
+        || !review["token"].as_str().is_some_and(|token|crate::core_backend_release::hex(token,64)) {return None;}
+    Some(json!({"id":format!("{id}-backend"),"scope":"backend","createdAt":plan["createdAt"],
+        "nativeApplySupported":true,"items":[row],"backendReview":review}))
+}
+
 fn discover(snapshot:&Value,cancel:&AtomicBool)->io::Result<(Value,Vec<ApprovedRelease>)> {
     std::thread::scope(|scope| {
         check(cancel)?;
@@ -611,6 +625,13 @@ impl Planner {
     }
     pub fn clear_reviews(&mut self) {self.reviews.clear();self.policies.clear();self.runtime_updates.clear();}
     pub fn clear_batch_plan(&mut self) {
+        // Explicit backend checks are independent of the runtime folder and
+        // batch. A Backend offer derived from the discarded batch is not.
+        if self.last.as_ref().and_then(|(_,plan)|plan["id"].as_str()).is_some_and(|id|
+            self.backend_plan.as_ref().is_some_and(|(_,plan)|plan["id"].as_str()==Some(format!("{id}-backend").as_str()))) {
+            self.backend_plan=None;
+            self.backend_batch.reset(Vec::new());
+        }
         self.last = None;
         self.batch.reset(Vec::new());
         self.runtime_updates.clear();
@@ -684,10 +705,24 @@ impl Planner {
         }
         self.refresh_review_compatibility();
     }
-    fn record_runtime_updates(&mut self, plan: &Value, targets: &[ApprovedRelease]) {
+    fn record_runtime_updates(&mut self, root:Option<&Path>,plan: &Value, targets: &[ApprovedRelease]) {
         // Keep the exact channel and installed-pointer binding discovered for each family.
         self.runtime_updates.clear();
-        let Some(items) = plan["items"].as_array() else { return; };
+        let (Some(root),Some(items)) = (root,plan["items"].as_array()) else { return; };
+        for (family,_) in RUNTIME_FAMILIES {
+            let id=format!("runtime-{family}");
+            let Some(row)=items.iter().find(|row|row["id"]==id && row["component"]=="runtime"
+                && row["currentVersion"].is_string() && matches!(row["state"].as_str(),Some("deferred"|"unchanged"))) else {continue;};
+            // Read-only card state, not an install approval. Missing optional
+            // families retain their independent first-install review.
+            let mut view=installed_review_view(family,root,row,None);
+            // Incompatible targets are visible but have no policy or approval
+            // and cannot pass either path of approve_install.
+            view["planId"]=plan["id"].clone();
+            view["createdAt"]=plan["createdAt"].clone();
+            self.policies.remove(family);
+            self.reviews.insert(family,view);
+        }
         for approval in targets.iter().filter(|target| target.requires_installed_build()) {
             let id = format!("runtime-{}", approval.family);
             let Some(row) = items.iter().find(|row| row["id"] == id && row["state"] == "ready") else { continue; };
@@ -722,6 +757,11 @@ impl Planner {
         let (context,plan)=self.last.as_ref().ok_or_else(||invalid("The component update plan is stale. Check again."))?;
         if crate::core_runtime::configured_root(snapshot).ok().as_ref()!=context.as_ref() {
             return Err(stale("The component update folder changed. Check again."));
+        }
+        if !retry && plan["createdAt"].as_str().is_some_and(|at|chrono::DateTime::parse_from_rfc3339(at).ok()
+            .is_none_or(|at|!(0..RUNTIME_UPDATE_MAX_AGE.as_secs() as i64)
+                .contains(&chrono::Utc::now().signed_duration_since(at).num_seconds()))) {
+            return Err(stale("The component update check expired. Check again."));
         }
         self.batch.start(profile,request,plan,args,retry)?;
         self.runtime_updates.clear();
@@ -773,8 +813,15 @@ impl Planner {
                     }
                 }
                 CheckKind::Batch => {
+                    plan["createdAt"]=chrono::Utc::now().to_rfc3339().into();
                     self.record_initial_runtime_reviews(job.root.as_deref(),&mut plan);
-                    self.record_runtime_updates(&plan, &targets);
+                    self.record_runtime_updates(job.root.as_deref(),&plan, &targets);
+                    // A failed/unavailable Backend discovery in the batch
+                    // cannot erase a separate, still-live manual review.
+                    if let Some(backend)=backend_from_batch(&plan) {
+                        self.backend_plan=Some((std::time::Instant::now(),backend));
+                        self.backend_batch.reset(Vec::new());
+                    }
                     self.last = Some((job.root.clone(),plan.clone()));
                     self.batch.reset(targets);
                 }

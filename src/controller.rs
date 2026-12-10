@@ -2021,7 +2021,8 @@ impl Controller {
             };
             let mut confirm = None;
             if verified && self.implemented("component-updates-retry") {
-                if let Some((item, name, committed)) = plan.and_then(|plan| Self::retry_component(plan, result)) {
+                if let Some((item, name, committed)) = plan.filter(|plan|plan.text("scope")!=Some("backend") || !snapshot::component_plan_expired(plan))
+                    .and_then(|plan| Self::retry_component(plan, result)) {
                     let action = self.lang.text(if committed { "Verify activation" } else { "Retry component" });
                     detail = format!("{action}: {name}\n\n{detail}");
                     self.component_update_retry = Some(item);
@@ -2813,7 +2814,7 @@ impl Controller {
                         };
                         self.toast(ui,"info",&message);
                     }
-                } else {self.show_component_plan(ui,Json::from_value(result));}
+                } else if label=="check-components" {self.show_component_plan(ui,Json::from_value(result));}
                 self.paint(ui);
             }
             "update-settings" => {
@@ -3301,12 +3302,14 @@ impl Controller {
     /// Navigation that also starts the page's own data read.
     pub fn navigate_live(&mut self, ui: &App, wire: &Wire, page: &str) {
         if page == "library" && self.page != "library" { self.library_art_rows = (0, 3); }
+        let entering_settings=page=="settings" && self.page!="settings";
         self.navigate(ui, page);
         if page == "settings" {
             if self.snapshot.child("credentialStore").and_then(|s| s.text("availability")).is_none() {
                 self.check_local_provider(ui, wire);
             }
             self.ensure_settings_runtimes(ui, wire);
+            if entering_settings {self.refresh_expired_component_plan(ui,wire);}
         }
         if page == "library" {
             self.ensure_library(ui, wire);
@@ -3957,6 +3960,9 @@ impl Controller {
                 } else if let Some(plan)=crate::domain::snapshot::pending_component_plan(&self.snapshot).filter(|plan|plan.text("scope")!=Some("backend")) {
                     self.navigate_live(ui,wire,"settings");
                     self.show_component_plan(ui,plan);
+                } else if self.expired_component_plan() {
+                    self.navigate_live(ui,wire,"settings");
+                    self.refresh_expired_component_plan(ui,wire);
                 }
             }
             "settings-check-updates" if ready && self.page == "settings" && self.can_check_component_updates() => {
@@ -4238,6 +4244,18 @@ impl Controller {
         self.pending.values().any(|method| method == "component-updates-plan")
     }
 
+    fn expired_component_plan(&self)->bool {
+        self.snapshot.child("componentUpdates").is_some_and(|status| {
+            status.child("plan").is_some_and(|plan|snapshot::component_plan_expired(plan)
+                && status.child("result").and_then(|result|result.text("planId"))!=plan.text("id"))
+        })
+    }
+
+    fn refresh_expired_component_plan(&mut self,ui:&App,wire:&Wire) {
+        if self.expired_component_plan() && self.can_check_component_updates()
+            && self.send(ui,wire,"component-updates-plan",Vec::new(),"refresh-expired-components").is_ok() {self.paint(ui);}
+    }
+
     pub fn can_check_component_updates(&self) -> bool {
         self.implemented("component-updates-plan") && self.has_snapshot && self.companion_note.is_empty()
             && !self.component_update_check_pending() && !self.backend_package_check_pending() && self.dialog.is_none() && self.picker.is_none()
@@ -4249,11 +4267,17 @@ impl Controller {
     }
 
     fn can_apply_component_plan(&self, plan: &Json) -> bool {
+        let current=self.snapshot.child("componentUpdates").and_then(|status| {
+            let section=if plan.text("scope")==Some("backend") {status.child("backend")?}else{status};
+            section.child("plan")
+        });
         if self.snapshot.child("gameOperation").is_some_and(|op|matches!(op.text("status"),Some("preparing"|"running"|"stopping"|"finalizing")))
             || self.snapshot.items("downloads").iter().any(|row|matches!(row.text("status"),Some("running"|"queued")))
             || self.page != "settings" || !self.companion_note.is_empty() || !self.implemented("component-updates-apply")
             || self.pending.values().any(|method| method == "component-updates-apply")
-            || plan.flag("nativeApplySupported") != Some(true) || self.snapshot.child("componentUpdates")
+            || plan.flag("nativeApplySupported") != Some(true) || snapshot::component_plan_expired(plan)
+            || (plan.text("scope")==Some("backend") && current!=Some(plan))
+            || self.snapshot.child("componentUpdates")
                 .is_some_and(|status| status.flag("running") == Some(true)) { return false; }
         if !plan.text("id").is_some_and(|id| !id.is_empty() && id.len() <= 80
             && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')) { return false; }
@@ -6724,9 +6748,15 @@ impl Controller {
             "component-update-result" if dialog.confirm.is_some() && self.implemented("component-updates-retry") => {
                 let Some(item) = self.component_update_retry.clone() else { return };
                 let status = self.snapshot.child("componentUpdates");
+                let backend=self.component_update_plan.as_ref().is_some_and(|p|p.text("scope")==Some("backend"));
+                let stale=if backend {
+                    status.and_then(|s|s.child("backend")).is_none_or(|s|
+                        s.child("plan").is_none_or(|p|p.text("id")!=Some(dialog.target.as_str()) || snapshot::component_plan_expired(p))
+                        || s.child("result").and_then(|r|r.text("planId"))!=Some(dialog.target.as_str()))
+                }else{status.is_some_and(|s|s.child("plan").is_some_and(|p|p.text("id")!=Some(dialog.target.as_str())))};
                 if self.page != "settings" || !self.companion_note.is_empty() || status.as_ref().is_some_and(|status| {
-                    status.flag("running") == Some(true) || status.child("plan").is_some_and(|plan| plan.text("id") != Some(dialog.target.as_str()))
-                }) {
+                    status.flag("running") == Some(true)
+                }) || stale {
                     self.cancel_dialog(ui);
                     self.toast(ui, "error", &self.lang.text("The component update plan changed. Check again."));
                     return;

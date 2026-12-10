@@ -697,10 +697,18 @@ pub fn pending_component_plan(snapshot: &Json) -> Option<Json> {
     let status=snapshot.child("componentUpdates")?;
     let plan=status.child("plan")?;
     let id=plan.text("id")?;
-    if status.flag("running")==Some(true) || plan.flag("nativeApplySupported")!=Some(true)
+    if status.flag("running")==Some(true) || plan.flag("nativeApplySupported")!=Some(true) || component_plan_expired(plan)
         || status.child("result").and_then(|result|result.text("planId"))==Some(id)
         || !plan.items("items").iter().any(|item|item.text("state")==Some("ready")) {return None;}
     Some(plan.clone())
+}
+
+/// Share the installed-runtime approval window with the badge and Update all.
+/// Older projections without a timestamp retain their legacy behavior.
+pub(crate) fn component_plan_expired(plan:&Json)->bool {
+    plan.text("createdAt").is_some_and(|at|chrono::DateTime::parse_from_rfc3339(at).ok()
+        .is_none_or(|at| !(0..crate::core_components::RUNTIME_UPDATE_MAX_AGE.as_secs() as i64)
+            .contains(&chrono::Utc::now().signed_duration_since(at).num_seconds())))
 }
 
 pub fn top_status(snapshot: &Json, t: &crate::i18n::Lang) -> Option<(String, String)> {

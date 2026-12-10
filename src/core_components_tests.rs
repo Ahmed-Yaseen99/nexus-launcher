@@ -194,3 +194,59 @@ fn scoped_backend_review_is_separate_and_expires_before_apply() {
     assert!(planner.status(&state)["backend"].is_null());
     assert!(!planner.applying());
 }
+
+#[test]
+fn startup_component_discovery_projects_separate_backend_and_runtime_cards() {
+    let root=Path::new("/fixture/runtime");
+    let data=json!({"settings":{"runtimeRoot":root}});
+    let backend=json!({"id":"backend","component":"backend","state":"ready","targetVersion":"0.2.22"});
+    let ready=json!({"id":"runtime-nexus","component":"runtime","state":"ready","currentVersion":"old","targetVersion":"new","channel":"stable"});
+    let deferred=json!({"id":"runtime-nexus-cachyos","component":"runtime","state":"deferred","currentVersion":"old-cachy","channel":"stable",
+        "targetVersion":"new-cachy","targetCandidateSha256":"c".repeat(64),"reason":"Requires a newer SDK"});
+    let created=chrono::Utc::now().to_rfc3339();
+    let plan=json!({"id":"startup-fixture","createdAt":created,"nativeApplySupported":true,
+        "items":[backend,ready,deferred],"backendReview":{"version":"0.2.22","sdk":"0.2.22","token":"b".repeat(64)}});
+    let target=ApprovedRelease {family:"nexus",root:root.into(),tag:"new".into(),candidate_sha256:"a".repeat(64),
+        prerelease:false,allow_prerelease:false,exact_channel:Some(false),active_pointer:Some("d".repeat(64))};
+    let mut p=Planner::default();
+    let reply=plan.clone();
+    p.job=Some(Job{request:"startup-check".into(),root:Some(root.into()),kind:CheckKind::Batch,
+        cancel:Arc::new(AtomicBool::new(false)),worker:Some(std::thread::spawn(move||Ok((reply,vec![target]))))});
+    let deadline=std::time::Instant::now()+Duration::from_secs(2);
+    while !p.ready(){assert!(std::time::Instant::now()<deadline);std::thread::yield_now();}
+    let plan=p.poll(&data).unwrap().1.unwrap();
+    assert_eq!(plan["id"],"startup-fixture");
+    let view=p.status(&data);
+    assert_eq!(view["plan"],plan);
+    let backend_plan=&view["backend"]["plan"];
+    assert_ne!(backend_plan["id"],plan["id"]);
+    assert_eq!(backend_plan["scope"],"backend");
+    assert_eq!(backend_plan["items"],json!([backend]));
+    assert_eq!(backend_plan["backendReview"],plan["backendReview"]);
+    let wrong=Path::new("/never-used");
+    assert!(p.start_batch(wrong,"wrong",&data,&[backend_plan["id"].clone(),json!("runtime-nexus")],false).is_err());
+    let reviews=p.reviews();
+    assert_eq!(reviews["nexus"]["available"]["version"],"new");
+    assert_eq!(reviews["nexus"]["compatible"],true);
+    let cachy=&reviews["nexus-cachyos"];
+    assert_eq!(cachy["available"]["version"],"new-cachy");
+    assert_eq!(cachy["compatible"],false);assert_eq!(cachy["error"],"Requires a newer SDK");
+    assert!(p.approve_install(&data,&[json!("nexus-cachyos"),json!("c".repeat(64)),json!({"allowCachyos":true,"allowPrerelease":false}),plan["id"].clone()]).is_err());
+    assert!(p.approve_install(&data,&[json!("nexus-cachyos"),json!("c".repeat(64)),json!({"allowCachyos":true,"allowPrerelease":false})]).is_err());
+    p.last.as_mut().unwrap().1["createdAt"]=(chrono::Utc::now()-chrono::Duration::minutes(6)).to_rfc3339().into();
+    assert!(p.start_batch(wrong,"expired",&data,&[plan["id"].clone()],false).unwrap_err().to_string().contains("expired"));
+    assert!(!p.applying());
+    p.clear_batch_plan();
+    assert!(p.status(&data)["backend"].is_null());
+
+    let mut explicit=backend_plan.clone();explicit["id"]="explicit-backend".into();
+    p.backend_plan=Some((std::time::Instant::now(),explicit.clone()));
+    p.clear_batch_plan();
+    p.job=Some(Job{request:"metadata-unavailable".into(),root:Some(root.into()),kind:CheckKind::Batch,
+        cancel:Arc::new(AtomicBool::new(false)),worker:Some(std::thread::spawn(||Ok((json!({"id":"other-batch","nativeApplySupported":false,
+            "items":[{"id":"backend","component":"backend","state":"deferred"}]}),Vec::new()))))});
+    let deadline=std::time::Instant::now()+Duration::from_secs(2);
+    while !p.ready(){assert!(std::time::Instant::now()<deadline);std::thread::yield_now();}
+    assert!(p.poll(&data).unwrap().1.is_ok());
+    assert_eq!(p.status(&data)["backend"]["plan"],explicit);
+}

@@ -1944,26 +1944,79 @@ fn loading_speed_xbox_activity_reopens_without_a_second_request_and_never_crosse
 #[test]
 fn native_updates_run_once_per_start_and_show_ready_plan_without_modal() {
     use serde_json::{json,Value};
+    use slint::Model;
     let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     let clock=Rc::new(Cell::new(Duration::ZERO));
     slint::platform::set_platform(Box::new(ScenePlatform{window,clock})).unwrap();
     let ui=crate::generated::App::new().unwrap();
     let mut c=Controller::new(crate::i18n::Lang::new("en"));
-    c.implemented.extend(["component-updates-plan".into(),"component-updates-apply".into()]);
+    c.implemented.extend(["component-updates-plan","component-updates-apply","component-updates-retry","runtime-family-install"].map(str::to_owned));
     let (wire,frames)=crate::wire::Wire::capturing_for_tests();
-    let mut snap=json!({"settings":{"firstRunCompleted":true},"games":[],"componentUpdates":{"running":false}});
+    let mut snap=json!({"settings":{"firstRunCompleted":true,"runtimeRoot":"/owned/update-fixture"},"games":[],"componentUpdates":{"running":false}});
     c.apply_snapshot(&ui,&snap);c.initial(&ui,&wire);c.initial(&ui,&wire);
     let request:Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
     assert_eq!(request["method"],"component-updates-plan");assert!(frames.try_recv().is_err());
-    let plan=json!({"id":"review-one","nativeApplySupported":true,"items":[
-        {"id":"runtime-nexus","component":"runtime","label":"Standard runtime","state":"ready","targetVersion":"verified-next"}
+    let created=chrono::Utc::now().to_rfc3339();
+    let plan=json!({"id":"review-one","createdAt":created,"nativeApplySupported":true,"items":[
+        {"id":"runtime-nexus","component":"runtime","label":"Standard runtime","state":"ready","targetVersion":"verified-next"},
+        {"id":"backend","component":"backend","label":"Backend","state":"ready","targetVersion":"0.2.22"}
     ]});
-    snap["componentUpdates"]["plan"]=plan.clone();c.apply_snapshot(&ui,&snap);
+    snap["componentUpdates"]["plan"]=plan.clone();
+    snap["componentUpdates"]["backend"]["plan"]=json!({"id":"review-one-backend","scope":"backend","createdAt":created,"nativeApplySupported":true,"items":[plan["items"][1]]});
+    snap["runtimeReleaseReviews"]=json!({
+        "nexus":{"id":"nexus","planId":"review-one","createdAt":created,"runtimeRoot":"/owned/update-fixture","installSupported":true,"updateAvailable":true,"compatible":true,"available":{"version":"verified-next","candidateSha256":"a".repeat(64)}},
+        "nexus-cachyos":{"id":"nexus-cachyos","planId":"review-one","createdAt":created,"runtimeRoot":"/owned/update-fixture","installSupported":true,"updateAvailable":true,"compatible":false,"available":{"version":"cachy-next"},"error":"Requires a newer SDK"}
+    });
+    c.page="settings".into();c.apply_snapshot(&ui,&snap);
     let id=request["id"].as_str().unwrap();wire.complete_request(id);c.response(&ui,&wire,id,true,&plan,None);
     assert!(ui.get_show_update());assert!(c.dialog.is_none());
+    assert!(ui.get_settings_update_all_visible());
+    assert!(ui.get_settings_backend_update_enabled());
+    let rows=ui.get_settings_runtime_families();
+    let ready_row=rows.row_data(0).unwrap();assert_eq!(ready_row.install_label,"Update");assert!(ready_row.install_enabled);
+    let deferred=rows.row_data(1).unwrap();assert_eq!(deferred.install_label,"Update");assert!(!deferred.install_enabled);
+    assert!(deferred.detail.contains("Requires a newer SDK"));assert!(deferred.detail.contains("cachy-next"));
+    let ready=&crate::domain::connection::Connection::Ready;
+    c.intent(&ui,&wire,"fixture",ready,"runtime-install-release","nexus-cachyos","");
+    assert!(c.dialog.is_none());assert!(frames.try_recv().is_err());
     c.intent(&ui,&wire,"fixture",&crate::domain::connection::Connection::Ready,"open-component-updates","", "");
     assert_eq!(c.page,"settings");assert_eq!(ui.get_dialog_confirm(),"Update all");
     assert!(frames.try_recv().is_err(),"indicator uses the reviewed plan without a second network check");
+    c.intent(&ui,&wire,"fixture",ready,"dialog-cancel","","");
+    c.intent(&ui,&wire,"fixture",ready,"settings-backend-update","","");
+    assert_eq!(ui.get_dialog_confirm(),"Update backend");assert!(frames.try_recv().is_err());
+    c.intent(&ui,&wire,"fixture",ready,"dialog-confirm","","");
+    let request:Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+    assert_eq!(request["method"],"component-updates-apply");assert_eq!(request["args"],json!(["review-one-backend"]));
+    let report=json!({"planId":"review-one-backend","items":[{"id":"backend","outcome":"failed-before-commit","committed":false,"retryable":true}]});
+    snap["componentUpdates"]["backend"]["result"]=report.clone();c.apply_snapshot(&ui,&snap);
+    let id=request["id"].as_str().unwrap();wire.complete_request(id);c.response(&ui,&wire,id,true,&report,None);
+    assert_eq!(ui.get_dialog_confirm(),"Retry component");
+    c.intent(&ui,&wire,"fixture",ready,"dialog-confirm","","");
+    let request:Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+    assert_eq!(request["method"],"component-updates-retry");assert_eq!(request["args"],json!(["review-one-backend","backend"]));
+    assert!(frames.try_recv().is_err());
+}
+
+#[test]
+fn expired_component_discovery_is_refreshed_once_on_opening_settings() {
+    use serde_json::{json,Value};
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(ScenePlatform{window,clock:Rc::new(Cell::new(Duration::ZERO))})).unwrap();
+    let ui=crate::generated::App::new().unwrap();
+    let mut c=Controller::new(crate::i18n::Lang::new("en"));
+    c.implemented.push("component-updates-plan".into());
+    let expired=(chrono::Utc::now()-chrono::Duration::minutes(6)).to_rfc3339();
+    let state=json!({"settings":{"firstRunCompleted":true},"componentUpdates":{"plan":{"id":"expired","createdAt":expired,"nativeApplySupported":true,
+        "items":[{"id":"backend","component":"backend","label":"Backend","state":"ready","targetVersion":"0.2.22"}]}}});
+    c.apply_snapshot(&ui,&state);assert!(!ui.get_show_update());assert!(!ui.get_settings_update_all_visible());
+    let (wire,frames)=crate::wire::Wire::capturing_for_tests();
+    for _ in 0..2{c.navigate_live(&ui,&wire,"settings");}
+    let request:Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+    assert_eq!(request["method"],"component-updates-plan");assert_eq!(request["args"],json!([]));
+    assert!(frames.try_recv().is_err());
+    let id=request["id"].as_str().unwrap();wire.complete_request(id);c.response(&ui,&wire,id,true,&json!({"id":"fresh"}),None);
+    assert!(c.dialog.is_none());
 }
 
 #[test]
