@@ -6975,8 +6975,7 @@ impl Controller {
         let t = &self.lang;
         ControllerMode::ALL.into_iter().map(|mode| {
             let label = match mode {
-                ControllerMode::Inherit if self.controller_default(key) => t.text_cs("Use global default (currently on)", "Převzít globální nastavení (zapnuto)"),
-                ControllerMode::Inherit => t.text_cs("Use global default (currently off)", "Převzít globální nastavení (vypnuto)"),
+                ControllerMode::Inherit => t.text_cs("Use global default", "Převzít globální nastavení"),
                 ControllerMode::Enabled => t.text_cs("Enabled (this game only)", "Zapnuto (jen pro tuto hru)"),
                 ControllerMode::Disabled => t.text_cs("Disabled (this game only)", "Vypnuto (jen pro tuto hru)"),
             };
