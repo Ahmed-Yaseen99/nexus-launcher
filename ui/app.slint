@@ -284,6 +284,17 @@ export component App inherits Window {
     in property <string> settings-player-login-label;
     in property <bool> settings-player-login-visible;
     in property <bool> settings-player-login-enabled;
+    in property <bool> settings-saved-player-visible;
+    in property <bool> settings-saved-player-open;
+    in property <bool> settings-saved-player-enable-visible;
+    in property <bool> settings-saved-player-hide-visible;
+    in property <bool> settings-saved-player-actions-enabled;
+    in property <string> settings-saved-player-check-label;
+    in property <string> settings-saved-player-enable-label;
+    in property <string> settings-saved-player-hide-label;
+    in property <string> settings-saved-player-note;
+    in property <[string]> settings-saved-player-names;
+    in property <string> settings-saved-player-active;
     in property <bool> settings-saved-management-visible;
     in property <bool> settings-saved-management-enabled;
     in property <bool> settings-saved-management-busy;
@@ -1270,7 +1281,18 @@ export component App inherits Window {
                     player-logout-busy: root.settings-player-logout-busy;
                     player-login-label: root.settings-player-login-label;
                     player-login-visible: root.settings-player-login-visible;
-                    player-login-enabled: root.settings-player-login-enabled;
+                     player-login-enabled: root.settings-player-login-enabled;
+                     saved-player-visible: root.settings-saved-player-visible;
+                     saved-player-open: root.settings-saved-player-open;
+                     saved-player-enable-visible: root.settings-saved-player-enable-visible;
+                     saved-player-hide-visible: root.settings-saved-player-hide-visible;
+                     saved-player-actions-enabled: root.settings-saved-player-actions-enabled;
+                     saved-player-check-label: root.settings-saved-player-check-label;
+                     saved-player-enable-label: root.settings-saved-player-enable-label;
+                     saved-player-hide-label: root.settings-saved-player-hide-label;
+                     saved-player-note: root.settings-saved-player-note;
+                     saved-player-names: root.settings-saved-player-names;
+                     saved-player-active: root.settings-saved-player-active;
                     saved-management-visible: root.settings-saved-management-visible;
                     saved-management-enabled: root.settings-saved-management-enabled;
                     saved-management-busy: root.settings-saved-management-busy;
@@ -1450,7 +1472,12 @@ export component App inherits Window {
                     account-login => { root.intent("settings-account-sign-in", "", ""); }
                     account-logout => { root.intent("settings-account-sign-out", "", ""); }
                     player-logout => { root.intent("settings-player-sign-out", "", ""); }
-                    player-login => { root.intent("settings-player-sign-in", "", ""); }
+                     player-login => { root.intent("settings-player-sign-in", "", ""); }
+                     saved-player-check => { root.intent("settings-players-read", "", ""); }
+                     saved-player-enable => { root.intent("settings-players-enable", "", ""); }
+                     saved-player-hide => { root.intent("settings-players-hide", "", ""); }
+                     saved-player-use(name) => { root.intent("settings-player-use", name, ""); }
+                     saved-player-forget(name) => { root.intent("settings-player-forget", name, ""); }
                     saved-management-clicked => { root.intent("settings-account-management", "", ""); }
                     saved-use(account) => { root.intent("settings-saved-use",account,""); }
                     saved-forget(account) => { root.intent("settings-saved-forget",account,""); }

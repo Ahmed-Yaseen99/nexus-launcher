@@ -122,6 +122,12 @@ pub(crate) fn sign_in_cli(owner: u32) -> io::Result<File> {
     pinned_role(owner, "sign-in", "signin-package", "xodus-cli")
 }
 
+pub(crate) fn saved_players_cli(owner: u32) -> io::Result<Option<File>> {
+    if let Some(file)=crate::core_managed_backend::member("xodus-cli",owner)? {return Ok(Some(file));}
+    if UNIFIED_BACKEND {return pinned_role_in(backend_root(owner)?,owner,"backend-cli","package","xodus-cli").map(Some);}
+    Ok(None)
+}
+
 pub(crate) fn reauth_cli(owner: u32) -> io::Result<File> {
     pinned_role(owner, "reauthentication", "reauth-package", "xodus-cli")
 }

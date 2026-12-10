@@ -348,6 +348,8 @@ pub struct Controller {
     browser_chooser: Option<(crate::platform::browser_chooser::Chooser,Vec<Value>)>,
     signin_after_browser:Option<(String,Vec<Value>)>,
     saved_list_attempted:bool,
+    saved_players_expanded:bool,
+    saved_players_attempted:bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -852,6 +854,8 @@ impl Controller {
             browser_chooser: None,
             signin_after_browser:None,
             saved_list_attempted:false,
+            saved_players_expanded:false,
+            saved_players_attempted:false,
         }
     }
 
@@ -1013,6 +1017,10 @@ impl Controller {
             self.saved_list_attempted=true;
             let _=self.send(ui,wire,crate::core_saved_accounts::READ,Vec::new(),"saved-account-list");
         }
+        if self.saved_players_expanded && !self.saved_players_attempted && self.saved_player_management() && !self.account_busy() {
+            self.saved_players_attempted=true;
+            let _=self.send(ui,wire,crate::core_saved_players::READ,Vec::new(),"saved-players-list");
+        }
         if self.page=="settings" && !self.offline_permissions.attempted {self.check_offline_permissions(ui,wire);}
         use std::sync::mpsc::TryRecvError;
         let Some((reply, method)) = &self.game_folder_result else { return };
@@ -1045,6 +1053,7 @@ impl Controller {
     pub fn account_busy(&self) -> bool {
         AuthVm::from_json(&self.snapshot).running || self.browser_chooser.is_some()
             || self.pending.values().any(|method| matches!(method.as_str(), "login" | crate::core_logout::METHOD | "account-refresh" | "set-signin-browser" | crate::core_saved_accounts::READ))
+            || self.pending.values().any(|method| crate::core_saved_players::METHODS.contains(&method.as_str()))
             || self.saved_management_busy()
     }
 
@@ -1163,6 +1172,49 @@ impl Controller {
     pub(crate) fn saved_actions_enabled(&self)->bool {
         self.saved_management_open() && !self.account_busy() && AuthVm::from_json(&self.snapshot).stored.is_some()
     }
+    pub(crate) fn saved_player_management(&self) -> bool {
+        self.page=="settings" && self.has_snapshot && !self.wizard_active() && self.companion_note.is_empty()
+            && self.implemented(crate::core_saved_players::READ)
+            && self.snapshot.flag("savedPlayersSupported")==Some(true)
+            && AuthVm::from_json(&self.snapshot).stored.is_some()
+    }
+    pub(crate) fn saved_players(&self) -> Option<&Json> {
+        if !self.saved_players_expanded {return None;}
+        let auth=self.snapshot.child("auth")?;
+        let status=auth.child("savedPlayers")?;
+        let scope=json!(status.text("scope"));
+        let vm=AuthVm::from_json(&self.snapshot);
+        (self.saved_player_management() && crate::core_saved_players::valid_scope(&scope).is_some()
+            && status.text("store")==vm.username.as_deref() && status.text("active")==vm.player.as_deref()).then_some(status)
+    }
+    pub(crate) fn saved_players_expanded(&self) -> bool {
+        self.saved_player_management() && self.saved_players_expanded
+    }
+    fn saved_player_args(&self, method:&str, target:&str) -> Option<Vec<Value>> {
+        if self.account_busy() || !self.implemented(method) {return None;}
+        let status=self.saved_players()?;
+        let scope=json!(status.text("scope")?);
+        if method==crate::core_saved_players::ENABLE {
+            return (status.flag("enabled")==Some(false) && target.is_empty()).then_some(vec![scope]);
+        }
+        if status.flag("enabled")!=Some(true) || status.text("active")==Some(target)
+            || !status.items("accounts").iter().any(|row|row.as_str()==Some(target)) {return None;}
+        Some(vec![json!(target),scope])
+    }
+    fn confirm_saved_player(&mut self,ui:&App,method:&str,target:&str) {
+        if self.dialog.is_some() {return;}
+        let Some(args)=self.saved_player_args(method,target) else {return;};
+        let forgetting=method==crate::core_saved_players::FORGET;
+        let title=if forgetting {self.lang.text_cs("Forget this player","Zapomenout hráče")} else {self.lang.text_cs("Switch Xbox player","Přepnout Xbox hráče")};
+        let detail=if forgetting {
+            self.lang.text_cs("Remove this saved sign-in from this device. Existing saves and the Store account stay unchanged.","Odstraní uložené přihlášení z tohoto zařízení. Savy a Store účet se nezmění.")
+        } else {
+            self.lang.text_cs("This changes the Xbox profile for play, achievements and cloud saves. The Store account and licenses stay unchanged.","Změní Xbox profil pro hraní, achievementy a cloudové savy. Store účet a licence se nezmění.")
+        };
+        self.dialog=Some(DialogState{kind:if forgetting {"saved-player-forget"}else{"saved-player-use"}.into(),target:Value::Array(args).to_string(),
+            title:title.clone(),detail:format!("{target}\n\n{detail}"),cancel:self.lang.text("Cancel"),confirm:Some(title),danger:None,busy:false});
+        self.paint(ui);
+    }
     fn saved_mutation_args(&self,method:&str,target:&str)->Option<Vec<Value>> {
         if !self.saved_actions_enabled() || !self.implemented(method) {return None;}
         let auth=AuthVm::from_json(&self.snapshot);
@@ -1212,7 +1264,7 @@ impl Controller {
 
     pub(crate) fn can_cancel_sign_in(&self)->bool {
         let Some(auth)=self.snapshot.child("auth") else {return false;};
-        auth.flag("running")==Some(true) && !matches!(auth.text("action"),Some(crate::core_logout::METHOD|crate::core_saved_accounts::READ))
+        auth.flag("running")==Some(true) && !matches!(auth.text("action"),Some(crate::core_logout::METHOD|crate::core_saved_accounts::READ|crate::core_saved_players::READ))
             && !self.account_request_pending(crate::core_logout::METHOD) && self.implemented(crate::domain::wire::CANCEL_LOGIN)
     }
     fn signout_args(&self,player_only:bool)->Option<Vec<Value>> {
@@ -1365,6 +1417,7 @@ impl Controller {
     /// would report, so the UI can show it truthfully.
     fn known_channel(method:&str)->bool{
         crate::domain::wire::INVOKE_CHANNELS.contains(&method)
+        || crate::core_saved_players::METHODS.contains(&method)
         || matches!(method, crate::core_catalog::ARTWORK | crate::core_social::GAME_INBOX_PREVIEW)
          || matches!(method,"shutdown"|crate::domain::wire::FINISH_LOCAL_SETUP|crate::domain::wire::CANCEL_LOGIN|crate::domain::wire::SET_SIGNIN_BROWSER|crate::domain::wire::SET_STORE_MARKET|crate::domain::wire::SET_LIBRARY_FILTERS|crate::domain::wire::ACKNOWLEDGE_CLOUD_WARNING|crate::domain::wire::CREDENTIAL_PROVIDER_STATUS|GAME_FOLDER|SAVE_FOLDER|DOWNLOAD_FOLDER|RUNTIME_FOLDER|BACKEND_FOLDER|EXPORT_FOLDER_SHORTCUT|EXPORT_DETAIL_SHORTCUT|EXPORT_APPLICATION_SHORTCUT|EXPORT_DESKTOP_SHORTCUT|EXPORT_STEAM_SHORTCUT)
         || matches!(method,"xbox-social-profile"|crate::core_saved_accounts::READ|crate::core::GAME_REMOVAL_PREVIEW|crate::core::GAME_DELETE_FILES)
@@ -2162,6 +2215,17 @@ impl Controller {
             }
             self.paint(ui);return;
         }
+        if crate::core_saved_players::METHODS.contains(&method.as_str()) {
+            if !ok {
+                let message=error.and_then(|e|e["message"].as_str()).unwrap_or("Saved Xbox players could not be checked.");
+                self.toast(ui,"error",&self.lang.text(message));
+            } else if method==crate::core_saved_players::USE {
+                self.toast(ui,"success",&self.lang.text_cs("Xbox player switched.","Xbox hráč přepnut."));
+            } else if method==crate::core_saved_players::FORGET {
+                self.toast(ui,"success",&self.lang.text_cs("Saved Xbox player forgotten.","Uložený Xbox hráč byl zapomenut."));
+            }
+            self.paint(ui);return;
+        }
         if method==crate::core_logout::METHOD {
             let player_only=label=="sign-out-player";
             if ok && result["player"].is_null() && (result["stored"]==false || (player_only && result["stored"]==true)) {
@@ -2900,6 +2964,11 @@ impl Controller {
         if before_auth.username!=next_auth.username || before_auth.stored!=next_auth.stored
             || (before_auth.saved_accounts_enabled.is_some() && next_auth.saved_accounts_enabled.is_none() && !next_auth.running) {
             self.saved_list_attempted=false;
+        }
+        if before_auth.username!=next_auth.username || before_auth.player!=next_auth.player || before_auth.stored!=next_auth.stored
+            || (self.snapshot.child("auth").and_then(|a|a.child("savedPlayers")).is_some()
+                && next.child("auth").and_then(|a|a.child("savedPlayers")).is_none() && !next_auth.running) {
+            self.saved_players_attempted=false;
         }
         if self.expanded_download.as_deref().is_some_and(|id| {
             !next.items("downloads").iter().any(|row| row.text("id") == Some(id))
@@ -3786,9 +3855,27 @@ impl Controller {
             "settings-account-management" if ready=>self.manage_saved_accounts(ui,wire),
             "settings-saved-use" if ready=>self.request_saved_mutation(ui,crate::core_saved_accounts::USE,target),
             "settings-saved-forget" if ready=>self.request_saved_mutation(ui,crate::core_saved_accounts::FORGET,target),
+            "settings-players-read" if ready && self.saved_player_management() && !self.account_busy()=>{
+                self.saved_players_expanded=true;
+                self.saved_players_attempted=true;
+                if let Err(message)=self.send(ui,wire,crate::core_saved_players::READ,Vec::new(),"saved-players-list") {self.toast(ui,"error",&message);}
+                self.paint(ui);
+            }
+            "settings-players-hide" if ready=>{
+                self.saved_players_expanded=false;
+                self.paint(ui);
+            }
+            "settings-players-enable" if ready=>{
+                if let Some(args)=self.saved_player_args(crate::core_saved_players::ENABLE,"") {
+                    if let Err(message)=self.send(ui,wire,crate::core_saved_players::ENABLE,args,"saved-players-enable") {self.toast(ui,"error",&message);}
+                    self.paint(ui);
+                }
+            }
+            "settings-player-use" if ready=>self.confirm_saved_player(ui,crate::core_saved_players::USE,target),
+            "settings-player-forget" if ready=>self.confirm_saved_player(ui,crate::core_saved_players::FORGET,target),
             "settings-account-sign-out" if ready=>self.request_signout(ui,false),
             "settings-player-sign-out" if ready=>self.request_signout(ui,true),
-            "settings-player-sign-in" if ready && self.saved_management_open() && !self.account_busy()=>{
+            "settings-player-sign-in" if ready && (self.saved_management_open() || self.saved_players().is_some()) && !self.account_busy()=>{
                 if let Some(args)=self.player_signin_args() {self.begin_signin_browser(ui,args);}
             }
             "settings-offline-refresh" if ready=>self.check_offline_permissions(ui,wire),
@@ -6360,6 +6447,17 @@ impl Controller {
                         self.toast(ui,"error",&self.lang.text(&reason));
                     }
                 } else {self.toast(ui,"error",&self.lang.text("The active accounts changed. Refresh the list."));}
+                self.paint(ui);
+            }
+            "saved-player-use"|"saved-player-forget" if dialog.confirm.is_some()=>{
+                self.dialog=None;
+                let method=if dialog.kind=="saved-player-forget" {crate::core_saved_players::FORGET} else {crate::core_saved_players::USE};
+                let captured=serde_json::from_str::<Vec<Value>>(&dialog.target).ok();
+                let current=captured.as_ref().and_then(|args|args.first()).and_then(Value::as_str)
+                    .and_then(|target|self.saved_player_args(method,target));
+                if let Some(args)=current.filter(|args|Some(args)==captured.as_ref()) {
+                    if let Err(message)=self.send(ui,wire,method,args,method) {self.toast(ui,"error",&message);}
+                } else {self.toast(ui,"error",&self.lang.text_cs("The player list changed. Check it again.","Seznam hráčů se změnil. Zkontroluj ho znovu."));}
                 self.paint(ui);
             }
             "signout-confirm"|"player-signout-confirm" if dialog.confirm.is_some()=>{

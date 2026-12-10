@@ -19,6 +19,7 @@ mod core_queue_history;
 mod core_account;
 mod core_logout;
 mod core_saved_accounts;
+mod core_saved_players;
 mod core_offline_status;
 mod core_offline_cache;
 mod core_offline_launch;

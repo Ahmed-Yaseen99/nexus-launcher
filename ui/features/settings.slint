@@ -76,6 +76,22 @@ export component SettingsPage inherits Rectangle {
     in property <string> player-login-label;
     in property <bool> player-login-visible;
     in property <bool> player-login-enabled;
+    in property <bool> saved-player-visible;
+    in property <bool> saved-player-open;
+    in property <bool> saved-player-enable-visible;
+    in property <bool> saved-player-hide-visible;
+    in property <bool> saved-player-actions-enabled;
+    in property <string> saved-player-check-label;
+    in property <string> saved-player-enable-label;
+    in property <string> saved-player-hide-label;
+    in property <string> saved-player-note;
+    in property <[string]> saved-player-names;
+    in property <string> saved-player-active;
+    callback saved-player-check;
+    callback saved-player-enable;
+    callback saved-player-hide;
+    callback saved-player-use(string);
+    callback saved-player-forget(string);
     in property <bool> saved-management-visible;
     in property <bool> saved-management-enabled;
     in property <bool> saved-management-busy;
@@ -575,7 +591,7 @@ export component SettingsPage inherits Rectangle {
                 }
             }
 
-            if root.saved-management-open && (root.player-logout-visible || root.player-login-visible): SettingsCard {
+            if root.player-logout-visible || root.player-login-visible || root.saved-player-visible: SettingsCard {
                 height: player-body.preferred-height + 48px;
                 player-body := VerticalLayout {
                     x: 24px; y: 24px; width: parent.width - 48px; height: self.preferred-height; spacing: 12px;
@@ -584,6 +600,24 @@ export component SettingsPage inherits Rectangle {
                         spacing: 10px; alignment: start;
                         if root.player-login-visible: PrimaryButton { label: root.player-login-label; enabled: root.player-login-enabled; focus-id: 6136; clicked => { root.player-login(); } }
                         if root.player-logout-visible: SecondaryButton { label: root.player-logout-label; enabled: root.player-logout-enabled; busy: root.player-logout-busy; focus-id: 6135; clicked => { root.player-logout(); } }
+                    }
+                    if root.saved-player-visible: HorizontalLayout {
+                        alignment: start;
+                        spacing: 10px;
+                        SecondaryButton { label: root.saved-player-check-label; enabled: root.saved-player-actions-enabled; focus-id: 18600; clicked => { root.saved-player-check(); } }
+                        if root.saved-player-hide-visible: SecondaryButton { label: root.saved-player-hide-label; enabled: root.saved-player-actions-enabled; focus-id: 18602; clicked => { root.saved-player-hide(); } }
+                    }
+                    if root.saved-player-open: Text { text: root.saved-player-note; color: Tokens.muted; font-size: 12px; wrap: word-wrap; }
+                    if root.saved-player-enable-visible: HorizontalLayout {
+                        alignment: start;
+                        SecondaryButton { label: root.saved-player-enable-label; enabled: root.saved-player-actions-enabled; focus-id: 18601; clicked => { root.saved-player-enable(); } }
+                    }
+                    for player[i] in root.saved-player-names: HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: player; horizontal-stretch: 1; min-width: 20px; overflow: elide; color: Tokens.text; font-size: 13px; vertical-alignment: center; }
+                        if player == root.saved-player-active: Text { text: root.saved-current-label; color: Tokens.muted; vertical-alignment: center; height: 44px; }
+                        if player != root.saved-player-active: SecondaryButton { label: root.saved-use-label; enabled: root.saved-player-actions-enabled; focus-id: 18400 + i; clicked => { root.saved-player-use(player); } }
+                        if player != root.saved-player-active: SecondaryButton { label: root.saved-forget-label; enabled: root.saved-player-actions-enabled; focus-id: 18500 + i; clicked => { root.saved-player-forget(player); } }
                     }
                 }
             }

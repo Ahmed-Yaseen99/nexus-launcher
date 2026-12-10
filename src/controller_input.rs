@@ -20,7 +20,12 @@ impl Controller{
    "library"=>{ids.extend(2200..2215);if ui.get_library_has_more(){ids.insert(2990);}if !ui.get_library_show_sort(){ids.remove(&2212);}for row in ui.get_library_rows().iter(){for card in row.cards.iter(){ids.extend([card.focus_id,card.action_id,card.menu_id]);}}},
    "store"=>{if !ui.get_store_search_mode(){ids.extend((0..ui.get_store_featured_ids().row_count()).map(|i|3100+i as i32));}if !ui.get_store_error().is_empty(){ids.insert(3200);}if ui.get_store_has_more(){ids.insert(3300);}for row in ui.get_store_rows().iter(){for card in row.cards.iter(){ids.extend([card.focus_id,card.action_id]);}}},
    "downloads"=>{ids.extend([5097,5098]);ids.extend(ui.get_queue_update_rows().iter().filter(|row|row.enabled).map(|row|row.focus_id));if ui.get_queue_show_clear()&&ui.get_queue_clear_enabled(){ids.insert(5099);}for row in ui.get_queue_rows().iter(){if row.show_pause&&row.pause_enabled&&!row.pause_busy{ids.insert(row.pause_id);}if row.show_cancel&&!row.cancel_busy{ids.insert(row.cancel_id);}if row.show_retry&&row.retry_enabled{ids.insert(row.retry_id);}if !row.log.is_empty(){ids.insert(row.log_id);}if row.show_folder&&row.folder_enabled{ids.insert(row.folder_id);}if row.show_remove&&!row.busy{ids.insert(row.remove_id);}}},
-    "settings"=>{ids.extend(6100..6200);ids.insert(6690);if ui.get_settings_library_restore_visible(){ids.insert(6691);}for row in ui.get_settings_library_locations().iter(){if !row.is_default&&row.available{ids.insert(row.default_focus_id);}if row.removable{ids.insert(row.remove_focus_id);}}},_=>(),
+     "settings"=>{ids.extend(6100..6200);ids.insert(6690);if ui.get_settings_library_restore_visible(){ids.insert(6691);}for row in ui.get_settings_library_locations().iter(){if !row.is_default&&row.available{ids.insert(row.default_focus_id);}if row.removable{ids.insert(row.remove_focus_id);}}
+         if ui.get_settings_saved_player_visible(){ids.insert(18600);}
+         if ui.get_settings_saved_player_enable_visible(){ids.insert(18601);}
+         if ui.get_settings_saved_player_hide_visible(){ids.insert(18602);}
+         for (i,name) in ui.get_settings_saved_player_names().iter().take(64).enumerate(){if name!=ui.get_settings_saved_player_active(){ids.extend([18400+i as i32,18500+i as i32]);}}
+     },_=>(),
   }ids.remove(&0);ids
  }
   fn collect_pad_layout(&self,ui:&App)->Layout {

@@ -622,6 +622,8 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
     methods.extend([crate::core_game_invite::SEND,crate::core_game_invite::ACCEPT,crate::core_game_invite::CHOOSE,crate::core_game_invite::CANCEL]);
     methods.extend(["check-game-updates","stop-game-update-check","game-update-preview"]);
     methods.extend([crate::domain::wire::SAVE_FOLDER,crate::domain::wire::RUNTIME_FOLDER,crate::domain::wire::BACKEND_FOLDER,crate::domain::wire::SET_SIGNIN_BROWSER,crate::core_logout::METHOD,crate::core_saved_accounts::READ,crate::core_saved_accounts::USE,crate::core_saved_accounts::FORGET]);
+    data["savedPlayersSupported"]=crate::core_saved_players::available(profile).into();
+    methods.extend(crate::core_saved_players::METHODS.iter().copied());
     if crate::core_login::can_offer() { methods.extend(["login", "cancel-login"]); }
     methods.extend(["game-runtime-readiness","game-launch-options","install-game-vc-runtime","launch-game","cancel-game"]);
     send(json!({"v":wire::VERSION,"kind":"ready","protocol":wire::PROTOCOL,
@@ -633,6 +635,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             match result {
                 Ok(()) => {
                     data["backendBootstrap"]="ready".into();
+                    data["savedPlayersSupported"]=crate::core_saved_players::available(profile).into();
                     data["credentialStore"]=snapshot(profile)?["credentialStore"].clone();
                     data["downloadBandwidth"]=json!({"available":true});
                     components.refresh_review_compatibility();
@@ -1025,6 +1028,37 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                             send(json!({"v":wire::VERSION,"kind":"response","id":active.id,"ok":false,"error":{
                                 "code":"SAVED_ACCOUNTS_UNAVAILABLE","message":error.to_string(),"retryable":false}}))?;
                         }
+                    }
+                }
+                crate::core_login::Event::SavedPlayers(result)=>{
+                    let active=login.take().unwrap();
+                    data["auth"]["running"]=false.into();
+                    if let Some(auth)=data["auth"].as_object_mut() {auth.remove("action");}
+                    // The launcher never sees tokens. Keep Store-derived
+                    // data unless a fresh observation actually changed Store.
+                    let (status,error) = match result {
+                        Ok(update)=>{
+                            if let Some(mut auth)=update.auth {
+                                if auth["username"]!=data["auth"]["username"] || auth["stored"]!=data["auth"]["stored"] {
+                                    library_jobs.clear();content.invalidate_store();offline_confirmation.clear();
+                                } else {
+                                    for key in ["saved","savedAccountsEnabled"] {
+                                        if let Some(value)=data["auth"].get(key) {auth[key]=value.clone();}
+                                    }
+                                }
+                                offline_accounts.observe(&auth);
+                                data["auth"]=auth;
+                            }
+                            (update.status,(!update.verified).then(||"The Xbox player change could not be verified. Refresh the list before trying again.".into()))
+                        }
+                        Err(error)=>(None,Some(error.to_string())),
+                    };
+                    data["auth"]["savedPlayers"]=status.clone().unwrap_or(Value::Null);
+                    if let Some(message)=error {
+                        send(json!({"v":wire::VERSION,"kind":"response","id":active.id,"ok":false,"error":{
+                            "code":"SAVED_PLAYERS_UNAVAILABLE","message":message,"retryable":false}}))?;
+                    } else {
+                        send(json!({"v":wire::VERSION,"kind":"response","id":active.id,"ok":true,"result":status}))?;
                     }
                 }
             }
@@ -1455,6 +1489,47 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 data["auth"]["note"]=if mode==crate::core_logout::Mode::Player {
                     "Signing out the Xbox player…"
                 } else {"Signing out of Microsoft…"}.into();
+                Ok(())
+            })();
+            match result {
+                Ok(())=>{seq+=1;send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;},
+                Err((code,message,retryable))=>send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":code,"message":message,"retryable":retryable}}))?,
+            }
+            continue;
+        }
+        if matches!(method,Some(crate::core_saved_players::READ|crate::core_saved_players::ENABLE|crate::core_saved_players::USE|crate::core_saved_players::FORGET)) {
+            let result=(||->Result<(),RpcError>{
+                use crate::core_saved_players::{self as saved,Mode};
+                let bad=("BAD_ARGUMENTS","Invalid saved Xbox player request.",false);
+                if data["savedPlayersSupported"]!=true {return Err(("SAVED_PLAYERS_UNAVAILABLE","This backend does not support saved Xbox players.",false));}
+                let args=args.filter(|_|main_request).ok_or(bad)?;
+                let (mode,target,scope)=match (method,args.as_slice()) {
+                    (Some(saved::READ),[]) => (Mode::Read,None,None),
+                    (Some(saved::ENABLE),[scope]) => (Mode::Enable,None,Some(saved::valid_scope(scope).ok_or(bad)?)),
+                    (Some(saved::USE|saved::FORGET),[target,scope]) => (
+                        if method==Some(saved::USE){Mode::Use}else{Mode::Forget},
+                        Some(crate::core_saved_accounts::license_account(target).ok_or(bad)?),Some(saved::valid_scope(scope).ok_or(bad)?)),
+                    _=>return Err(bad),
+                };
+                if data["settings"]["firstRunCompleted"]!=true {return Err(("SETUP_REQUIRED","Finish launcher setup before managing Xbox players.",false));}
+                if login.is_some()||install.is_some()||play.is_some()||launching.is_some()||vc.is_some()||offline_check.is_some()
+                    ||offline_accounts.pending()||components.applying()||runtime_import.busy()||content.busy()||update_preview.busy()||game_updates.is_some() {
+                    return Err(("PROFILE_BUSY","Finish the active launcher operation before managing Xbox players.",true));
+                }
+                let expected=crate::core_logout::Roles::observed(&data["auth"]).ok_or(("ACCOUNT_UNAVAILABLE","Refresh account status before managing Xbox players.",false))?;
+                if let Some(scope)=scope {
+                    let status=&data["auth"]["savedPlayers"];
+                    if status["scope"].as_str()!=Some(scope)||!saved::allows(mode,status,target) {
+                        return Err(("SAVED_PLAYER_NOT_AVAILABLE","Review the current saved Xbox players in Settings.",false));
+                    }
+                    if mode==Mode::Use && (party.busy()||!social.close_for_account_change()) {
+                        return Err(("PROFILE_BUSY","Leave Xbox Party and finish the active social operation first.",true));
+                    }
+                }
+                login=Some(crate::core_login::Login::saved_players(profile,id,mode,expected,target.map(str::to_owned),scope.map(str::to_owned))
+                    .map_err(|_|("SAVED_PLAYERS_UNAVAILABLE","The saved Xbox player operation could not be started.",false))?);
+                data["auth"]["running"]=true.into();
+                data["auth"]["action"]=saved::READ.into();
                 Ok(())
             })();
             match result {

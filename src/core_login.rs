@@ -55,6 +55,7 @@ pub(crate) enum Event {
     Finished { account:Value, library:Option<crate::core_library::Library>, result:Result<Value,&'static str> },
     SignedOut { account:Value, result:io::Result<()> },
     SavedAccounts { mode:crate::core_saved_accounts::Mode, result:io::Result<crate::core_saved_accounts::Updated> },
+    SavedPlayers(io::Result<crate::core_saved_players::Updated>),
 }
 pub(crate) struct Login {
     pub id:String,
@@ -95,6 +96,15 @@ impl Login {
         let worker=thread::Builder::new().name("saved-store-accounts".into()).spawn(move||{
             let result=crate::core_saved_accounts::run(&profile,mode,expected.as_ref(),target.as_deref());
             let _=tx.send(Event::SavedAccounts{mode,result});
+        })?;
+        Ok(Self{id:id.into(),local_account_job:true,cancel:Arc::new(AtomicBool::new(false)),receiver,worker:Some(worker)})
+    }
+    pub(crate) fn saved_players(profile:&Path,id:&str,mode:crate::core_saved_players::Mode,expected:crate::core_logout::Roles,target:Option<String>,scope:Option<String>)->io::Result<Self> {
+        let profile=profile.to_owned();
+        let (tx,receiver)=mpsc::channel();
+        let worker=thread::Builder::new().name("saved-xbox-players".into()).spawn(move||{
+            let result=crate::core_saved_players::run(&profile,mode,&expected,target.as_deref(),scope.as_deref());
+            let _=tx.send(Event::SavedPlayers(result));
         })?;
         Ok(Self{id:id.into(),local_account_job:true,cancel:Arc::new(AtomicBool::new(false)),receiver,worker:Some(worker)})
     }

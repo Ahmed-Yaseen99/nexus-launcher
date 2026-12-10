@@ -269,7 +269,7 @@ pub(crate) fn run(
     })
 }
 
-fn same_store(profile: &Path, uid: u32, previous: &fs::File) -> io::Result<()> {
+pub(crate) fn same_store(profile: &Path, uid: u32, previous: &fs::File) -> io::Result<()> {
     let old = previous.metadata()?;
     let now = core_account::existing_store(profile, uid)?
         .ok_or_else(|| invalid("The saved account profile changed."))?
