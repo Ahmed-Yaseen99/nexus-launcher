@@ -41,7 +41,7 @@ impl State{
  pub fn accept(&mut self,id:&str,inbox:bool)->bool{let slot=if inbox{&mut self.inbox_request}else{&mut self.friends_request};if !slot.as_ref().is_some_and(|(request,owner)|request==id&&self.scope.as_deref()==Some(owner.as_str())){return false;}slot.take();true}
  pub fn remember(&mut self,keys:impl IntoIterator<Item=String>){let mut unique=self.reads.iter().cloned().collect::<HashSet<_>>();let mut next=self.reads.clone();for key in keys{if !key.is_empty()&&key.len()<=512&&unique.insert(key.clone()){next.push(key);}}if next.len()>500{next.drain(..next.len()-500);}if next==self.reads{return;}self.reads=next;self.persist(false);}
  pub fn dismiss(&mut self,snapshot:&Json,key:&str)->bool{
-     if key.len()>512 || !self.items(snapshot).iter().any(|row|row.key==key&&(row.kind!="cloud"||!row.unread)){return false;}
+      if key.len()>512 || !self.items(snapshot).iter().any(|row|row.key==key){return false;}
      if self.dismissed.len()>=500{self.dismissed.remove(0);}
      self.dismissed.push(key.into());self.persist(true);true
  }
@@ -49,12 +49,7 @@ impl State{
  std::fs::rename(&tmp,&path)?;Ok(())};if save().is_err(){eprintln!("[nexus-notifications] read-state persistence unavailable; session acknowledgement retained");}}
  pub fn items(&self,snapshot:&Json)->Vec<Item>{let mut rows=Vec::new();if self.scope.is_some(){if let Some(inbox)=&self.inbox{for row in inbox.items(""){let peers=row.items("participants");let Some(peer)=peers.first().and_then(Json::as_str).filter(|p|crate::core_social::xuid(p))else{continue;};let Some(message)=row.child("lastMessage")else{continue;};let Some(id)=message.text("id").filter(|s|!s.is_empty())else{continue;};if row.text("type")!=Some("OneToOne")||peers.len()!=1||row.flag("unread")!=Some(true){continue;}let name=self.friends.as_ref().and_then(|v|v.items("").iter().find(|r|r.text("xuid")==Some(peer))).and_then(|r|r.text("gamertag")).or_else(||row.text("gamertag").filter(|v|*v!="Xbox player")).unwrap_or("");rows.push(Item{key:message_key(peer,id),kind:"message",target:peer.into(),title:name.into(),detail:message.text("timestamp").unwrap_or("").into(),unread:true});}}}
  for game in snapshot::games(snapshot){let Some(update)=snapshot.child("gameUpdates").and_then(|v|v.child(&game.id))else{continue;};let Some(version)=update.text("latestVersion").filter(|v|!v.is_empty())else{continue;};if update.flag("available")!=Some(true)||update.text("error").is_some_and(|e|!e.is_empty())||update.flag("error")==Some(true){continue;}rows.push(Item{key:serde_json::json!(["update",game.id,version]).to_string(),kind:"update",target:game.id,title:game.title,detail:version.into(),unread:true});}
- for row in &mut rows{row.unread=!self.reads.contains(&row.key);}// Local save warnings do not depend on a signed-in Xbox account.
- if let Some(op)=snapshot.child("gameOperation") {
-   if let (Some(id),Some(warning))=(op.text("id"),op.text("cloudSaveWarning")) {
-    rows.insert(0,Item{key:serde_json::json!(["cloud",id,warning]).to_string(),kind:"cloud",target:id.into(),title:"Cloud saves need attention".into(),detail:warning.into(),unread:snapshot.flag("cloudSaveWarningAcknowledged")!=Some(true)});
-   }
- }
+  for row in &mut rows{row.unread=!self.reads.contains(&row.key);}
  rows.retain(|row|!self.dismissed.contains(&row.key));
  rows.truncate(500);rows
  }

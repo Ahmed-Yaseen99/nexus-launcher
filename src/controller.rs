@@ -280,6 +280,7 @@ pub struct Controller {
     remove_preview_request: Option<(String, String, String)>,
     remove_delete_review: Option<(String, String)>,
     pub detail: DetailState,
+    pub(crate) detail_cloud:crate::detail_cloud::History,
     home_runtime: Option<HomeRuntime>,
     home_art: Vec<HomeArtwork>,
     home_art_retry_at: Option<std::time::Instant>,
@@ -662,6 +663,7 @@ pub struct DetailState {
     pub achievements_revealed: Vec<String>,
     pub error: Option<String>,
     pub about_expanded: bool,
+    pub cloud_expanded:bool,
     pub back_to: String,
     runtime_key: Vec<Option<Json>>,
     runtime_ready_request: Option<String>,
@@ -813,6 +815,7 @@ impl Controller {
             remove_preview_request: None,
             remove_delete_review: None,
             detail: DetailState::default(),
+            detail_cloud:Default::default(),
             home_runtime: None,
             home_art: Vec::new(),
             home_art_retry_at: None,
@@ -980,6 +983,8 @@ impl Controller {
     }
 
     pub fn companion_closed(&mut self, ui: &App, problem: &str) {
+        self.detail_cloud=Default::default();
+        self.detail.cloud_expanded=false;
         self.game_invites=Default::default();
         self.runtime_invites=Default::default();
         self.party_reads = PartyReads::default();
@@ -2616,7 +2621,7 @@ impl Controller {
             if ok {if let Some(warning)=result.get("languageWarning").and_then(Value::as_str){self.toast(ui,"info",&self.lang.text(warning));return;}}
         }
         if method==crate::domain::wire::ACKNOWLEDGE_CLOUD_WARNING{
-            if self.dialog.as_ref().is_some_and(|d|d.kind=="cloud-warning"&&d.target==id){
+            if self.dialog.as_ref().is_some_and(|d|matches!(d.kind.as_str(),"cloud-warning"|"cloud-warning-detail")&&d.target==id){
                 self.dialog=None;
                 if !ok{self.toast(ui,"error",&self.lang.text("The cloud warning changed. Review the current warning again."));}
                 self.paint(ui);
@@ -3090,6 +3095,12 @@ impl Controller {
         let history_scope_changed=Self::home_history_owner(&self.snapshot)!=Self::home_history_owner(&next)
             || previous_settings.market!=SettingsVm::from_json(&next).market;
         let backend_activated=self.snapshot.text("backendBootstrap")!=Some("ready") && next.text("backendBootstrap")==Some("ready");
+        let previous_cloud=self.detail_cloud.for_game(&self.snapshot,&self.detail.id);
+        let cloud_scope_changed=self.detail_cloud.update(&next);
+        let next_cloud=self.detail_cloud.for_game(&next,&self.detail.id);
+        if cloud_scope_changed||next_cloud.is_none(){self.detail.cloud_expanded=false;}
+        if self.dialog.as_ref().is_some_and(|d|!d.busy&&matches!(d.kind.as_str(),"cloud-warning-detail"|"cloud-compare-info"))
+            && (cloud_scope_changed||previous_cloud!=next_cloud) {self.dialog=None;}
         self.snapshot = next;
         self.sync_chat_invite_mailbox();
         if first_snapshot || previous_settings.market!=SettingsVm::from_json(&self.snapshot).market {
@@ -3318,6 +3329,28 @@ impl Controller {
         let ready = matches!(connection, crate::domain::connection::Connection::Ready);
         match action {
             "navigate" => self.navigate_live(ui, wire, target),
+            "detail-cloud-toggle" if self.detail.open&&self.detail.kind=="game" => {
+                if self.detail_cloud.for_game(&self.snapshot,&self.detail.id).is_some(){
+                    self.detail.cloud_expanded=!self.detail.cloud_expanded;
+                    self.paint(ui);
+                }
+            }
+            "detail-cloud-review" if self.detail.open&&self.detail.kind=="game"&&self.detail.cloud_expanded => {
+                if self.implemented(crate::domain::wire::ACKNOWLEDGE_CLOUD_WARNING)&&self.detail_cloud.for_game(&self.snapshot,&self.detail.id).is_some_and(|v|v.review){
+                    self.intent(ui,wire,_profile,connection,"cloud-warning-open","","");
+                    if let Some(dialog)=self.dialog.as_mut().filter(|d|d.kind=="cloud-warning"){dialog.kind="cloud-warning-detail".into();}
+                }
+            }
+            "detail-cloud-compare" if self.detail.open&&self.detail.kind=="game"&&self.detail.cloud_expanded => {
+                if self.detail_cloud.for_game(&self.snapshot,&self.detail.id).is_some_and(|v|v.status==crate::detail_cloud::Status::Resolver){
+                    self.dialog=Some(DialogState{kind:"cloud-compare-info".into(),target:self.detail.id.clone(),
+                        title:self.lang.text_cs("Where to compare saves","Kde porovnat uložené pozice"),
+                        detail:self.lang.text_cs("When you next start this game, compare the local and cloud versions in the game's save selection dialog if it appears. Keep your local saves until your choice succeeds. Nexus cannot read the two save timestamps here.",
+                            "Při příštím spuštění porovnej místní a cloudovou verzi v dialogu hry, pokud se zobrazí. Místní uložené pozice si ponech, dokud volba neproběhne úspěšně. Nexus tady časy obou verzí nezná."),
+                        cancel:self.lang.t("ui.close_7d9eb7a"),confirm:None,danger:None,busy:false});
+                    self.paint(ui);
+                }
+            }
             "cloud-warning-open"=>{
                 let warning=self.snapshot.child("gameOperation").and_then(|op|Some((op.text("id")?.to_owned(),op.text("cloudSaveWarning")?.to_owned())));
                 if let Some((operation,warning))=warning{
@@ -3353,8 +3386,7 @@ impl Controller {
                 self.notifications.sync(&self.snapshot);
                 let Some(notice)=self.notifications.items(&self.snapshot).into_iter().find(|n|n.key==target)else{return;};
                 self.notifications_open=false;
-                if notice.kind=="cloud"{self.intent(ui,wire,_profile,connection,"cloud-warning-open","","");}
-                else if notice.kind=="update"{if self.notifications.account.is_some(){self.notifications.remember([notice.key]);}self.intent(ui,wire,_profile,connection,"search-pick",&notice.target,"");}
+                 if notice.kind=="update"{if self.notifications.account.is_some(){self.notifications.remember([notice.key]);}self.intent(ui,wire,_profile,connection,"search-pick",&notice.target,"");}
                 else{if self.social.identity!=self.notifications.account{self.social=SocialState{identity:self.notifications.account.clone(),tab:"chats".into(),..SocialState::default()};}self.social.friends=self.notifications.friends.clone();self.social.inbox=self.notifications.inbox.clone();self.social_open=true;self.intent(ui,wire,_profile,connection,"social-open-chat",&notice.target,"");}
             }
             "notifications-close" => {
@@ -6605,7 +6637,9 @@ impl Controller {
                 }
                 self.paint(ui);
             }
-            "cloud-warning"=>{
+            "cloud-warning"|"cloud-warning-detail"=>{
+                if dialog.kind=="cloud-warning-detail" && !(self.detail.open&&self.detail.kind=="game"&&self.detail.cloud_expanded
+                    && self.detail_cloud.for_game(&self.snapshot,&self.detail.id).is_some_and(|v|v.review)) {return;}
                 let args=serde_json::from_str::<Vec<Value>>(&dialog.target).unwrap_or_default();
                 if args.len()!=2{return;}
                 match self.send(ui,wire,crate::domain::wire::ACKNOWLEDGE_CLOUD_WARNING,args,"cloud-warning"){

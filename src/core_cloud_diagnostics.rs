@@ -30,6 +30,14 @@ fn result_after<'a>(line: &'a str, marker: &str) -> Option<(u32, &'a str)> {
     ))
 }
 impl Diagnostics {
+    pub(crate) fn status(&self) -> Option<&'static str> {
+        match self.problem? {
+            Problem::Conflict if self.resolver_seen => Some("conflict-with-resolver"),
+            Problem::Conflict => Some("conflict"),
+            Problem::Unavailable => Some("unavailable"),
+            Problem::Interrupted | Problem::Upload => Some("upload-unconfirmed"),
+        }
+    }
     pub fn message(&self) -> Option<&'static str> {
         match self.problem{
         Some(Problem::Conflict)if self.resolver_seen=>Some("Cloud sync is paused. Close the game, then start it again and choose a save in the conflict dialog. Keep your local saves until your choice succeeds."),

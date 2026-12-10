@@ -1088,6 +1088,34 @@ fn paint_detail(ctrl: &mut Controller, ui: &App) {
         serde_json::json!([detail.kind, detail.id, detail.product_id]).to_string().into()
     } else { Default::default() });
     ui.set_achievements_dialog_open(detail.open && detail.achievements_open);
+    let cloud=if detail.open&&detail.kind=="game"{ctrl.detail_cloud.for_game(&snapshot,&detail.id)}else{None};
+    use crate::detail_cloud::Status;
+    let (label,heading,body)=cloud.as_ref().map(|view|{
+        let label=if view.status==Status::Finishing{t.text_cs("Finishing cloud saves…","Dokončují se cloudové savy…")}
+            else{t.text_cs("Cloud saves need attention","Cloudové savy vyžadují pozornost")};
+        let heading=match view.status {
+            Status::Finishing=>t.text_cs("Finishing cloud saves","Dokončují se cloudové savy"),
+            Status::Conflict|Status::Resolver=>t.text_cs("Local and cloud saves differ","Místní a cloudový postup se liší"),
+            Status::Unavailable=>t.text_cs("Cloud saves unavailable","Cloudové savy nejsou dostupné"),
+            Status::Upload=>t.text_cs("Upload not confirmed","Nahrání nepotvrzeno"),
+            Status::Other=>t.text_cs("Cloud saves need attention","Cloudové savy vyžadují pozornost"),
+        };
+        let body=if view.status==Status::Finishing {
+            t.text_cs("Nexus is waiting for the game and cloud service to finish. The upload is not yet confirmed.","Nexus čeká na ukončení hry a cloudové služby. Nahrání ještě není potvrzené.")
+        }else{t.text(&view.warning)};
+        (label,heading,body)
+    }).unwrap_or_default();
+    ui.set_detail_cloud_label(label.into());
+    ui.set_detail_cloud_heading(heading.into());
+    ui.set_detail_cloud_detail(body.into());
+    ui.set_detail_cloud_expanded(cloud.is_some()&&detail.cloud_expanded);
+    ui.set_detail_cloud_finishing(cloud.as_ref().is_some_and(|v|v.status==Status::Finishing));
+    ui.set_detail_cloud_review_label(if cloud.as_ref().is_some_and(|v|v.review)&&ctrl.implemented(crate::domain::wire::ACKNOWLEDGE_CLOUD_WARNING) {
+        t.text_cs("Review warning","Zkontrolovat upozornění").into()
+    }else{Default::default()});
+    ui.set_detail_cloud_compare_label(if cloud.as_ref().is_some_and(|v|v.status==Status::Resolver) {
+        t.text_cs("How to compare saves","Jak porovnat uložené pozice").into()
+    }else{Default::default()});
     if !detail.open {
         ui.set_gallery_open(false);
         ui.set_detail_backdrop_loaded(false);
@@ -1136,7 +1164,6 @@ fn paint_detail(ctrl: &mut Controller, ui: &App) {
     ui.set_detail_description(metadata.text("description").unwrap_or("").to_string().into());
     let vc = ctrl.detail_vc_hint();
     ui.set_detail_compatibility_note(Default::default());
-    ui.set_detail_cloud_note(Default::default());
     let launch_note = if game.as_ref().is_some_and(|game| game.ready()) {
         let backend = BackendVm(snapshot.child("backend").unwrap_or(&Json::Null));
         if !ctrl.companion_note.is_empty() {

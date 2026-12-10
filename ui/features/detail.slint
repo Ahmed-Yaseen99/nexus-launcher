@@ -299,7 +299,13 @@ export component GameDetailPage inherits Rectangle {
     in property <string> refresh-label;
     in property <string> problem;
     in property <string> compatibility-note;
-    in property <string> cloud-note;
+    in property <string> cloud-label;
+    in property <string> cloud-heading;
+    in property <string> cloud-detail;
+    in property <string> cloud-review-label;
+    in property <string> cloud-compare-label;
+    in property <bool> cloud-expanded;
+    in property <bool> cloud-finishing;
     in property <string> operation-title;
     in property <string> operation-phase;
     in property <string> operation-tone;
@@ -337,6 +343,9 @@ export component GameDetailPage inherits Rectangle {
     in property <bool> update-enabled;
     callback update-clicked;
     callback play-clicked;
+    callback cloud-toggle;
+    callback cloud-review;
+    callback cloud-compare;
     callback store-clicked;
     callback manage-clicked(length,length);
     callback achievements-refresh;
@@ -409,9 +418,12 @@ export component GameDetailPage inherits Rectangle {
                         }
                         if root.publisher != "": Text { text: root.publisher; color: #d0d5da; font-size: 13px; wrap: word-wrap; }
                     }
-                    if root.play-visible || root.manage-visible || root.update-label != "" || root.store-enabled: Rectangle {
+                    if root.play-visible || root.manage-visible || root.update-label != "" || root.store-enabled || root.cloud-label != "": Rectangle {
                         private property <bool> separate-row: lead.width > 0px && extras.width > 0px && lead.width + 12px + extras.width > self.width;
-                        height: 10px + (self.separate-row ? lead.height + extras.height + 8px : max(lead.height, extras.height));
+                        private property <length> base-width: self.separate-row ? max(lead.width, extras.width) : lead.width + extras.width + (lead.width > 0px && extras.width > 0px ? 12px : 0px);
+                        private property <length> base-height: self.separate-row ? lead.height + 8px + extras.height : max(lead.height, extras.height);
+                        private property <bool> cloud-new-row: self.separate-row || (self.base-width > 0px && self.base-width + 12px + cloud-control.width > self.width);
+                        height: 10px + (self.cloud-new-row && cloud-control.height > 0px && self.base-height > 0px ? self.base-height + 8px + cloud-control.height : max(self.base-height, cloud-control.height));
                         lead := HorizontalLayout {
                             x: 0px; y: 10px; width: self.preferred-width; height: root.play-visible || root.manage-visible ? 52px : 0px;
                             alignment: start; spacing: 12px;
@@ -443,6 +455,35 @@ export component GameDetailPage inherits Rectangle {
                             }
                             if root.store-enabled: SecondaryButton { label: root.store-label; focus-id: 7211; clicked => { root.store-clicked(); } }
                         }
+                        cloud-control := Rectangle {
+                            x: parent.cloud-new-row || parent.base-width == 0px ? 0px : parent.base-width + 12px;
+                            y: 10px + (parent.cloud-new-row && parent.base-height > 0px ? parent.base-height + 8px : max(0px, (parent.base-height - self.height) / 2));
+                            width: min(parent.width, cloud-copy.preferred-width + 70px);
+                            height: root.cloud-label == "" ? 0px : 38px;
+                            visible: root.cloud-label != "";
+                            border-radius: 6px;
+                            background: cloud-hit.pressed ? #353942 : cloud-hit.has-hover ? #30343b : #242831;
+                            border-width: 1px;
+                            border-color: root.cloud-finishing ? #545e6b : #946c3e;
+                            accessible-role: button;
+                            accessible-label: root.cloud-label;
+                            if root.cloud-finishing: Spinner { x: 13px; y: 10px; spinner-size: 18px; spinner-color: #b6c1cc; }
+                            if !root.cloud-finishing: Image {
+                                x: 13px; y: 10px; width: 18px; height: 18px;
+                                source: @image-url("../../assets/icons/cloud-off.svg"); colorize: #edb66c;
+                            }
+                            cloud-copy := Text {
+                                x: 40px; width: max(0px, parent.width - 66px); height: parent.height;
+                                text: root.cloud-label; font-size: 13px; font-weight: 600;
+                                color: Tokens.text; overflow: elide; vertical-alignment: center;
+                            }
+                            Image {
+                                x: parent.width - 24px; y: 11px; width: 16px; height: 16px;
+                                source: root.cloud-expanded ? @image-url("../../assets/icons/chevron-down.svg") : @image-url("../../assets/icons/chevron-right.svg");
+                            }
+                            Ring { id: 7215; radius: 6px; enabled: cloud-control.visible; }
+                            cloud-hit := TouchArea { clicked => { Focus.request(7215, Kind.Button); root.cloud-toggle(); } }
+                        }
                     }
                     if root.activity-available: activity-row := Rectangle {
                         private property <bool> stacked: duration.preferred-width + 36px + last-played.preferred-width > self.width;
@@ -462,6 +503,28 @@ export component GameDetailPage inherits Rectangle {
                 }
             }
 
+            if root.cloud-expanded && root.cloud-label != "": VerticalLayout {
+                padding-top: 12px;
+                Rectangle {
+                    height: cloud-panel.preferred-height;
+                    background: #242a30;
+                    border-width: 1px;
+                    border-color: #3c454e;
+                    border-radius: 6px;
+                    cloud-panel := VerticalLayout {
+                        padding: 14px;
+                        spacing: 5px;
+                        Text { text: root.cloud-heading; color: Tokens.text; font-size: 14px; font-weight: 650; wrap: word-wrap; }
+                        Text { text: root.cloud-detail; color: Tokens.muted; font-size: 13px; wrap: word-wrap; }
+                        if root.cloud-compare-label != "": TextAction {
+                            label: root.cloud-compare-label; focus-id: 7216; clicked => { root.cloud-compare(); }
+                        }
+                        if root.cloud-review-label != "": TextAction {
+                            label: root.cloud-review-label; focus-id: 7217; clicked => { root.cloud-review(); }
+                        }
+                    }
+                }
+            }
             Rectangle { height: 30px; background: transparent; }
             Rectangle { height: 1px; background: Tokens.line; }
             if root.update-status != "": Text {
@@ -472,7 +535,6 @@ export component GameDetailPage inherits Rectangle {
             }
             if root.problem != "": Text { height: 34px; text: root.problem; color: Tokens.danger; font-size: 12px; vertical-alignment: center; wrap: word-wrap; }
             if root.compatibility-note != "": Text { text: root.compatibility-note; color: Tokens.muted; font-size: 13px; wrap: word-wrap; accessible-role: text; }
-            if root.cloud-note != "": Text { text: root.cloud-note; color: Tokens.muted; font-size: 13px; wrap: word-wrap; accessible-role: text; }
 
             if root.operation-title != "": VerticalLayout {
                 spacing: 4px;

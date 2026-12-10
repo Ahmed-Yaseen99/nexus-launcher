@@ -497,23 +497,51 @@ fn compiled_scene_routes_actual_select_hit_to_its_original_callback(){
  assert_eq!(req["method"],"remove-game");assert_eq!(req["args"],serde_json::json!(["library-remove-fixture","library"]));
  let id=req["id"].as_str().unwrap();wire.complete_request(id);
  {let mut c=ctrl.borrow_mut();c.apply_snapshot(&ui,&serde_json::json!({"settings":{"firstRunCompleted":true},"games":[]}));c.response(&ui,&wire,id,true,&serde_json::json!({"id":"library-remove-fixture","keptFiles":true}),None);}
- assert!(!ui.get_dialog_open());assert!(!ctrl.borrow().detail.open);assert!(!ui.get_library_rows().iter().any(|r| r.cards.iter().any(|row|row.key=="library-remove-fixture")));
- eprintln!("[library-removal] actual-manage=true cancel-no-write=true confirmed-library-only=true snapshot-clears-detail=true");
- let cloud=serde_json::json!({"settings":{"firstRunCompleted":true},"gameOperation":{"id":"fixture-cloud","status":"complete","cloudSaveWarning":"Save warning fixture"},"downloads":[{"id":"finished-fixture","title":"Completed fixture","status":"completed","downloadedBytes":500}],"games":[]});
- {let mut c=ctrl.borrow_mut();c.page="downloads".into();c.implemented.push(crate::domain::wire::ACKNOWLEDGE_CLOUD_WARNING.into());c.apply_snapshot(&ui,&cloud);}frame();
- assert_eq!(ui.get_queue_detail(),"Manage installations");let row=ui.get_queue_rows().row_data(0).unwrap();assert_eq!(row.percent,"100%");assert_eq!(row.progress,100.0);
- assert_eq!(ui.get_unread_count(),1);let notice=ui.get_notices().row_data(0).unwrap();assert_eq!(notice.kind,"cloud");
- ui.invoke_intent("notifications-toggle".into(),"".into(),"".into());frame();ui.invoke_intent("notice-pick".into(),notice.key,"".into());frame();
- assert_eq!(ui.get_dialog_detail(),"Save warning fixture");assert_eq!(ui.get_unread_count(),1);
+  assert!(!ui.get_dialog_open());assert!(!ctrl.borrow().detail.open);assert!(!ui.get_library_rows().iter().any(|r| r.cards.iter().any(|row|row.key=="library-remove-fixture")));
+  eprintln!("[library-removal] actual-manage=true cancel-no-write=true confirmed-library-only=true snapshot-clears-detail=true");
+  let queue=serde_json::json!({"settings":{"firstRunCompleted":true},"downloads":[{"id":"finished-fixture","title":"Completed fixture","status":"completed","downloadedBytes":500}],"games":[]});
+  {let mut c=ctrl.borrow_mut();c.page="downloads".into();c.apply_snapshot(&ui,&queue);}frame();
+  assert_eq!(ui.get_queue_detail(),"Manage installations");let row=ui.get_queue_rows().row_data(0).unwrap();assert_eq!(row.percent,"100%");assert_eq!(row.progress,100.0);
+  eprintln!("[native-scene] notice-update-exact-target=true notice-message-exact-peer=true click-not-ack=true hidden-not-viewed=true visible-exact-id-ack=true no-background-options=true social-own-tab=true social-new-chat-back=true social-exact-peer=true empty-draft-send-disabled=true social-close=true search-exact-game=true search-foreground-trap=true notification-close=true notification-provider-unavailable-honest=true options-exact-game=true unrelated-focus-no-menu=true own-select-callback=true picker-open=true no-reentrant-borrow=true stale-generation-rejected=true hidden-pages-removed=true back-restores-owner=true modal-trap=true disabled-target-removed=true own-cancel-callback=true");ui.hide().unwrap();
+}
+
+#[test]
+fn compiled_detail_cloud_badge_routes_read_only_controls_and_exact_ack(){
+  let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+  let clock=Rc::new(Cell::new(Duration::ZERO));
+  slint::platform::set_platform(Box::new(ScenePlatform{window:window.clone(),clock:clock.clone()})).unwrap();
+  let ui=crate::generated::App::new().unwrap();ui.set_booting(false);ui.set_pad(true);
+  window.set_size(PhysicalSize::new(1280,900));ui.show().unwrap();
+  let ctrl=Rc::new(RefCell::new(Controller::new(crate::i18n::Lang::new("en"))));
+  let (wire,request_frames)=crate::wire::Wire::capturing_for_tests();
+  let rects=Rc::new(RefCell::new(Vec::new()));let out=rects.clone();
+  ui.global::<crate::generated::Focus>().on_publish(move|generation,id,layer,x,y,width,height,enabled|{out.borrow_mut().push(FocusRectDto{generation,id,layer,x,y,width,height,enabled});});
+  let c=ctrl.clone();let weak=ui.as_weak();let w=wire.clone();
+  ui.on_intent(move|action,target,value|{if crate::scene_input::intent_allowed(){if let Some(ui)=weak.upgrade(){c.borrow_mut().intent(&ui,&w,"cloud-detail-fixture",&crate::domain::connection::Connection::Ready,&action,&target,&value);}}});
+  let c=ctrl.clone();let weak=ui.as_weak();ui.global::<crate::generated::Focus>().on_request(move|id,_|{if crate::scene_input::focus_requested(id){if let Some(ui)=weak.upgrade(){c.borrow_mut().focus_moved(&ui,id);}}});
+  let mut pixels=vec![Rgb8Pixel::default();1280*900];
+  let mut frame=||{for _ in 0..4{clock.set(clock.get()+Duration::from_millis(20));slint::platform::update_timers_and_animations();window.draw_if_needed(|r|{r.render(&mut pixels,1280);});}let mut c=ctrl.borrow_mut();for rect in rects.borrow_mut().drain(..){c.publish_geometry(rect);}c.flush_geometry();};
+  let activate=|id|{let rect={let mut c=ctrl.borrow_mut();c.focus_moved(&ui,id);c.activation_rect(id,c.paint_generation,&ui).unwrap_or_else(||panic!("Control {id} must be painted and active"))};crate::app::activate_scene_control(&ui,id,rect);};
+  let cloud=serde_json::json!({"settings":{"firstRunCompleted":true},"auth":{"stored":true,"username":"store-fixture"},"gameOperation":{"kind":"launch","gameId":"save-fixture","id":"fixture-cloud","status":"complete","cloudSaveWarning":"Save warning fixture","cloudSaveWarningKind":"conflict-with-resolver"},"games":[{"id":"save-fixture","title":"Save fixture","installState":"ready","path":"/fixture/save"}]});
+  {let mut c=ctrl.borrow_mut();c.page="library".into();c.implemented.push(crate::domain::wire::ACKNOWLEDGE_CLOUD_WARNING.into());c.apply_snapshot(&ui,&cloud);}frame();
+  assert_eq!(ui.get_unread_count(),0);
+  {let mut c=ctrl.borrow_mut();c.intent(&ui,&wire,"fixture",&crate::domain::connection::Connection::Ready,"open-library-game","save-fixture","");}frame();
+  while request_frames.try_recv().is_ok() {}
+  assert_eq!(ui.get_detail_cloud_label(),"Cloud saves need attention");assert!(!ui.get_detail_cloud_expanded());
+  activate(7215);frame();assert!(ui.get_detail_cloud_expanded());assert_eq!(ui.get_detail_cloud_heading(),"Local and cloud saves differ");
+  assert!(request_frames.try_recv().is_err(),"Disclosure is read-only");
+  activate(7216);frame();assert_eq!(ui.get_dialog_title(),"Where to compare saves");assert!(!ui.get_dialog_show_confirm());
+  assert!(request_frames.try_recv().is_err(),"Comparison guidance must not launch or write");
+  activate(8800);frame();
+  activate(7217);frame();assert_eq!(ui.get_dialog_detail(),"Save warning fixture");assert_eq!(ui.get_unread_count(),0);
  ui.invoke_intent("dialog-confirm".into(),"".into(),"".into());frame();
  let req:serde_json::Value=serde_json::from_slice(&request_frames.try_recv().expect("Confirm must reach the core, not a local unknown-channel error")[4..]).unwrap();
  assert_eq!(req["method"],crate::domain::wire::ACKNOWLEDGE_CLOUD_WARNING);
  assert_eq!(req["args"],serde_json::json!(["fixture-cloud","Save warning fixture"]));
  let id=req["id"].as_str().unwrap();wire.complete_request(id);
  {let mut c=ctrl.borrow_mut();let mut reviewed=cloud.clone();reviewed["cloudSaveWarningAcknowledged"]=true.into();c.apply_snapshot(&ui,&reviewed);c.response(&ui,&wire,id,true,&serde_json::json!({"acknowledged":true}),None);}
- frame();assert!(!ui.get_dialog_open());assert_eq!(ui.get_unread_count(),0);
- eprintln!("[reference-fixes] diagnostics-scoped=true completed-progress=true cloud-review-via-notifications=true");
- eprintln!("[native-scene] notice-update-exact-target=true notice-message-exact-peer=true click-not-ack=true hidden-not-viewed=true visible-exact-id-ack=true no-background-options=true social-own-tab=true social-new-chat-back=true social-exact-peer=true empty-draft-send-disabled=true social-close=true search-exact-game=true search-foreground-trap=true notification-close=true notification-provider-unavailable-honest=true options-exact-game=true unrelated-focus-no-menu=true own-select-callback=true picker-open=true no-reentrant-borrow=true stale-generation-rejected=true hidden-pages-removed=true back-restores-owner=true modal-trap=true disabled-target-removed=true own-cancel-callback=true");ui.hide().unwrap();
+  frame();assert!(!ui.get_dialog_open());assert_eq!(ui.get_unread_count(),0);assert!(!ui.get_detail_cloud_label().is_empty());
+  ui.hide().unwrap();
 }
 
 #[test]
@@ -771,11 +799,11 @@ fn cloud_capability_compiled_home_and_detail_distinguish_components_from_offline
     assert!(!ui.get_cloud_saves());assert!(ui.get_cloud_label().is_empty());
     ctrl.open_game_detail(&ui,&wire,"cloud-fixture");
     answer(&mut ctrl,"game-runtime-readiness",&json!(true));answer(&mut ctrl,"game-launch-options",&options);
-    assert!(ui.get_detail_cloud_note().is_empty());assert!(ui.get_detail_play_enabled());
+     assert!(ui.get_detail_cloud_label().is_empty());assert!(ui.get_detail_play_enabled());
     state["connectivity"]["state"]="offline".into();ctrl.apply_snapshot(&ui,&state);
-    assert!(ui.get_detail_cloud_note().is_empty());
+     assert!(ui.get_detail_cloud_label().is_empty());
     state["games"][0]["installedVersion"]="2.0.0.0".into();ctrl.apply_snapshot(&ui,&state);
-    assert!(ui.get_detail_cloud_note().is_empty(),"The old runtime result must not survive an installation change");
+     assert!(ui.get_detail_cloud_label().is_empty(),"The old runtime result must not survive an installation change");
     ctrl.intent(&ui,&wire,"fixture",&crate::domain::connection::Connection::Ready,"detail-close","","");
     assert!(!ui.get_cloud_saves(),"Home clears the online badge when visible again");
 }

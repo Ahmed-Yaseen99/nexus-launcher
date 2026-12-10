@@ -86,6 +86,7 @@ mod core_game_updates;
 mod core_auto_game_updates;
 mod core_game_update_plan;
 mod core_cloud_diagnostics;
+mod detail_cloud;
 mod core_content_license;
 mod core_game_diagnostic_history;
 mod core_runtime;

@@ -531,7 +531,13 @@ export component App inherits Window {
     in property <string> detail-refresh;
     in property <string> detail-problem;
     in property <string> detail-compatibility-note;
-    in property <string> detail-cloud-note;
+    in property <string> detail-cloud-label;
+    in property <string> detail-cloud-heading;
+    in property <string> detail-cloud-detail;
+    in property <string> detail-cloud-review-label;
+    in property <string> detail-cloud-compare-label;
+    in property <bool> detail-cloud-expanded;
+    in property <bool> detail-cloud-finishing;
     in property <string> detail-operation-title;
     in property <string> detail-operation-phase;
     in property <string> detail-operation-tone;
@@ -1205,7 +1211,13 @@ export component App inherits Window {
                     refresh-label: root.detail-refresh;
                     problem: root.detail-problem;
                     compatibility-note: root.detail-compatibility-note;
-                     cloud-note: root.detail-cloud-note;
+                     cloud-label: root.detail-cloud-label;
+                     cloud-heading: root.detail-cloud-heading;
+                     cloud-detail: root.detail-cloud-detail;
+                     cloud-review-label: root.detail-cloud-review-label;
+                     cloud-compare-label: root.detail-cloud-compare-label;
+                     cloud-expanded: root.detail-cloud-expanded;
+                     cloud-finishing: root.detail-cloud-finishing;
                     operation-title: root.detail-operation-title;
                     operation-phase: root.detail-operation-phase;
                     operation-tone: root.detail-operation-tone;
@@ -1234,7 +1246,10 @@ export component App inherits Window {
                     gallery-count: root.detail-gallery-count;
                     gallery-index: root.detail-index;
                     back => { root.intent("detail-close", "", ""); }
-                    play-clicked => { root.intent("detail-play", "", ""); }
+                     play-clicked => { root.intent("detail-play", "", ""); }
+                     cloud-toggle => { root.intent("detail-cloud-toggle", "", ""); }
+                     cloud-review => { root.intent("detail-cloud-review", "", ""); }
+                     cloud-compare => { root.intent("detail-cloud-compare", "", ""); }
                      copy-launch-log(id) => { root.intent("copy-launch-diagnostics", id, ""); }
                     store-clicked => { root.intent("detail-store-page", "", ""); }
                     manage-clicked(x,y) => { root.intent("detail-manage", "", "\{x / 1px},\{y / 1px}"); }
