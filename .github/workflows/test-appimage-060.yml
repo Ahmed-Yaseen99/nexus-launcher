@@ -1,0 +1,84 @@
+name: Nexus 0.6.0 tester AppImage
+
+on:
+  push:
+    branches: [ci/test-appimage-060-8a2fff5]
+
+permissions:
+  contents: read
+
+jobs:
+  tester-appimage:
+    if: github.repository == 'domsvoboda/nexus-launcher' && github.ref == 'refs/heads/ci/test-appimage-060-8a2fff5' && github.actor == 'domsvoboda'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      SOURCE_COMMIT: 8a2fff54758c37e5fd17242c5a2f0089bb7dabf6
+      SOURCE_TREE: ce12752431c7ebfe1c6340a4275a676591a3ffcb
+      BUILD_INPUT_SHA256: 796988934b9a3c9aa6b1b67795ba3c631671a80fce56b4781bb4535f1fda257a
+      APPIMAGE_NAME: Nexus-0.6.0-test-x86_64.AppImage
+    steps:
+      - name: Check out the exact reviewed Launcher source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: 8a2fff54758c37e5fd17242c5a2f0089bb7dabf6
+          persist-credentials: false
+      - name: Build AppImage without publishing
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          command -v podman
+          df -h "$RUNNER_TEMP"
+          build="$RUNNER_TEMP/nexus-tester-build"
+          mkdir -- "$build"
+          export NEXUS_BUILD_CACHE="$RUNNER_TEMP/nexus-tester-cache"
+          bash ./build-appimage.sh "$build/$APPIMAGE_NAME"
+      - name: Check source receipt and stage only test files
+        shell: bash
+        run: |
+          build="$RUNNER_TEMP/nexus-tester-build"
+          out="$RUNNER_TEMP/nexus-tester-download"
+          (cd "$build" && sha512sum -c -- "$APPIMAGE_NAME.sha512sum")
+          python3 - "$build/$APPIMAGE_NAME" <<'PY'
+          import hashlib, json, os, sys
+          from pathlib import Path
+          image = Path(sys.argv[1])
+          receipt = json.loads(image.with_name(image.name + '.candidate.json').read_text())
+          assert receipt['sourceCommit'] == os.environ['SOURCE_COMMIT']
+          assert receipt['sourceTree'] == os.environ['SOURCE_TREE']
+          assert receipt['sourceSnapshotSha256'] == os.environ['BUILD_INPUT_SHA256']
+          assert receipt['target'] == 'linux-x86_64' and receipt['version'] == '0.6.0'
+          assert receipt['glibcBaseline'] == '2.36'
+          with image.open('rb') as binary:
+              assert binary.read(11)[8:11] == b'AI\x02'
+              binary.seek(0)
+              sha = hashlib.file_digest(binary, 'sha256').hexdigest()
+          assert sha == receipt['appimage']['sha256']
+          assert image.stat().st_size == receipt['appimage']['size']
+          with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a') as summary:
+              print('Nexus Launcher 0.6.0 tester AppImage, Linux x86-64 (not a release).', file=summary)
+              print(f'\nSource: `{receipt["sourceCommit"]}`', file=summary)
+              print(f'\nAppImage SHA-256: `{sha}`', file=summary)
+          PY
+          mkdir -- "$out"
+          install -m755 -- "$build/$APPIMAGE_NAME" "$out/$APPIMAGE_NAME"
+          install -m644 -- "$build/$APPIMAGE_NAME.sha512sum" "$out/$APPIMAGE_NAME.sha512sum"
+          cat > "$out/TESTING.txt" <<'EOF'
+          Nexus Launcher 0.6.0 test build (Linux x86-64)
+
+          Extract the ZIP, open a terminal in the extracted folder, and run:
+            sha512sum -c Nexus-0.6.0-test-x86_64.AppImage.sha512sum
+            chmod +x Nexus-0.6.0-test-x86_64.AppImage
+            ./Nexus-0.6.0-test-x86_64.AppImage
+
+          This is a test build, not a release. Report issues in the tester channel.
+          EOF
+      - name: Upload the tester ZIP to GitHub Actions only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Nexus-0.6.0-test-linux-x86_64
+          path: ${{ runner.temp }}/nexus-tester-download/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
