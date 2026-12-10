@@ -13,6 +13,7 @@ mod controller;
 #[cfg(test)]
 mod native_focus_tests;
 mod core;
+mod core_battleye;
 mod core_diagnostics;
 mod core_folders;
 mod core_queue_history;

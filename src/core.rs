@@ -920,7 +920,12 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                         send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":false,"error":{"code":if play.is_some(){"GAME_STOP_FAILED"}else{"GAME_LAUNCH_CANCELLED"},"message":if play.is_some(){"The game has not stopped. Its captured session is still owned by this launcher."}else{"Game launch cancelled."},"retryable":false}}))?;
                     }else{data["gameOperation"]=play.as_ref().unwrap().projection();send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":true,"result":{"started":true,"languageWarning":play.as_ref().unwrap().language_warning()}}))?;}
                 }
-                Err(error)=>{data["gameOperation"]=json!({"requestId":request,"gameId":game_id,"kind":"launch","status":if cancelled{"cancelled"}else{"failed"},"message":error.to_string()});send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":false,"error":{"code":if cancelled{"GAME_LAUNCH_CANCELLED"}else{"GAME_LAUNCH_FAILED"},"message":error.to_string(),"retryable":false}}))?;}
+                Err(error)=>{
+                    let consent=!cancelled && crate::core_battleye::needs_consent(&error);
+                    let code=if cancelled{"GAME_LAUNCH_CANCELLED"}else if consent{crate::core_battleye::CONSENT_CODE}else{"GAME_LAUNCH_FAILED"};
+                    data["gameOperation"]=if consent { Value::Null } else { json!({"requestId":request,"gameId":game_id,"kind":"launch","status":if cancelled{"cancelled"}else{"failed"},"message":error.to_string()}) };
+                    send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":false,"error":{"code":code,"message":error.to_string(),"retryable":false}}))?;
+                }
             }
             seq+=1;send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;
             if let Some(request)=closing_after_launch.take(){
@@ -2542,8 +2547,13 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             let outcome=(||->io::Result<Option<Value>>{
                 let values=args.filter(|_|main_request).ok_or_else(||invalid("Invalid game session request"))?;
                 if method==Some("launch-game"){
-                    let game_id=values.first().filter(|_|matches!(values.len(),1|2)).and_then(Value::as_str).ok_or_else(||invalid("Invalid game identity"))?;
-                    let steam=values.get(1).map(crate::steam_context::Steam::from_value).transpose()?;
+                    let game_id=values.first().filter(|_|matches!(values.len(),1..=3)).and_then(Value::as_str).ok_or_else(||invalid("Invalid game identity"))?;
+                    let confirm_battleye_install=match values.get(2) {
+                        None=>false,
+                        Some(value) if value=="install-battleye-lutris"=>true,
+                        _=>return Err(invalid("Invalid game prerequisite confirmation")),
+                    };
+                    let steam=values.get(1).filter(|value|!(confirm_battleye_install && value.is_null())).map(crate::steam_context::Steam::from_value).transpose()?;
                     if play.is_some()||launching.is_some()||login.is_some()||vc.is_some()||cancel_download.is_some(){return Err(invalid("Another game, cancellation or account operation is active"));}
                      if data["downloads"].as_array().into_iter().flatten().any(|row|row["gameId"]==game_id && row["kind"]=="update"
                          && matches!(row["status"].as_str(),Some("queued"|"running"|"paused"))) {
@@ -2569,7 +2579,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                          preempted=Some(check.request.clone());
                          drain
                      });
-                     let job=crate::core_launch::Preparing::start(profile,game,data["settings"].clone(),runtime.clone(),steam,connectivity.clone(),download,cancelled_check);
+                      let job=crate::core_launch::Preparing::start(profile,game,data["settings"].clone(),runtime.clone(),steam,connectivity.clone(),download,cancelled_check,confirm_battleye_install);
                     launching=Some((id.to_owned(),game_id.to_owned(),job));data["cloudSaveWarningAcknowledged"]=false.into();data["gameOperation"]=json!({"requestId":id,"gameId":game_id,"kind":"launch","status":"preparing"});Ok(None)
                 }else{
                     if values.len()>1||values.first().is_some_and(|token|!token.is_string()||token!=&data["gameOperation"]["requestId"]){return Err(invalid("The captured game operation changed. This Stop was not applied."));}

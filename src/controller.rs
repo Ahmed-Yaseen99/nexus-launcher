@@ -2560,6 +2560,22 @@ impl Controller {
         }
         if method=="launch-game" {
             if let Some(outcome)=self.shortcut_launch_results.get_mut(id){*outcome=Some(ok);}
+            if !ok && error.is_some_and(|e|e["code"]==crate::core_battleye::CONSENT_CODE) {
+                if let Some(game)=label.strip_prefix("launch:").filter(|game|snapshot::game(&self.snapshot,game).is_some_and(|g|g.ready())) {
+                    if self.dialog.is_none() {
+                        self.dialog=Some(DialogState {
+                            kind:"battleye-install-confirm".into(), target:game.into(),
+                            title:self.lang.text_cs("Install BattlEye?","Nainstalovat BattlEye?"),
+                            detail:self.lang.text_cs("Nexus will download the standalone BattlEye component (~9 MB) from the Lutris GitHub release, verify it, and start the game.","Nexus stáhne samostatnou komponentu BattlEye (asi 9 MB) z GitHub vydání Lutrisu, ověří ji a spustí hru."),
+                            cancel:self.lang.t("ui.cancel_19766ed"),
+                            confirm:Some(self.lang.text_cs("Install and play","Nainstalovat a hrát")),
+                            danger:None, busy:false,
+                        });
+                        self.paint(ui);
+                        return;
+                    }
+                }
+            }
             if label.strip_prefix("launch:").is_some_and(|game|!game.is_empty()&&self.detail.id==game) {
                 self.detail.error=if ok {None}else{Some(error.and_then(|value|value["message"].as_str()).unwrap_or("The game could not be started.").to_owned())};
                 self.paint(ui);
@@ -6412,6 +6428,20 @@ impl Controller {
     fn dialog_confirm(&mut self, ui: &App, wire: &Wire) {
         let Some(dialog) = self.dialog.clone().filter(|dialog| !dialog.busy) else { return };
         match dialog.kind.as_str() {
+            "battleye-install-confirm" if dialog.confirm.is_some() => {
+                self.dialog=None;
+                let id=&dialog.target;
+                if !self.pending.values().any(|method|method=="launch-game")
+                    && snapshot::game(&self.snapshot,id).is_some_and(|g|g.ready()) {
+                    let mut args=self.launch_arguments(id,None);
+                    args.resize(2,Value::Null);
+                    args.push(json!("install-battleye-lutris"));
+                    if let Err(reason)=self.send(ui,wire,"launch-game",args,&format!("launch:{id}")) {
+                        self.toast(ui,"error",&self.lang.text(&reason));
+                    }
+                }
+                self.paint(ui);
+            }
             "runtime-update-confirm" if dialog.confirm.is_some() => {
                 self.dialog = None;
                 let expected = serde_json::from_str::<Vec<Value>>(&dialog.target).ok();

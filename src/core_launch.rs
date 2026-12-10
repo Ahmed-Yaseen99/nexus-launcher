@@ -57,6 +57,7 @@ impl Preparing {
         connectivity: Arc<crate::core_connectivity::Monitor>,
         download: Option<crate::core_install::DownloadPlay>,
         interrupted_check: Option<crate::core_game_updates::Drain>,
+        confirm_battleye_install: bool,
     ) -> Self {
         let profile = profile.to_path_buf();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -85,6 +86,7 @@ impl Preparing {
                 &flag,
                 Some(&AccountSwitch(tx)),
                 download,
+                confirm_battleye_install,
                 &progress,
             )
         });

@@ -335,6 +335,7 @@ impl Session {
             &std::sync::atomic::AtomicBool::new(false),
             None,
             None,
+            false,
             &Default::default(),
         )
     }
@@ -348,6 +349,7 @@ impl Session {
         cancel: &std::sync::atomic::AtomicBool,
         account_switch:Option<&crate::core_launch::AccountSwitch>,
         download:Option<crate::core_install::DownloadPlay>,
+        confirm_battleye_install: bool,
         prerequisite_progress:&crate::core_vc_runtime::Progress,
     ) -> io::Result<Self> {
         let check = || {
@@ -447,6 +449,7 @@ impl Session {
         let runner_dir;
         let access;
         let mut language_warnings = Vec::new();
+        let mut battleye_notice = None;
         let mut invite_title = None;
         let mut achievement_title = None;
         let mut invite_unavailable = if offline {"offline"} else {"unsupported-runtime"};
@@ -536,8 +539,17 @@ impl Session {
             let overlay = steam
                 .as_ref()
                 .is_some_and(|s| !s.overlay_libraries(&home).is_empty());
-            let tools =
+            let mut tools =
                 crate::game_tools::Options::parse(&game["launchTools"])?.capture(&path, overlay)?;
+            battleye_notice = crate::core_battleye::configure(
+                &mut tools, &path, executable, owner,
+                crate::core_battleye::Install {
+                    confirmed: confirm_battleye_install, offline, borrowed_download: download.is_some(),
+                    cancel, progress: prerequisite_progress,
+                },
+                crate::app_paths::instance_data_directory,
+                &[&context.paths.compatibility, &context.paths.legacy_wine, &context.runtime.root],
+            )?;
             check()?;
             let locale =
                 crate::game_locale::Captured::capture(game["locale"].as_str().unwrap_or(""))?;
@@ -641,6 +653,9 @@ impl Session {
             use std::io::Write;
             let mut output = &log;
             writeln!(output, "[Nexus] Verbose game logs: {}", if verbose_logs { "on" } else { "off" })?;
+            if let Some(notice) = battleye_notice {
+                writeln!(output, "[Nexus] {notice}")?;
+            }
             for warning in &language_warnings {
                 writeln!(output, "[Nexus] {warning}")?;
             }
