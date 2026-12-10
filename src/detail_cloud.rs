@@ -10,6 +10,8 @@ pub(crate) enum Status {
     Conflict,
     Resolver,
     Unavailable,
+    Failed,
+    SyncFailed,
     Upload,
     Other,
 }
@@ -19,6 +21,72 @@ pub(crate) struct View {
     pub status: Status,
     pub warning: String,
     pub review: bool,
+    reason: Option<&'static str>,
+    code: Option<String>,
+    ended: bool,
+}
+
+impl View {
+    pub(crate) fn copy(&self, t: &crate::i18n::Lang) -> (String, String, String) {
+        use Status::*;
+        let label = match self.status {
+            Finishing => t.text_cs("Finishing cloud saves…", "Dokončují se cloudové savy…"),
+            Conflict | Resolver => t.text_cs("Cloud save conflict", "Konflikt cloudových savů"),
+            Unavailable | Failed | SyncFailed => {
+                t.text_cs("Cloud save failed", "Uložení do cloudu selhalo")
+            }
+            Upload | Other => {
+                t.text_cs("Cloud save not confirmed", "Uložení do cloudu nepotvrzeno")
+            }
+        };
+        let heading = match self.status {
+            Conflict | Resolver => t.text_cs(
+                "Local and cloud saves differ",
+                "Místní a cloudový postup se liší",
+            ),
+            Unavailable if self.reason == Some("provider-start") => t.text_cs(
+                "Cloud synchronization did not start",
+                "Synchronizace s cloudem se nespustila",
+            ),
+            Unavailable => t.text_cs(
+                "Cloud synchronization was unavailable",
+                "Synchronizace s cloudem nebyla dostupná",
+            ),
+            Failed => t.text_cs("Final upload failed", "Závěrečné nahrání selhalo"),
+            SyncFailed => t.text_cs(
+                "Final cloud sync failed",
+                "Závěrečná synchronizace s cloudem selhala",
+            ),
+            _ => label.clone(),
+        };
+        let mut detail=match (self.status,self.reason) {
+            (Finishing,_)=>t.text_cs("Nexus is waiting for the game and cloud service to finish. The upload is not yet confirmed.","Nexus čeká na ukončení hry a cloudové služby. Nahrání ještě není potvrzené."),
+            (Unavailable,Some("provider-start"))=>t.text_cs("The cloud save provider failed to start when the game opened.","Při spuštění hry se nepodařilo spustit službu cloudových savů."),
+            (Unavailable,Some("provider-disabled"))=>t.text_cs("The runtime disabled the cloud save provider during play.","Runtime během hraní vypnul službu cloudových savů."),
+            (Unavailable,_)=>t.text_cs("No cloud save provider was available for this play.","Během hraní nebyla dostupná služba cloudových savů."),
+            (Failed,_)=>t.text_cs("The cloud save provider reported an error during the final upload.","Služba cloudových savů nahlásila chybu při závěrečném nahrávání."),
+            (SyncFailed,_)=>t.text_cs("The final synchronization reported an error. Nexus could not confirm that the latest progress uploaded.","Závěrečná synchronizace nahlásila chybu. Nexus nemohl potvrdit nahrání nejnovějšího postupu."),
+            (Upload,Some("file-provider"))=>t.text_cs("The file save provider reported an error. Nexus could not confirm the upload.","Poskytovatel ukládání souborů nahlásil chybu. Nexus nemohl potvrdit nahrání."),
+            (Upload,Some("provider-release"))=>t.text_cs("The cloud save provider reported an error during shutdown. Nexus could not confirm the upload.","Služba cloudových savů nahlásila chybu při ukončování. Nexus nemohl potvrdit nahrání."),
+            (Upload,Some("runtime-drain"))=>t.text_cs("The runtime reported an error while waiting for cloud saves to finish.","Runtime nahlásil chybu při čekání na dokončení cloudových savů."),
+            (Upload,Some("finalization"))=>t.text_cs("Nexus could not verify the outcome of the cloud save operation.","Nexus nemohl ověřit výsledek ukládání do cloudu."),
+            (Upload,Some("forced-stop"))=>t.text_cs("The game was forcibly stopped before Nexus could confirm the upload.","Hra byla nuceně ukončena dřív, než Nexus mohl potvrdit nahrání."),
+            _=>t.text(&self.warning),
+        };
+        if self.ended && self.status == Unavailable {
+            detail.push(' ');
+            detail.push_str(&t.text_cs(
+                "The latest progress may not have uploaded when the game closed.",
+                "Nejnovější postup se při ukončení hry možná neodeslal.",
+            ));
+        }
+        if let Some(code) = &self.code {
+            detail.push_str("\n");
+            detail.push_str(&t.text_cs("Error code: ", "Kód chyby: "));
+            detail.push_str(code);
+        }
+        (label, heading, detail)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -128,6 +196,9 @@ impl History {
                         status: Status::Finishing,
                         warning: String::new(),
                         review: false,
+                        reason: None,
+                        code: None,
+                        ended: false,
                     });
                 }
             }
@@ -170,14 +241,45 @@ fn observed(snapshot: &Json, op: &Json) -> Option<View> {
     let status = match op.text("cloudSaveWarningKind") {
         Some("conflict-with-resolver") => Status::Resolver,
         Some("conflict") => Status::Conflict,
+        Some("upload-failed") => Status::Failed,
+        Some("sync-failed") => Status::SyncFailed,
         Some("upload-unconfirmed") => Status::Upload,
         Some("unavailable") => Status::Unavailable,
         _ => Status::Other,
     };
+    let reason = [
+        "provider-start",
+        "provider-disabled",
+        "provider-unavailable",
+        "final-upload",
+        "final-sync",
+        "file-provider",
+        "provider-release",
+        "runtime-drain",
+        "finalization",
+        "forced-stop",
+        "conflict",
+    ]
+    .into_iter()
+    .find(|r| op.text("cloudSaveReason") == Some(*r));
+    let code = op
+        .text("cloudSaveErrorCode")
+        .filter(|code| {
+            code.strip_prefix("0x").is_some_and(|hex| {
+                hex.len() == 8
+                    && hex.as_bytes().iter().all(u8::is_ascii_hexdigit)
+                    && u32::from_str_radix(hex, 16).is_ok_and(|hr| hr >> 31 == 1)
+            })
+        })
+        .map(str::to_owned);
+    let ended = matches!(op.text("status"), Some("complete" | "failed" | "cancelled"));
     Some(View {
         status,
         warning: warning.into(),
-        review: snapshot.flag("cloudSaveWarningAcknowledged") != Some(true),
+        review: ended && snapshot.flag("cloudSaveWarningAcknowledged") != Some(true),
+        reason,
+        code,
+        ended,
     })
 }
 

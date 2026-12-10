@@ -2598,6 +2598,8 @@ impl Controller {
         }
         if method=="launch-game" {
             if let Some(outcome)=self.shortcut_launch_results.get_mut(id){*outcome=Some(ok);}
+            if !ok && error.and_then(|e|e["message"].as_str())==Some(crate::core_cloud_diagnostics::REVIEW_BEFORE_PLAY)
+                && self.open_cloud_launch_review(ui) {return;}
             if !ok && error.is_some_and(|e|e["code"]==crate::core_battleye::CONSENT_CODE) {
                 if let Some(game)=label.strip_prefix("launch:").filter(|game|snapshot::game(&self.snapshot,game).is_some_and(|g|g.ready())) {
                     if self.dialog.is_none() {
@@ -2621,11 +2623,9 @@ impl Controller {
             if ok {if let Some(warning)=result.get("languageWarning").and_then(Value::as_str){self.toast(ui,"info",&self.lang.text(warning));return;}}
         }
         if method==crate::domain::wire::ACKNOWLEDGE_CLOUD_WARNING{
-            if self.dialog.as_ref().is_some_and(|d|matches!(d.kind.as_str(),"cloud-warning"|"cloud-warning-detail")&&d.target==id){
-                self.dialog=None;
-                if !ok{self.toast(ui,"error",&self.lang.text("The cloud warning changed. Review the current warning again."));}
-                self.paint(ui);
-            }return;
+            if !ok{self.toast(ui,"error",&self.lang.text("The cloud warning changed. Review the current warning again."));}
+            self.paint(ui);
+            return;
         }
         if method == "game-locales" {
             let Some(draft) = self.game_settings.as_mut().filter(|draft| draft.locale_request.as_deref() == Some(id)) else { return };
@@ -2667,6 +2667,8 @@ impl Controller {
                 self.refresh_detail_launch_options(ui, wire);
             }
             if self.dialog.as_ref().is_some_and(|dialog| dialog.kind == "vc-running") { self.dialog = None; }
+            if !ok && error.and_then(|e|e["message"].as_str())==Some(crate::core_cloud_diagnostics::REVIEW_BEFORE_SETUP)
+                && self.open_cloud_launch_review(ui) {return;}
             if ok && result.get("status").and_then(Value::as_str) == Some("complete") {
                 let message = if result.get("changed").and_then(Value::as_bool) == Some(false) {
                     "Microsoft VC++ is already up to date."
@@ -3099,7 +3101,7 @@ impl Controller {
         let cloud_scope_changed=self.detail_cloud.update(&next);
         let next_cloud=self.detail_cloud.for_game(&next,&self.detail.id);
         if cloud_scope_changed||next_cloud.is_none(){self.detail.cloud_expanded=false;}
-        if self.dialog.as_ref().is_some_and(|d|!d.busy&&matches!(d.kind.as_str(),"cloud-warning-detail"|"cloud-compare-info"))
+        if self.dialog.as_ref().is_some_and(|d|!d.busy&&d.kind=="cloud-compare-info")
             && (cloud_scope_changed||previous_cloud!=next_cloud) {self.dialog=None;}
         self.snapshot = next;
         self.sync_chat_invite_mailbox();
@@ -3335,11 +3337,9 @@ impl Controller {
                     self.paint(ui);
                 }
             }
-            "detail-cloud-review" if self.detail.open&&self.detail.kind=="game"&&self.detail.cloud_expanded => {
-                if self.implemented(crate::domain::wire::ACKNOWLEDGE_CLOUD_WARNING)&&self.detail_cloud.for_game(&self.snapshot,&self.detail.id).is_some_and(|v|v.review){
-                    self.intent(ui,wire,_profile,connection,"cloud-warning-open","","");
-                    if let Some(dialog)=self.dialog.as_mut().filter(|d|d.kind=="cloud-warning"){dialog.kind="cloud-warning-detail".into();}
-                }
+            "detail-cloud-review" if ready&&self.detail.open&&self.detail.kind=="game"&&self.detail.cloud_expanded&&self.dialog.is_none() => {
+                if !self.can_acknowledge_cloud_warning() || !self.detail_cloud.for_game(&self.snapshot,&self.detail.id).is_some_and(|v|v.review){return;}
+                if let Some(args)=self.cloud_warning_args(){self.acknowledge_cloud_warning(ui,wire,args);}
             }
             "detail-cloud-compare" if self.detail.open&&self.detail.kind=="game"&&self.detail.cloud_expanded => {
                 if self.detail_cloud.for_game(&self.snapshot,&self.detail.id).is_some_and(|v|v.status==crate::detail_cloud::Status::Resolver){
@@ -3349,12 +3349,6 @@ impl Controller {
                             "Při příštím spuštění porovnej místní a cloudovou verzi v dialogu hry, pokud se zobrazí. Místní uložené pozice si ponech, dokud volba neproběhne úspěšně. Nexus tady časy obou verzí nezná."),
                         cancel:self.lang.t("ui.close_7d9eb7a"),confirm:None,danger:None,busy:false});
                     self.paint(ui);
-                }
-            }
-            "cloud-warning-open"=>{
-                let warning=self.snapshot.child("gameOperation").and_then(|op|Some((op.text("id")?.to_owned(),op.text("cloudSaveWarning")?.to_owned())));
-                if let Some((operation,warning))=warning{
-                    self.dialog=Some(DialogState{kind:"cloud-warning".into(),target:json!([operation,warning]).to_string(),title:self.lang.text("Cloud saves need attention"),detail:self.lang.text(&warning),cancel:self.lang.text("Close"),confirm:Some(self.lang.text("I understand")),danger:None,busy:false});self.paint(ui);
                 }
             }
             "native-guide-toggle" => self.toggle_guide(ui, ready),
@@ -6549,6 +6543,16 @@ impl Controller {
     fn dialog_confirm(&mut self, ui: &App, wire: &Wire) {
         let Some(dialog) = self.dialog.clone().filter(|dialog| !dialog.busy) else { return };
         match dialog.kind.as_str() {
+            "cloud-launch-review"=>{
+                self.dialog=None;
+                if self.can_acknowledge_cloud_warning() {
+                    if let Some(args)=self.cloud_warning_args().filter(|args|json!(args).to_string()==dialog.target) {
+                        self.acknowledge_cloud_warning(ui,wire,args);
+                        return;
+                    }
+                }
+                self.paint(ui);
+            }
             "battleye-install-confirm" if dialog.confirm.is_some() => {
                 self.dialog=None;
                 let id=&dialog.target;
@@ -6634,17 +6638,6 @@ impl Controller {
                         Ok(id)=>self.offline_permissions.request=Some(id),
                         Err(reason)=>self.offline_permissions.error=Some(reason),
                     }
-                }
-                self.paint(ui);
-            }
-            "cloud-warning"|"cloud-warning-detail"=>{
-                if dialog.kind=="cloud-warning-detail" && !(self.detail.open&&self.detail.kind=="game"&&self.detail.cloud_expanded
-                    && self.detail_cloud.for_game(&self.snapshot,&self.detail.id).is_some_and(|v|v.review)) {return;}
-                let args=serde_json::from_str::<Vec<Value>>(&dialog.target).unwrap_or_default();
-                if args.len()!=2{return;}
-                match self.send(ui,wire,crate::domain::wire::ACKNOWLEDGE_CLOUD_WARNING,args,"cloud-warning"){
-                    Ok(request)=>{if let Some(dialog)=self.dialog.as_mut(){dialog.target=request;dialog.busy=true;}},
-                    Err(error)=>self.toast(ui,"error",&self.lang.text(&error)),
                 }
                 self.paint(ui);
             }
@@ -6965,6 +6958,41 @@ impl Controller {
             _ => String::new(),
         }
     }
+    pub(crate) fn can_acknowledge_cloud_warning(&self) -> bool {
+        self.implemented(crate::domain::wire::ACKNOWLEDGE_CLOUD_WARNING)
+            && self.companion_note.is_empty()
+            && !self.pending_labels.values().any(|label|label=="cloud-warning")
+    }
+
+    fn cloud_warning_args(&self)->Option<Vec<Value>> {
+        if self.snapshot.flag("cloudSaveWarningAcknowledged")==Some(true){return None;}
+        let op=self.snapshot.child("gameOperation").filter(|o|o.text("kind")==Some("launch")
+            && matches!(o.text("status"),Some("complete"|"failed"|"cancelled")))?;
+        let id=op.text("id").filter(|id|!id.is_empty()&&id.len()<=256)?;
+        let warning=op.text("cloudSaveWarning").filter(|s|!s.trim().is_empty()&&s.len()<=2048)?;
+        Some(vec![json!(id),json!(warning)])
+    }
+
+    fn acknowledge_cloud_warning(&mut self,ui:&App,wire:&Wire,args:Vec<Value>) {
+        if let Err(error)=self.send(ui,wire,crate::domain::wire::ACKNOWLEDGE_CLOUD_WARNING,args,"cloud-warning") {
+            self.toast(ui,"error",&self.lang.text(&error));
+        }
+        self.paint(ui);
+    }
+
+    fn open_cloud_launch_review(&mut self,ui:&App)->bool {
+        if ui.get_shutdown_pending() || self.dialog.is_some() || !self.can_acknowledge_cloud_warning(){return false;}
+        let Some(args)=self.cloud_warning_args()else{return false;};
+        // The current account may not own or show the previous game's details.
+        // Allow an explicit acknowledgement without disclosing that warning.
+        self.dialog=Some(DialogState{kind:"cloud-launch-review".into(),target:json!(args).to_string(),
+            title:self.lang.text_cs("Previous cloud save warning","Předchozí upozornění na cloudové savy"),
+            detail:self.lang.text_cs("Acknowledge the previous warning before starting another game operation, then try again. This does not synchronize or replace any saves.","Před další herní operací potvrď předchozí upozornění a zkus akci znovu. Potvrzení žádné savy nesynchronizuje ani nepřepíše."),
+            cancel:self.lang.t("ui.cancel_19766ed"),confirm:Some(self.lang.text_cs("Acknowledge","Potvrdit")),danger:None,busy:false});
+        self.paint(ui);
+        true
+    }
+
     pub(crate) fn game_controller_options(&self, key: &str) -> Vec<(String, String, bool)> {
         let Some(draft) = self.game_settings.as_ref() else { return Vec::new() };
         let selection = match key {
@@ -6976,8 +7004,8 @@ impl Controller {
         ControllerMode::ALL.into_iter().map(|mode| {
             let label = match mode {
                 ControllerMode::Inherit => t.text_cs("Use global default", "Převzít globální nastavení"),
-                ControllerMode::Enabled => t.text_cs("Enabled (this game only)", "Zapnuto (jen pro tuto hru)"),
-                ControllerMode::Disabled => t.text_cs("Disabled (this game only)", "Vypnuto (jen pro tuto hru)"),
+                ControllerMode::Enabled => t.text_cs("Enabled", "Zapnuto"),
+                ControllerMode::Disabled => t.text_cs("Disabled", "Vypnuto"),
             };
             (mode.key().into(), label, mode == selection)
         }).collect()

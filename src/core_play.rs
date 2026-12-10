@@ -676,6 +676,7 @@ impl Session {
         };
         let mut diagnostics =
             crate::core_cloud_diagnostics::Log::new(File::open(runner_dir.path().join("sdk.log"))?);
+        if cloud_saves_disabled || offline {diagnostics.diagnostics.disable();}
         if access.online_services() && runtime.shared.is_some() && cloud.is_none() && !cloud_saves_disabled
         {
             diagnostics.diagnostics.unavailable();
@@ -931,7 +932,7 @@ impl Session {
     }
     pub(crate) fn projection(&self) -> Value {
         json!({"id":self.operation_id(),"requestId":self.request_id,"steamGameId":self.runtime.shared.as_ref().and_then(|(plan,_)|plan.steam.as_ref().map(|steam|steam.game_id())),"gameId":self.id,"kind":"launch","guideProcess":self.guide_process.filter(|_|!self.finalizing&&!self.settled).map(crate::guide_process::GuideProcess::value),"status":if self.finalizing{"finalizing"}else{"running"},"phase":if self.finalizing {if self.offline {"Finishing the offline game session..."} else {"Finishing the game session and cloud service..."}}
-            else if self.offline {"Running with offline license checks."} else {"Game session is active."},"offline":self.offline,"achievementNotices":self.can_show_achievements(),"runtimeRoot":self.runtime.path,"compatibilityDataPath":self.compat,"cloudSaveWarning":self.warning(),"cloudSaveWarningKind":self.warning().and_then(|_|self.diagnostics.diagnostics.status()),"cloudSession":self.cloud_session,"languageWarning":self.language_warning(),"inviteState":self.invite_state(),"inviteInboxTitle":self.invitation.as_ref().and_then(|(_,bridge)|bridge.inbox_title()),"incomingInvites":self.invitation.as_ref().map_or_else(Vec::new,|(_,bridge)|bridge.incoming()),"invitePickerRequests":self.invitation.as_ref().map_or_else(Vec::new,|(_,bridge)|bridge.picker_requests())})
+            else if self.offline {"Running with offline license checks."} else {"Game session is active."},"offline":self.offline,"achievementNotices":self.can_show_achievements(),"runtimeRoot":self.runtime.path,"compatibilityDataPath":self.compat,"cloudSaveWarning":self.warning(),"cloudSaveWarningKind":self.diagnostics.diagnostics.status(),"cloudSaveReason":self.diagnostics.diagnostics.reason(),"cloudSaveErrorCode":self.diagnostics.diagnostics.error_code(),"cloudSession":self.cloud_session,"languageWarning":self.language_warning(),"inviteState":self.invite_state(),"inviteInboxTitle":self.invitation.as_ref().and_then(|(_,bridge)|bridge.inbox_title()),"incomingInvites":self.invitation.as_ref().map_or_else(Vec::new,|(_,bridge)|bridge.incoming()),"invitePickerRequests":self.invitation.as_ref().map_or_else(Vec::new,|(_,bridge)|bridge.picker_requests())})
     }
     pub(crate) fn terminal_projection(&self, exit: ExitStatus) -> Value {
         let mut terminal = self.projection();

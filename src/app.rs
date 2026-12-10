@@ -205,8 +205,8 @@ struct Host {
     started: Instant,
 }
 
-struct ActivationLease{event:crate::native_instance::Activation,handled:bool,launcher:bool,owns_launch:bool,request_id:Option<String>,seen_operation:bool,review_shown:bool}
-impl ActivationLease{fn new(event:crate::native_instance::Activation)->Self{Self{event,handled:false,launcher:false,owns_launch:false,request_id:None,seen_operation:false,review_shown:false}}}
+struct ActivationLease{event:crate::native_instance::Activation,handled:bool,launcher:bool,owns_launch:bool,request_id:Option<String>,seen_operation:bool}
+impl ActivationLease{fn new(event:crate::native_instance::Activation)->Self{Self{event,handled:false,launcher:false,owns_launch:false,request_id:None,seen_operation:false}}}
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let options = parse_options().map_err(|error| format!("{error}"))?;
     let scale_override = crate::core_settings::ui::startup_scale(&options.profile);
@@ -447,7 +447,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let pending_open_game = RefCell::new(if options.launch_game{None}else{options.open_game.clone()});
     let pending_launch_game=RefCell::new(if options.launch_game{options.open_game.clone()}else{None});
     let startup_launch_request=RefCell::<Option<String>>::new(None);
-    let startup_warning_shown=std::cell::Cell::new(false);
     let shortcut_only=options.launch_game;
     let pending_open_product = RefCell::new(options.open_product.clone());
     let instance_for_tick=instance.clone();
@@ -488,9 +487,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             while index<pending.len(){
                 let has_steam_owner=primary_steam||pending.iter().any(|lease|lease.handled&&lease.event.request.steam.is_some()&&lease.event.alive.load(std::sync::atomic::Ordering::Acquire));
                 let lease=&mut pending[index];
-                let (op_game,op_request,op_steam,status,warning,ack)={
+                let (op_game,op_request,op_steam,status)={
                     let ctrl=host_for_tick.controller.borrow();let op=ctrl.snapshot().child("gameOperation");
-                    (op.and_then(|o|o.text("gameId")).map(str::to_owned),op.and_then(|o|o.text("requestId")).map(str::to_owned),op.and_then(|o|o.text("steamGameId")).map(str::to_owned),op.and_then(|o|o.text("status")).unwrap_or("").to_owned(),op.and_then(|o|o.text("cloudSaveWarning")).is_some(),ctrl.snapshot().flag("cloudSaveWarningAcknowledged")==Some(true))
+                    (op.and_then(|o|o.text("gameId")).map(str::to_owned),op.and_then(|o|o.text("requestId")).map(str::to_owned),op.and_then(|o|o.text("steamGameId")).map(str::to_owned),op.and_then(|o|o.text("status")).unwrap_or("").to_owned())
                 };
                 let active=matches!(status.as_str(),"preparing"|"running"|"stopping"|"finalizing");
                 let alive=lease.event.alive.load(std::sync::atomic::Ordering::Acquire);
@@ -516,7 +515,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         if Some(request)==op_request.as_ref(){
                             lease.seen_operation=true;
                             if matches!(status.as_str(),"complete"|"failed"|"cancelled"){
-                                if warning&&!ack{if !lease.review_shown{lease.review_shown=true;host_for_tick.show_launcher(&ui);}index+=1;continue;}
                                 let success=status=="complete";let mut lease=pending.remove(index);lease.event.complete(success);continue;
                             }
                         }else if lease.seen_operation{
@@ -624,9 +622,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if controller.take_shortcut_launch_result(&request)==Some(false){startup_launch_request.borrow_mut().take();show_shortcut=true;}
                     else if let Some(op)=controller.snapshot().child("gameOperation").filter(|op|op.text("requestId")==Some(request.as_str())){
                         if op.text("status")==Some("complete"){
-                            let warning=op.text("cloudSaveWarning").is_some()&&controller.snapshot().flag("cloudSaveWarningAcknowledged")!=Some(true);
-                            if warning{if !startup_warning_shown.replace(true){show_shortcut=true;}}
-                            else if !host_for_tick.shortcut_promoted.get()&&!crate::domain::snapshot::downloads(controller.snapshot()).iter().any(|task|task.active()){finish_shortcut=true;}
+                            if !host_for_tick.shortcut_promoted.get()&&!crate::domain::snapshot::downloads(controller.snapshot()).iter().any(|task|task.active()){finish_shortcut=true;}
                         }else if matches!(op.text("status"),Some("failed"|"cancelled")){startup_launch_request.borrow_mut().take();show_shortcut=true;}
                     }
                 }
@@ -1258,12 +1254,6 @@ impl Host {
                                 continue;
                             }
                         }
-                        let review=!ok&&code==Some("CLOUD_SAVE_WARNING");
-                        if review&&self.lifecycle.borrow_mut().shutdown_needs_review(&self.wire){
-                            self.close_requested.set(false);self.hidden_to_tray.set(false);ui.set_shutdown_pending(false);let _=ui.show();
-                            ui.invoke_intent("cloud-warning-open".into(),"".into(),"".into());
-                            continue;
-                        }
                         self.lifecycle.borrow_mut().shutdown_answered();
                         ui.set_shutdown_can_force(true);
                         if !ok {
@@ -1284,6 +1274,9 @@ impl Host {
                             }
                         } else {
                             self.controller.borrow_mut().event(ui, &name, &data, seq);
+                            // A terminal snapshot and EOF can arrive together on Quit.
+                            // Queue the best-effort notice before processing EOF.
+                            if name=="snapshot" {self.publish_cloud_notice();}
                         }
                     }
                 }
@@ -1324,12 +1317,14 @@ impl Host {
             }
         }
         if *self.connection.borrow()==Connection::Ready {
-            let controller=self.controller.borrow();
-            if let Some((title,body))=self.cloud_notice.borrow_mut().observe(controller.snapshot(),controller.lang()) {
-                let _=crate::platform::notify_cloud_warning(&title,&body);
-            }
-            drop(controller);
+            self.publish_cloud_notice();
+        }
+    }
 
+    fn publish_cloud_notice(&self) {
+        let controller=self.controller.borrow();
+        if let Some((title,body))=self.cloud_notice.borrow_mut().observe(controller.snapshot(),controller.lang()) {
+            let _=crate::platform::notify_cloud_warning(&title,&body);
         }
     }
 
@@ -1645,7 +1640,9 @@ mod tray_tests {
         {
             let mut ctrl = host.controller.borrow_mut();
             ctrl.implemented.push("catalog-featured".into());
-            ctrl.apply_snapshot(&ui, &serde_json::json!({"settings":{"firstRunCompleted":true}}));
+            ctrl.apply_snapshot(&ui, &serde_json::json!({"settings":{"firstRunCompleted":true},
+                "gameOperation":{"kind":"launch","id":"fixture-cloud","status":"complete","cloudSaveWarning":"Fixture upload error"},
+                "cloudSaveWarningAcknowledged":false}));
         }
         *host.connection.borrow_mut() = Connection::Ready;
         host.apply_tray_intent(&ui, TrayIntent::Open(TrayPage::Store));
@@ -1662,6 +1659,7 @@ mod tray_tests {
         assert!(requests.try_recv().is_err());
         host.apply_tray_intent(&ui, TrayIntent::Quit);
         assert!(ui.get_shutdown_pending() && host.close_requested.get() && host.has_child.get());
+        assert!(!ui.get_dialog_open(),"A finished cloud warning does not ask for acknowledgement to quit");
         let request=next();
         assert_eq!(request["method"], "shutdown");
         assert_eq!(request["args"],serde_json::json!([]));

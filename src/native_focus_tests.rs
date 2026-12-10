@@ -522,26 +522,49 @@ fn compiled_detail_cloud_badge_routes_read_only_controls_and_exact_ack(){
   let mut pixels=vec![Rgb8Pixel::default();1280*900];
   let mut frame=||{for _ in 0..4{clock.set(clock.get()+Duration::from_millis(20));slint::platform::update_timers_and_animations();window.draw_if_needed(|r|{r.render(&mut pixels,1280);});}let mut c=ctrl.borrow_mut();for rect in rects.borrow_mut().drain(..){c.publish_geometry(rect);}c.flush_geometry();};
   let activate=|id|{let rect={let mut c=ctrl.borrow_mut();c.focus_moved(&ui,id);c.activation_rect(id,c.paint_generation,&ui).unwrap_or_else(||panic!("Control {id} must be painted and active"))};crate::app::activate_scene_control(&ui,id,rect);};
-  let cloud=serde_json::json!({"settings":{"firstRunCompleted":true},"auth":{"stored":true,"username":"store-fixture"},"gameOperation":{"kind":"launch","gameId":"save-fixture","id":"fixture-cloud","status":"complete","cloudSaveWarning":"Save warning fixture","cloudSaveWarningKind":"conflict-with-resolver"},"games":[{"id":"save-fixture","title":"Save fixture","installState":"ready","path":"/fixture/save"}]});
+   let mut cloud=serde_json::json!({"settings":{"firstRunCompleted":true},"auth":{"stored":true,"username":"store-fixture"},"gameOperation":{"kind":"launch","gameId":"save-fixture","id":"fixture-cloud","status":"complete","cloudSaveWarning":"Save warning fixture","cloudSaveWarningKind":"unavailable","cloudSaveReason":"provider-start","cloudSaveErrorCode":"0x80072EE2"},"games":[{"id":"save-fixture","title":"Save fixture","installState":"ready","path":"/fixture/save"}]});
   {let mut c=ctrl.borrow_mut();c.page="library".into();c.implemented.push(crate::domain::wire::ACKNOWLEDGE_CLOUD_WARNING.into());c.apply_snapshot(&ui,&cloud);}frame();
   assert_eq!(ui.get_unread_count(),0);
   {let mut c=ctrl.borrow_mut();c.intent(&ui,&wire,"fixture",&crate::domain::connection::Connection::Ready,"open-library-game","save-fixture","");}frame();
   while request_frames.try_recv().is_ok() {}
-  assert_eq!(ui.get_detail_cloud_label(),"Cloud saves need attention");assert!(!ui.get_detail_cloud_expanded());
-  activate(7215);frame();assert!(ui.get_detail_cloud_expanded());assert_eq!(ui.get_detail_cloud_heading(),"Local and cloud saves differ");
-  assert!(request_frames.try_recv().is_err(),"Disclosure is read-only");
+   assert_eq!(ui.get_detail_cloud_label(),"Cloud save failed");assert!(!ui.get_detail_cloud_expanded());
+   activate(7215);frame();assert!(ui.get_detail_cloud_expanded());assert_eq!(ui.get_detail_cloud_heading(),"Cloud synchronization did not start");
+   assert!(ui.get_detail_cloud_detail().contains("when the game closed"));
+   assert!(ui.get_detail_cloud_detail().contains("Error code: 0x80072EE2"));
+   assert!(request_frames.try_recv().is_err(),"Disclosure is read-only");
+   cloud["gameOperation"]["cloudSaveWarningKind"]="conflict-with-resolver".into();
+   cloud["gameOperation"]["cloudSaveReason"]="conflict".into();
+   cloud["gameOperation"]["cloudSaveErrorCode"]="malformed 0x80070005".into();
+   ctrl.borrow_mut().apply_snapshot(&ui,&cloud);frame();
+   assert_eq!(ui.get_detail_cloud_heading(),"Local and cloud saves differ");
+   assert!(!ui.get_detail_cloud_detail().contains("Error code:"));
   activate(7216);frame();assert_eq!(ui.get_dialog_title(),"Where to compare saves");assert!(!ui.get_dialog_show_confirm());
   assert!(request_frames.try_recv().is_err(),"Comparison guidance must not launch or write");
   activate(8800);frame();
-  activate(7217);frame();assert_eq!(ui.get_dialog_detail(),"Save warning fixture");assert_eq!(ui.get_unread_count(),0);
- ui.invoke_intent("dialog-confirm".into(),"".into(),"".into());frame();
- let req:serde_json::Value=serde_json::from_slice(&request_frames.try_recv().expect("Confirm must reach the core, not a local unknown-channel error")[4..]).unwrap();
+   activate(7217);frame();assert!(!ui.get_dialog_open());assert_eq!(ui.get_unread_count(),0);
+  let req:serde_json::Value=serde_json::from_slice(&request_frames.try_recv().expect("Optional inline acknowledgement must reach Core")[4..]).unwrap();
  assert_eq!(req["method"],crate::domain::wire::ACKNOWLEDGE_CLOUD_WARNING);
  assert_eq!(req["args"],serde_json::json!(["fixture-cloud","Save warning fixture"]));
  let id=req["id"].as_str().unwrap();wire.complete_request(id);
- {let mut c=ctrl.borrow_mut();let mut reviewed=cloud.clone();reviewed["cloudSaveWarningAcknowledged"]=true.into();c.apply_snapshot(&ui,&reviewed);c.response(&ui,&wire,id,true,&serde_json::json!({"acknowledged":true}),None);}
-  frame();assert!(!ui.get_dialog_open());assert_eq!(ui.get_unread_count(),0);assert!(!ui.get_detail_cloud_label().is_empty());
-  ui.hide().unwrap();
+  {let mut c=ctrl.borrow_mut();let mut reviewed=cloud.clone();reviewed["cloudSaveWarningAcknowledged"]=true.into();c.apply_snapshot(&ui,&reviewed);c.response(&ui,&wire,id,true,&serde_json::json!({"acknowledged":true}),None);}
+   frame();assert!(!ui.get_dialog_open());assert_eq!(ui.get_unread_count(),0);assert!(!ui.get_detail_cloud_label().is_empty());
+
+   // The separate next-Play guard is still actionable after switching accounts
+   // or removing the old game, without displaying the previous warning text.
+   cloud["auth"]["username"]="other-store".into();
+   cloud["games"]=serde_json::json!([{"id":"other-game","title":"Other game","installState":"ready","path":"/fixture/other"}]);
+   let launch={let mut c=ctrl.borrow_mut();c.implemented.push("launch-game".into());c.apply_snapshot(&ui,&cloud);
+       c.send(&ui,&wire,"launch-game",vec![serde_json::json!("other-game")],"launch:other-game").unwrap()};
+   let sent:serde_json::Value=serde_json::from_slice(&request_frames.try_recv().unwrap()[4..]).unwrap();
+   assert_eq!(sent["id"],launch);wire.complete_request(&launch);
+   ctrl.borrow_mut().response(&ui,&wire,&launch,false,&serde_json::Value::Null,Some(&serde_json::json!({"message":crate::core_cloud_diagnostics::REVIEW_BEFORE_PLAY})));frame();
+   assert_eq!(ui.get_dialog_title(),"Previous cloud save warning");assert!(!ui.get_dialog_detail().contains("Save warning fixture"));
+   assert!(request_frames.try_recv().is_err());activate(8830);frame();
+   let ack:serde_json::Value=serde_json::from_slice(&request_frames.try_recv().unwrap()[4..]).unwrap();
+   assert_eq!(ack["method"],crate::domain::wire::ACKNOWLEDGE_CLOUD_WARNING);
+   assert_eq!(ack["args"],serde_json::json!(["fixture-cloud","Save warning fixture"]));
+   assert!(request_frames.try_recv().is_err(),"Acknowledging must not retry Play or mutate saves");
+   ui.hide().unwrap();
 }
 
 #[test]
@@ -3431,7 +3454,7 @@ fn controller_defaults_and_game_overrides_are_wired_in_native_settings() {
     assert_eq!(locales["method"], "game-locales");
     c.paint(&ui);
     let tools = ui.get_game_settings_launch_tools();
-    assert_eq!(tools.dual_sense.value, "Enabled (this game only)");
+    assert_eq!(tools.dual_sense.value, "Enabled");
     assert_eq!(tools.dual_shock.value, "Use global default");
     assert_eq!(tools.dual_shock.options.row_count(), 3);
     assert!(tools.dual_shock.help.contains("054c:09cc"));
@@ -3445,7 +3468,7 @@ fn controller_defaults_and_game_overrides_are_wired_in_native_settings() {
     assert_eq!(ui.get_game_settings_launch_tools().dual_shock.value, "Use global default");
     c.intent(&ui, &wire, "fixture", ready, "game-controller-picker", "dualShock4Compatibility", "");
     c.intent(&ui, &wire, "fixture", ready, "picker-pick", "disabled", "");
-    assert_eq!(ui.get_game_settings_launch_tools().dual_shock.value, "Disabled (this game only)");
+    assert_eq!(ui.get_game_settings_launch_tools().dual_shock.value, "Disabled");
     assert!(frames.try_recv().is_err(), "Selections edit only the draft until Save");
     c.intent(&ui, &wire, "fixture", ready, "dialog-confirm", "", "");
     let request: Value = serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();

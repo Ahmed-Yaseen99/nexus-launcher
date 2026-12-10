@@ -4,6 +4,10 @@ use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
 };
+pub(crate) const REVIEW_BEFORE_PLAY: &str =
+    "Review the cloud-save warning before starting another game.";
+pub(crate) const REVIEW_BEFORE_SETUP: &str =
+    "Review the cloud-save warning before starting another operation";
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Problem {
     Conflict,
@@ -15,6 +19,9 @@ enum Problem {
 pub(crate) struct Diagnostics {
     problem: Option<Problem>,
     resolver_seen: bool,
+    reason: Option<&'static str>,
+    code: Option<u32>,
+    disabled: bool,
 }
 fn result_after<'a>(line: &'a str, marker: &str) -> Option<(u32, &'a str)> {
     let at = line.find(marker)? + marker.len();
@@ -30,11 +37,25 @@ fn result_after<'a>(line: &'a str, marker: &str) -> Option<(u32, &'a str)> {
     ))
 }
 impl Diagnostics {
+    pub(crate) fn disable(&mut self) {
+        *self = Self {
+            disabled: true,
+            ..Self::default()
+        };
+    }
+    pub(crate) fn reason(&self) -> Option<&'static str> {
+        self.reason
+    }
+    pub(crate) fn error_code(&self) -> Option<String> {
+        self.code.map(|hr| format!("0x{hr:08X}"))
+    }
     pub(crate) fn status(&self) -> Option<&'static str> {
         match self.problem? {
             Problem::Conflict if self.resolver_seen => Some("conflict-with-resolver"),
             Problem::Conflict => Some("conflict"),
             Problem::Unavailable => Some("unavailable"),
+            Problem::Upload if self.reason == Some("final-upload") => Some("upload-failed"),
+            Problem::Upload if self.reason == Some("final-sync") => Some("sync-failed"),
             Problem::Interrupted | Problem::Upload => Some("upload-unconfirmed"),
         }
     }
@@ -48,41 +69,73 @@ impl Diagnostics {
     }
     }
     pub fn forced_stop(&mut self) {
-        if matches!(self.problem, None | Some(Problem::Unavailable)) {
-            self.problem = Some(Problem::Interrupted);
+        if self.problem.is_none() {
+            self.record(Problem::Interrupted, "forced-stop", None);
         }
     }
     pub fn unavailable(&mut self) {
         if self.problem.is_none() {
-            self.problem = Some(Problem::Unavailable);
+            self.record(Problem::Unavailable, "provider-unavailable", None);
         }
     }
     pub fn cleanup_failed(&mut self) {
-        if self.problem != Some(Problem::Conflict) {
-            self.problem = Some(Problem::Upload);
+        if self.problem.is_none() {
+            self.record(Problem::Upload, "finalization", None);
         }
     }
+    fn record(&mut self, problem: Problem, reason: &'static str, code: Option<u32>) -> bool {
+        if self.disabled
+            || self.problem == Some(Problem::Conflict)
+            || matches!(self.problem, Some(Problem::Upload | Problem::Interrupted))
+                && problem == Problem::Unavailable
+        {
+            return false;
+        }
+        if self.problem == Some(problem) {
+            // A confirmed upload failure is stronger than uncertain cleanup.
+            // Other stages may enrich a generic warning with a real HRESULT.
+            let weight = |reason| match reason {
+                "final-upload" => 2,
+                "final-sync" => 1,
+                _ => 0,
+            };
+            let new = weight(reason);
+            let old = self.reason.map_or(0, weight);
+            if new < old || new == old && (self.code.is_some() || code.is_none()) {
+                return false;
+            }
+        }
+        self.problem = Some(problem);
+        self.reason = Some(reason);
+        self.code = code;
+        true
+    }
     pub fn observe(&mut self, line: &str) -> bool {
+        if self.disabled {
+            return false;
+        }
         let line = line.trim().to_ascii_lowercase();
         if result_after(&line, "nexus-saves: conflict-resolution hr=")
             .is_some_and(|(hr, tail)| hr == 0x8083000a && tail == " backups=retained")
         {
             let changed = self.problem != Some(Problem::Conflict) || !self.resolver_seen;
             self.problem = Some(Problem::Conflict);
+            self.reason = Some("conflict");
+            self.code = Some(0x8083000a);
             self.resolver_seen = true;
             return changed;
         }
-        let mut problem = None;
         if let Some((hr, ".")) =
             result_after(&line, "gdkc:initialize_provider cloud sync failed, hr ")
+                .filter(|(hr, _)| hr >> 31 == 1)
         {
-            problem = Some(if hr == 0x8083000a {
-                Problem::Conflict
+            return if hr == 0x8083000a {
+                self.record(Problem::Conflict, "conflict", Some(hr))
             } else {
-                Problem::Unavailable
-            });
+                self.record(Problem::Unavailable, "provider-start", Some(hr))
+            };
         } else if line.contains("gdkc:cloud_disable cloud saves disabled for this session") {
-            problem = Some(Problem::Unavailable);
+            return self.record(Problem::Unavailable, "provider-disabled", None);
         } else if let Some((_, tail)) = line.split_once("xodus-savesync: cloud 0 downloaded ") {
             if tail.split_once(" uploaded ").is_some_and(|(a, b)| {
                 !a.is_empty()
@@ -90,62 +143,71 @@ impl Diagnostics {
                     && a.bytes().all(|c| c.is_ascii_digit())
                     && b.bytes().all(|c| c.is_ascii_digit())
             }) {
-                problem = Some(Problem::Unavailable);
+                return self.record(Problem::Unavailable, "provider-unavailable", None);
             }
         } else if let Some((_, tail)) = line.split_once("gdkc:") {
             if let Some((name, text)) = tail.split_once(' ') {
-                if !name.is_empty()
-                    && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-                    && [
-                        "final cloud upload failed",
-                        "cloud save session release failed",
-                        "file save provider failed",
-                    ]
-                    .iter()
-                    .any(|prefix| text.starts_with(prefix))
+                if !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
                 {
-                    problem = Some(Problem::Upload);
+                    for (marker, reason) in [
+                        ("final cloud upload failed", "final-upload"),
+                        ("cloud save session release failed", "provider-release"),
+                        ("file save provider failed", "file-provider"),
+                    ] {
+                        if let Some(rest) = text
+                            .strip_prefix(marker)
+                            .filter(|r| r.is_empty() || r.starts_with([',', ' ']))
+                        {
+                            let code = result_after(rest, ", hr ")
+                                .or_else(|| result_after(rest, " hr="))
+                                .filter(|(hr, tail)| {
+                                    hr >> 31 == 1
+                                        && (tail.is_empty() || tail.starts_with([',', ';', '.']))
+                                })
+                                .map(|(hr, _)| hr);
+                            return self.record(Problem::Upload, reason, code);
+                        }
+                    }
                 }
             }
         }
-        if problem.is_none() {
-            if result_after(&line, "nexus-files: final-sync hr=").is_some_and(|(hr, tail)| {
+        if let Some((hr, _)) =
+            result_after(&line, "nexus-files: final-sync hr=").filter(|(hr, tail)| {
                 hr >> 31 == 1
                     && tail
                         .strip_prefix(" uploaded=")
                         .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
-            }) {
-                problem = Some(Problem::Upload);
-            }
-            for stage in [
-                "session setup",
-                "final upload",
-                "session closed",
-                "runtime drain complete",
-            ] {
-                if result_after(&line, &format!("nexus cloud saves: {stage} hr="))
-                    .is_some_and(|(hr, tail)| hr >> 31 == 1 && tail.is_empty())
-                {
-                    problem = Some(if stage == "session setup" {
-                        Problem::Unavailable
-                    } else {
-                        Problem::Upload
-                    });
-                }
-            }
-        }
-        let Some(problem) = problem else {
-            return false;
-        };
-        if self.problem == Some(problem)
-            || self.problem == Some(Problem::Conflict)
-            || matches!(self.problem, Some(Problem::Upload | Problem::Interrupted))
-                && problem == Problem::Unavailable
+            })
         {
-            return false;
+            return self.record(Problem::Upload, "final-sync", Some(hr));
         }
-        self.problem = Some(problem);
-        true
+        for (marker, problem, reason) in [
+            (
+                "nexus cloud saves: session setup hr=",
+                Problem::Unavailable,
+                "provider-start",
+            ),
+            (
+                "nexus cloud saves: final upload hr=",
+                Problem::Upload,
+                "final-upload",
+            ),
+            (
+                "nexus cloud saves: session closed hr=",
+                Problem::Upload,
+                "provider-release",
+            ),
+            (
+                "nexus cloud saves: runtime drain complete hr=",
+                Problem::Upload,
+                "runtime-drain",
+            ),
+        ] {
+            if let Some((hr, "")) = result_after(&line, marker).filter(|(hr, _)| hr >> 31 == 1) {
+                return self.record(problem, reason, Some(hr));
+            }
+        }
+        false
     }
 }
 pub(crate) struct Log {
@@ -230,7 +292,8 @@ mod tests {
         use std::io::Write;
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(&vec![b'A'; 2 * 1024 * 1024]).unwrap();
-        file.write_all(b"\nNexus cloud saves: final upload hr=80004005").unwrap();
+        file.write_all(b"\nNexus cloud saves: final upload hr=80004005")
+            .unwrap();
         file.seek(SeekFrom::Start(0)).unwrap();
         let mut log = Log::new(file);
         log.finish().unwrap();
@@ -252,5 +315,58 @@ mod tests {
         assert!(state.message().unwrap().contains("choose a save"));
         state.cleanup_failed();
         assert!(state.message().unwrap().contains("choose a save"));
+    }
+
+    #[test]
+    fn cloud_error_preserves_the_observed_stage_and_code_not_raw_log_text() {
+        let mut state = Diagnostics::default();
+        assert!(state.observe("gdkc:initialize_provider cloud sync failed, hr 80072ee2."));
+        assert_eq!(
+            (state.status(), state.reason()),
+            (Some("unavailable"), Some("provider-start"))
+        );
+        assert_eq!(state.error_code().as_deref(), Some("0x80072EE2"));
+        state.cleanup_failed();
+        assert_eq!(state.error_code().as_deref(), Some("0x80072EE2"));
+        assert!(state
+            .observe("gdkc:flush final cloud upload failed, hr 0x80004005; dirty save retained."));
+        assert_eq!(
+            (state.status(), state.reason()),
+            (Some("upload-failed"), Some("final-upload"))
+        );
+        assert_eq!(state.error_code().as_deref(), Some("0x80004005"));
+        assert!(!state.observe("nexus cloud saves: runtime drain complete hr=80070005"));
+        assert_eq!(state.error_code().as_deref(), Some("0x80004005"));
+
+        let mut files = Diagnostics::default();
+        assert!(files.observe(
+            "gdkc:provider file save provider failed hr=0x80070005; local data is retained"
+        ));
+        assert_eq!(
+            (files.status(), files.reason()),
+            (Some("upload-unconfirmed"), Some("file-provider"))
+        );
+        assert_eq!(files.error_code().as_deref(), Some("0x80070005"));
+        assert!(files.observe("nexus-files: final-sync hr=80072ee2 uploaded=0"));
+        assert_eq!(
+            (files.status(), files.reason()),
+            (Some("sync-failed"), Some("final-sync"))
+        );
+        assert_eq!(files.error_code().as_deref(), Some("0x80072EE2"));
+
+        let mut uncertain = Diagnostics::default();
+        uncertain.forced_stop();
+        assert_eq!(
+            (
+                uncertain.status(),
+                uncertain.reason(),
+                uncertain.error_code()
+            ),
+            (Some("upload-unconfirmed"), Some("forced-stop"), None)
+        );
+        uncertain.disable();
+        assert!(!uncertain.observe("gdkc:cloud_disable cloud saves disabled for this session"));
+        uncertain.cleanup_failed();
+        assert!(uncertain.message().is_none());
     }
 }

@@ -399,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn cloud_warning_reopens_review_then_allows_an_explicit_second_quit(){
+    fn download_consent_reopens_review_then_allows_an_explicit_second_quit(){
         let wire=Wire::detached_for_tests();let mut life=Lifecycle::new();life.request_shutdown(&wire);
         assert!(life.shutdown_needs_review(&wire));assert_eq!(life.phase(),Phase::Running);assert!(!life.force_available());
         life.request_shutdown(&wire);assert_eq!(life.phase(),Phase::ShutdownPending);

@@ -933,8 +933,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             seq+=1;send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;
             if let Some(request)=closing_after_launch.take(){
                 if play.is_none(){
-                    if data["gameOperation"]["cloudSaveWarning"].is_string()&&data["cloudSaveWarningAcknowledged"]!=true{send(json!({"v":wire::VERSION,"kind":"response","id":request,"ok":false,"error":{"code":"CLOUD_SAVE_WARNING","message":"Cloud upload completion was not confirmed. Review the warning before closing.","retryable":false}}))?;}
-                    else if let Some(active)=install.as_ref(){active.drain();shutdown_after_install=Some(request);}
+                    if let Some(active)=install.as_ref(){active.drain();shutdown_after_install=Some(request);}
                     else if party.busy()||steam.busy()||components.busy()||runtime_import.busy()||content.busy()||diagnostic_save.is_some(){shutdown_after_install=Some(request);}
                     else{
                         // This close succeeds immediately. Give any pending
@@ -1997,9 +1996,6 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             if main_request&&args.is_some_and(|a|a.len()==2&&a[0].is_string()&&a[1].is_string()&&a[0]==data["gameOperation"]["id"]&&a[1]==data["gameOperation"]["cloudSaveWarning"]){data["cloudSaveWarningAcknowledged"]=true.into();seq+=1;send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":true,"result":{"acknowledged":true}}))?;}
             else{send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"BAD_ARGUMENTS","message":"Invalid warning acknowledgement.","retryable":false}}))?;}continue;
         }
-        if shutdown_request&&play.is_none()&&launching.is_none()&&data["gameOperation"]["cloudSaveWarning"].is_string()&&data["cloudSaveWarningAcknowledged"]!=true{
-            send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"CLOUD_SAVE_WARNING","message":"Review the cloud-save warning before closing. Local progress was preserved; upload completion was not confirmed.","retryable":false}}))?;continue;
-        }
         if launching.is_some()&&["login","import-game","update-game","start-install","install-game-content","resume-download","pause-download","cancel-download","add-game-library","set-default-game-library","remove-game-library","set-store-market"].contains(&method.unwrap_or("")){
             send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"GAME_BUSY","message":"Wait for the current game preparation to finish or cancel it first.","retryable":true}}))?;continue;
         }
@@ -2539,7 +2535,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             let outcome=(||->io::Result<crate::core_vc_runtime::Operation>{
                 let game_id=args.filter(|a|main_request&&a.len()==1).and_then(|a|a[0].as_str()).ok_or_else(||invalid("Choose a valid installed game"))?;
                 if play.is_some()||launching.is_some()||install.is_some()||login.is_some(){return Err(invalid("Finish the active game, installation or sign-in first"));}
-                if data["gameOperation"]["cloudSaveWarning"].is_string()&&data["cloudSaveWarningAcknowledged"]!=true{return Err(invalid("Review the cloud-save warning before starting another operation"));}
+                if data["gameOperation"]["cloudSaveWarning"].is_string()&&data["cloudSaveWarningAcknowledged"]!=true{return Err(invalid(crate::core_cloud_diagnostics::REVIEW_BEFORE_SETUP));}
                 let fresh=snapshot(profile)?;let game=fresh["games"].as_array().and_then(|rows|rows.iter().find(|g|g["id"]==game_id)).cloned().ok_or_else(||invalid("Game not found in this profile"))?;
                 Ok(crate::core_vc_runtime::Operation::start(profile,id,game))
             })();
@@ -2567,7 +2563,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                          && matches!(row["status"].as_str(),Some("queued"|"running"|"paused"))) {
                          return Err(invalid("Finish or cancel this game's add-on download before playing."));
                      }
-                    if data["gameOperation"]["cloudSaveWarning"].is_string()&&data["cloudSaveWarningAcknowledged"]!=true{return Err(invalid("Review the cloud-save warning before starting another game."));}
+                     if data["gameOperation"]["cloudSaveWarning"].is_string()&&data["cloudSaveWarningAcknowledged"]!=true{return Err(invalid(crate::core_cloud_diagnostics::REVIEW_BEFORE_PLAY));}
                     let game=data["games"].as_array().and_then(|a|a.iter().find(|g|g["id"]==game_id)).cloned().ok_or_else(||invalid("Game not found in this profile"))?;
                     if offline_check.is_some() || offline_accounts.pending() {
                         return Err(invalid("Wait for the offline-permission check, or refresh your Store account before playing."));
@@ -2771,11 +2767,9 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 let mut terminal=session.projection();terminal["status"]="complete".into();if data["gameOperation"]["cloudSaveWarning"]!=terminal["cloudSaveWarning"]{data["cloudSaveWarningAcknowledged"]=false.into();}data["gameOperation"]=terminal;play.take();
                 seq+=1;send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))?;
             }
-            if data["gameOperation"]["cloudSaveWarning"].is_string()&&data["cloudSaveWarningAcknowledged"]!=true{
-                send(json!({"v":wire::VERSION,"kind":"response","id":id,"ok":false,"error":{"code":"CLOUD_SAVE_WARNING","message":"Cloud upload completion was not confirmed. Review the warning before closing.","retryable":false}}))?;continue;
-            }
             // Play and a standalone transfer may coexist. Settle Play and
-            // surface any cloud warning before waiting only on transfers/jobs.
+            // publish its final status before draining transfers/jobs. Completed
+            // cloud warnings are informational and never veto shutdown.
             if let Some(active) = install.as_ref() {
                 active.drain();
                 shutdown_after_install = Some(id.to_owned());
