@@ -1056,7 +1056,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                                 offline_accounts.observe(&auth);
                                 data["auth"]=auth;
                             }
-                            (update.status,(!update.verified).then(||"The Xbox player change could not be verified. Refresh the list before trying again.".into()))
+                            (update.status,(!update.verified).then(||"The Xbox player change could not be verified. Reopen account management before trying again.".into()))
                         }
                         Err(error)=>(None,Some(error.to_string())),
                     };
@@ -1504,7 +1504,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
             }
             continue;
         }
-        if matches!(method,Some(crate::core_saved_players::READ|crate::core_saved_players::ENABLE|crate::core_saved_players::USE|crate::core_saved_players::FORGET)) {
+        if matches!(method,Some(crate::core_saved_players::READ|crate::core_saved_players::USE|crate::core_saved_players::FORGET)) {
             let result=(||->Result<(),RpcError>{
                 use crate::core_saved_players::{self as saved,Mode};
                 let bad=("BAD_ARGUMENTS","Invalid saved Xbox player request.",false);
@@ -1512,7 +1512,6 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 let args=args.filter(|_|main_request).ok_or(bad)?;
                 let (mode,target,scope)=match (method,args.as_slice()) {
                     (Some(saved::READ),[]) => (Mode::Read,None,None),
-                    (Some(saved::ENABLE),[scope]) => (Mode::Enable,None,Some(saved::valid_scope(scope).ok_or(bad)?)),
                     (Some(saved::USE|saved::FORGET),[target,scope]) => (
                         if method==Some(saved::USE){Mode::Use}else{Mode::Forget},
                         Some(crate::core_saved_accounts::license_account(target).ok_or(bad)?),Some(saved::valid_scope(scope).ok_or(bad)?)),
@@ -1533,10 +1532,14 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                         return Err(("PROFILE_BUSY","Leave Xbox Party and finish the active social operation first.",true));
                     }
                 }
-                login=Some(crate::core_login::Login::saved_players(profile,id,mode,expected,target.map(str::to_owned),scope.map(str::to_owned))
-                    .map_err(|_|("SAVED_PLAYERS_UNAVAILABLE","The saved Xbox player operation could not be started.",false))?);
-                data["auth"]["running"]=true.into();
-                data["auth"]["action"]=saved::READ.into();
+                 login=Some(crate::core_login::Login::saved_players(profile,id,mode,expected,target.map(str::to_owned),scope.map(str::to_owned))
+                     .map_err(|_|("SAVED_PLAYERS_UNAVAILABLE","The saved Xbox player operation could not be started.",false))?);
+                 // Metadata reads hold the account worker slot but do not
+                 // invalidate Store roles or trigger an offline status refresh.
+                 if mode!=Mode::Read {
+                     data["auth"]["running"]=true.into();
+                     data["auth"]["action"]=saved::READ.into();
+                 }
                 Ok(())
             })();
             match result {

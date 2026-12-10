@@ -1,13 +1,12 @@
-//! Optional Xbox player retention. Tokens are never read by the launcher.
+//! Role-scoped Xbox player retention. Tokens are never read by the launcher.
 use crate::{core::{invalid, profile_directory}, core_account, core_logout::Roles};
 use serde_json::{json, Value};
-use std::{fs, io, os::unix::fs::MetadataExt, path::Path, time::Duration};
+use std::{fs, io, os::unix::fs::MetadataExt, path::Path, sync::atomic::{AtomicBool,Ordering}, time::Duration};
 
 pub(crate) const READ: &str = "saved-players";
-pub(crate) const ENABLE: &str = "remember-players";
 pub(crate) const USE: &str = "use-player";
 pub(crate) const FORGET: &str = "forget-player";
-pub(crate) const METHODS: &[&str] = &[READ, ENABLE, USE, FORGET];
+pub(crate) const METHODS: &[&str] = &[READ, USE, FORGET];
 
 pub(crate) fn available(profile: &Path) -> bool {
     // Both the account worker and the player browser sign-in must use the
@@ -15,16 +14,12 @@ pub(crate) fn available(profile: &Path) -> bool {
     (|| -> io::Result<bool> {
         let owner=fs::metadata("/proc/self")?.uid();
         let Some(backend)=core_account::saved_players_cli(owner)? else {return Ok(false);};
-        let mut command=core_account::portable_command(profile,&backend);
-        // Clap help returns before opening the credential provider.
-        command.args([READ,"--help"]);
-        let output=core_account::read_bounded(&mut command,16*1024,Duration::from_secs(2))?;
-        Ok(output.windows(b"--scope".len()).any(|part|part==b"--scope"))
+        Ok(supports(profile,&backend))
     })().unwrap_or(false)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Mode { Read, Enable, Use, Forget }
+pub(crate) enum Mode { Read, Use, Forget }
 
 pub(crate) struct Updated {
     pub status: Option<Value>,
@@ -55,8 +50,10 @@ fn parse(bytes: &[u8]) -> io::Result<Value> {
     let row = &reply["players"];
     let enabled = row["enabled"].as_bool().ok_or_else(bad)?;
     let roles = Roles::scope(&[row.get("store").ok_or_else(bad)?.clone(),row.get("active").ok_or_else(bad)?.clone()]).ok_or_else(bad)?;
-    let scope = valid_scope(&row["scope"]).ok_or_else(bad)?;
     let accounts = row["accounts"].as_array().filter(|v| v.len() <= 64 && (enabled || v.is_empty())).ok_or_else(bad)?;
+    let scope=if row["scope"].is_null()&&!enabled&&accounts.is_empty()&&roles.store().is_none()&&roles.player().is_none() {
+        None // a legacy or unused profile without materialized role epochs
+    }else{Some(valid_scope(&row["scope"]).ok_or_else(bad)?)};
     let mut unique = std::collections::HashSet::new();
     if !accounts.iter().all(|value| name(value).is_some_and(|n| unique.insert(n))) { return Err(bad()); }
     Ok(json!({"enabled":enabled,"accounts":accounts,"active":roles.player(),"store":roles.store(),"scope":scope}))
@@ -66,10 +63,65 @@ fn matches_roles(status: &Value, roles: &Roles) -> bool {
     status["store"].as_str() == roles.store() && status["active"].as_str() == roles.player()
 }
 
+fn supports(profile:&Path,backend:&fs::File)->bool {
+    let mut command=core_account::portable_command(profile,backend);
+    // Clap help returns before opening the credential provider.
+    command.args([READ,"--help"]);
+    core_account::read_bounded(&mut command,16*1024,Duration::from_secs(2))
+        .is_ok_and(|output|output.windows(b"--scope".len()).any(|part|part==b"--scope"))
+}
+
+/// Once the user explicitly starts a separate Xbox sign-in, ensure the same
+/// verified signer can save it (and keep the previous active player) in its
+/// encrypted vault. The caller already owns and revalidates the profile lease.
+pub(crate) fn player_vault_available(profile:&Path,signer:&fs::File,owner:u32)->io::Result<bool> {
+    let Some(backend)=core_account::saved_players_cli(owner)? else{return Ok(false);};
+    Ok(same_binary(signer,&backend)? && supports(profile,signer))
+}
+
+fn same_binary(a:&fs::File,b:&fs::File)->io::Result<bool> {
+    let a=a.metadata()?;let b=b.metadata()?;
+    Ok((a.dev(),a.ino())==(b.dev(),b.ino()))
+}
+
+pub(crate) fn ensure_player_vault(profile:&Path,signer:&fs::File,owner:u32,roles:&Roles,cancel:&AtomicBool,recheck:impl Fn()->io::Result<()>)->io::Result<Value> {
+    let observe=|enable:Option<&str>|query(profile,signer,enable.map(|scope|("--enable",scope)));
+    let recheck=||{
+        recheck()?;
+        let current=core_account::saved_players_cli(owner)?.ok_or_else(||invalid("The sign-in backend changed."))?;
+        if !same_binary(signer,&current)?{return Err(invalid("The sign-in backend changed."));}
+        check_cancel(cancel)?;
+        Ok(())
+    };
+    ensure_enabled(roles,observe,recheck)
+}
+
+pub(crate) fn check_cancel(cancel:&AtomicBool)->io::Result<()> {
+    if cancel.load(Ordering::Acquire) {Err(io::Error::new(io::ErrorKind::Interrupted,"Sign-in cancelled."))}else{Ok(())}
+}
+
+fn ensure_enabled(roles:&Roles,mut query:impl FnMut(Option<&str>)->io::Result<Value>,recheck:impl Fn()->io::Result<()>)->io::Result<Value> {
+    let changed=||invalid("The Xbox player could not be saved for this sign-in.");
+    recheck()?;
+    let before=query(None)?;
+    if !matches_roles(&before,roles){return Err(changed());}
+    if before["enabled"]==true {recheck()?;return Ok(before);}
+    let scope=valid_scope(&before["scope"]).ok_or_else(changed)?;
+    recheck()?;
+    // A reply may be lost after the encrypted commit. Read back once, never
+    // repeat the write and never switch the Store or Xbox active slots here.
+    let _=query(Some(scope));
+    let after=query(None)?;
+    let slots=|scope:&str|scope.rsplit_once(':').map(|(slots,_)|slots.to_owned());
+    if after["enabled"]!=true || !matches_roles(&after,roles)
+        || valid_scope(&after["scope"]).and_then(slots)!=slots(scope) {return Err(changed());}
+    recheck()?;
+    Ok(after)
+}
+
 pub(crate) fn allows(mode: Mode, status: &Value, target: Option<&str>) -> bool {
     match mode {
         Mode::Read => true,
-        Mode::Enable => status["enabled"] == false && target.is_none(),
         Mode::Use | Mode::Forget => status["enabled"] == true && target.is_some_and(|target| {
             status["active"].as_str() != Some(target)
                 && status["accounts"].as_array().is_some_and(|rows| rows.iter().any(|row| row.as_str() == Some(target)))
@@ -91,7 +143,14 @@ pub(crate) fn run(profile: &Path, mode: Mode, expected: &Roles, target: Option<&
     let lease = profile_directory(profile, owner)?;
     if lease.metadata()?.mode() & 0o077 != 0 { return Err(changed()); }
     lease.try_lock().map_err(|_| invalid("Finish the active launcher operation before changing Xbox players."))?;
-    let store = core_account::existing_store(profile, owner)?.ok_or_else(||invalid("Sign in first to remember Xbox players on this device."))?;
+    let store=match core_account::existing_store(profile,owner)? {
+        Some(store)=>store,
+        None if mode==Mode::Read && expected.store().is_none() && expected.player().is_none()=>{
+            crate::core_entitlements::lease_owner(profile,&lease).map_err(|_|changed())?;
+            return Ok(Updated{status:Some(empty_list(expected)),auth:None,verified:true});
+        }
+        None=>return Err(changed()),
+    };
     let backend = core_account::saved_players_cli(owner)?.ok_or_else(||invalid("A compatible Nexus Backend is required for saved Xbox players."))?;
     let observe = || -> io::Result<Value> {
         crate::core_entitlements::lease_owner(profile, &lease).map_err(|_| changed())?;
@@ -99,7 +158,8 @@ pub(crate) fn run(profile: &Path, mode: Mode, expected: &Roles, target: Option<&
         core_account::status(profile)
     };
     if Roles::observed(&observe()?).as_ref() != Some(expected) { return Err(changed()); }
-    let before = query(profile, &backend, None)?;
+    let mut before = query(profile, &backend, None)?;
+    if mode==Mode::Read && before["scope"].is_null() && expected.player().is_none() {before=empty_list(expected);}
     if !matches_roles(&before, expected) { return Err(changed()); }
     if mode == Mode::Read {
         if Roles::observed(&observe()?).as_ref() != Some(expected) { return Err(changed()); }
@@ -108,7 +168,6 @@ pub(crate) fn run(profile: &Path, mode: Mode, expected: &Roles, target: Option<&
     let scope = scope.filter(|scope| before["scope"].as_str() == Some(*scope)).ok_or_else(changed)?;
     if !allows(mode, &before, target) || Roles::observed(&observe()?).as_ref() != Some(expected) { return Err(changed()); }
     let flag = match mode {
-        Mode::Enable => "--enable".to_owned(),
         Mode::Use => format!("--use={}", target.ok_or_else(changed)?),
         Mode::Forget => format!("--forget={}", target.ok_or_else(changed)?),
         Mode::Read => unreachable!(),
@@ -128,7 +187,6 @@ pub(crate) fn run(profile: &Path, mode: Mode, expected: &Roles, target: Option<&
         after["enabled"] == true && after["store"].as_str() == expected.store()
             && same_store && same_player==(mode!=Mode::Use)
             && match mode {
-                Mode::Enable => after["active"].as_str() == expected.player(),
                 Mode::Use => after["active"].as_str() == target,
                 Mode::Forget => after["active"].as_str() == expected.player()
                     && after["accounts"].as_array().is_some_and(|rows| !rows.iter().any(|row| row.as_str() == target)),
@@ -139,9 +197,54 @@ pub(crate) fn run(profile: &Path, mode: Mode, expected: &Roles, target: Option<&
     Ok(Updated {status,auth,verified})
 }
 
+fn empty_list(roles:&Roles)->Value {json!({"enabled":false,"accounts":[],"active":roles.player(),"store":roles.store(),"scope":null})}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const STORE:&str="22222222-2222-2222-2222-222222222222";
+    const PLAYER:&str="33333333-3333-3333-3333-333333333333";
+    const VAULT:&str="44444444-4444-4444-4444-444444444444";
+
+    #[test]
+    fn saved_players_enable_once_with_bound_scope_and_verify_even_if_reply_is_lost() {
+        let roles=Roles::scope(&[json!("store"),json!("player")]).unwrap();
+        let before=json!({"enabled":false,"store":"store","active":"player","scope":format!("{STORE}:{PLAYER}:none")});
+        let after=json!({"enabled":true,"store":"store","active":"player","scope":format!("{STORE}:{PLAYER}:{VAULT}"),"accounts":["player"]});
+        let mut calls=0;
+        let verified=ensure_enabled(&roles,|scope| {
+            calls+=1;
+            match calls {
+                1=>{assert_eq!(scope,None);Ok(before.clone())}
+                2=>{assert_eq!(scope,before["scope"].as_str());Err(invalid("fixture lost response"))}
+                3=>{assert_eq!(scope,None);Ok(after.clone())}
+                _=>panic!("should not retry a vault write"),
+            }
+        },||Ok(())).unwrap();
+        assert_eq!(verified,after);
+        assert_eq!(ensure_enabled(&roles,|scope|{assert_eq!(scope,None);Ok(after.clone())},||Ok(())).unwrap(),after);
+
+        let checks=std::cell::Cell::new(0);
+        assert!(ensure_enabled(&roles,|scope|{assert_eq!(scope,None);Ok(before.clone())},|| {
+            checks.set(checks.get()+1);
+            if checks.get()==2 {Err(io::Error::from(io::ErrorKind::Interrupted))}else{Ok(())}
+        }).is_err());
+        let mut swapped=after;
+        swapped["scope"]=format!("{PLAYER}:{STORE}:{VAULT}").into();
+        let mut committed=false;
+        assert!(ensure_enabled(&roles,|scope|{
+            if scope.is_some(){committed=true;}
+            Ok(if committed {swapped.clone()}else{before.clone()})
+        },||Ok(())).is_err(),"identical names cannot conceal a Store or player epoch change");
+    }
+
+    #[test]
+    fn saved_players_empty_profile_has_no_vault_scope_and_no_actions() {
+        let status=parse(br#"{"schema":1,"players":{"enabled":false,"scope":null,"store":null,"active":null,"accounts":[]}}"#).unwrap();
+        assert!(status["scope"].is_null());assert!(!allows(Mode::Use,&status,Some("fixture")));
+        assert!(parse(br#"{"schema":1,"players":{"enabled":true,"scope":null,"store":null,"active":null,"accounts":[]}}"#).is_err());
+    }
 
     #[test]
     fn status_is_metadata_only_and_rejects_stale_or_active_targets() {

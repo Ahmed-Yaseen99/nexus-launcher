@@ -350,8 +350,7 @@ pub struct Controller {
     browser_chooser: Option<(crate::platform::browser_chooser::Chooser,Vec<Value>)>,
     signin_after_browser:Option<(String,Vec<Value>)>,
     saved_list_attempted:bool,
-    saved_players_expanded:bool,
-    saved_players_attempted:bool,
+    saved_players_read: SavedPlayersRead,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -376,6 +375,14 @@ struct OfflinePermissionsUi {
     request:Option<String>,
     result:Option<Value>,
     error:Option<String>,
+}
+
+#[derive(Default)]
+enum SavedPlayersRead {
+    #[default]
+    Idle,
+    Pending(String),
+    Checked(Option<Json>),
 }
 
 /// Source `StorePage` state: one visible feed at a time (search results or the
@@ -880,8 +887,7 @@ impl Controller {
             browser_chooser: None,
             signin_after_browser:None,
             saved_list_attempted:false,
-            saved_players_expanded:false,
-            saved_players_attempted:false,
+            saved_players_read: SavedPlayersRead::Idle,
         }
     }
 
@@ -1045,9 +1051,16 @@ impl Controller {
             self.saved_list_attempted=true;
             let _=self.send(ui,wire,crate::core_saved_accounts::READ,Vec::new(),"saved-account-list");
         }
-        if self.saved_players_expanded && !self.saved_players_attempted && self.saved_player_management() && !self.account_busy() {
-            self.saved_players_attempted=true;
-            let _=self.send(ui,wire,crate::core_saved_players::READ,Vec::new(),"saved-players-list");
+        if matches!(self.saved_players_read, SavedPlayersRead::Idle)
+            && self.saved_player_management() && !self.account_busy() {
+            self.saved_players_read = match self.send(ui, wire, crate::core_saved_players::READ, Vec::new(), "saved-players-list") {
+                Ok(id) => SavedPlayersRead::Pending(id),
+                Err(reason) => {
+                    self.toast(ui, "error", &self.lang.text(&reason));
+                    SavedPlayersRead::Checked(None)
+                }
+            };
+            self.paint(ui);
         }
         if self.page=="settings" && !self.offline_permissions.attempted {self.check_offline_permissions(ui,wire);}
         use std::sync::mpsc::TryRecvError;
@@ -1200,34 +1213,38 @@ impl Controller {
     pub(crate) fn saved_actions_enabled(&self)->bool {
         self.saved_management_open() && !self.account_busy() && AuthVm::from_json(&self.snapshot).stored.is_some()
     }
+    fn saved_player_management_confirmed(snapshot: &Json) -> bool {
+        snapshot.flag("savedPlayersSupported") == Some(true)
+            && snapshot.child("settings").is_some_and(|settings| settings.flag("firstRunCompleted") == Some(true)
+                && settings.flag(crate::core_saved_accounts::KEY) == Some(true))
+            && snapshot.child("auth").is_some_and(|auth| auth.flag("savedAccountsEnabled") == Some(true)
+                && auth.flag("stored").is_some())
+    }
     pub(crate) fn saved_player_management(&self) -> bool {
-        self.page=="settings" && self.has_snapshot && !self.wizard_active() && self.companion_note.is_empty()
-            && self.implemented(crate::core_saved_players::READ)
-            && self.snapshot.flag("savedPlayersSupported")==Some(true)
-            && AuthVm::from_json(&self.snapshot).stored.is_some()
+        self.saved_management_open() && self.implemented(crate::core_saved_players::READ)
+            && Self::saved_player_management_confirmed(&self.snapshot)
     }
     pub(crate) fn saved_players(&self) -> Option<&Json> {
-        if !self.saved_players_expanded {return None;}
+        if !self.saved_player_management() {return None;}
+        let SavedPlayersRead::Checked(Some(checked)) = &self.saved_players_read else {return None;};
         let auth=self.snapshot.child("auth")?;
         let status=auth.child("savedPlayers")?;
         let scope=json!(status.text("scope"));
         let vm=AuthVm::from_json(&self.snapshot);
-        (self.saved_player_management() && crate::core_saved_players::valid_scope(&scope).is_some()
+        // A snapshot can still carry the previous opening's list. Use it only
+        // after Core has confirmed the exact metadata for this opening/scope.
+        (status == checked && status.flag("enabled") == Some(true) && crate::core_saved_players::valid_scope(&scope).is_some()
             && status.text("store")==vm.username.as_deref() && status.text("active")==vm.player.as_deref()).then_some(status)
     }
-    pub(crate) fn saved_players_expanded(&self) -> bool {
-        self.saved_player_management() && self.saved_players_expanded
-    }
     fn saved_player_args(&self, method:&str, target:&str) -> Option<Vec<Value>> {
-        if self.account_busy() || !self.implemented(method) {return None;}
+        if self.account_busy() || !self.implemented(method)
+            || !matches!(method, crate::core_saved_players::USE | crate::core_saved_players::FORGET) {return None;}
         let status=self.saved_players()?;
         let scope=json!(status.text("scope")?);
-        if method==crate::core_saved_players::ENABLE {
-            return (status.flag("enabled")==Some(false) && target.is_empty()).then_some(vec![scope]);
-        }
-        if status.flag("enabled")!=Some(true) || status.text("active")==Some(target)
-            || !status.items("accounts").iter().any(|row|row.as_str()==Some(target)) {return None;}
-        Some(vec![json!(target),scope])
+        let name=json!(target);
+        crate::core_saved_accounts::license_account(&name)?;
+        (status.text("active") != Some(target) && status.items("accounts").iter().any(|row| row.as_str() == Some(target)))
+            .then_some(vec![name, scope])
     }
     fn confirm_saved_player(&mut self,ui:&App,method:&str,target:&str) {
         if self.dialog.is_some() {return;}
@@ -1297,7 +1314,7 @@ impl Controller {
     }
     fn signout_args(&self,player_only:bool)->Option<Vec<Value>> {
         if self.page!="settings" || !self.has_snapshot || !self.companion_note.is_empty() || self.wizard_active()
-            || !self.implemented(crate::core_logout::METHOD) {return None;}
+            || !self.implemented(crate::core_logout::METHOD) || (player_only && !self.saved_management_open()) {return None;}
         let auth=self.snapshot.child("auth")?;
         let store=if auth.flag("stored")? {Some(auth.text("username")?)} else {None};
         let mut args=vec![json!(store),json!(auth.text("player"))];
@@ -1343,7 +1360,7 @@ impl Controller {
     }
 
     pub(crate) fn player_signin_args(&self)->Option<Vec<Value>> {
-        if !self.account_sign_in_available() || self.page!="settings" || self.wizard_active() {return None;}
+        if !self.account_sign_in_available() || !self.saved_management_open() {return None;}
         let values=self.signout_args(false)?;
         let [store,previous]=values.as_slice() else {return None;};
         Some(vec![json!(true),store.clone(),previous.clone()])
@@ -2264,6 +2281,17 @@ impl Controller {
             self.paint(ui);return;
         }
         if crate::core_saved_players::METHODS.contains(&method.as_str()) {
+            if method == crate::core_saved_players::READ {
+                if !matches!(&self.saved_players_read, SavedPlayersRead::Pending(request) if request == id) {
+                    self.paint(ui);
+                    return;
+                }
+                self.saved_players_read = SavedPlayersRead::Checked(ok.then(|| Json::from_value(result)));
+            } else if method == crate::core_saved_players::FORGET && matches!(self.saved_players_read, SavedPlayersRead::Checked(_)) {
+                // Forget does not switch roles. Accept only the new readback,
+                // not the old row, while waiting for the matching snapshot.
+                self.saved_players_read = SavedPlayersRead::Checked(ok.then(|| Json::from_value(result)));
+            }
             if !ok {
                 let message=error.and_then(|e|e["message"].as_str()).unwrap_or("Saved Xbox players could not be checked.");
                 self.toast(ui,"error",&self.lang.text(message));
@@ -2323,7 +2351,15 @@ impl Controller {
         if matches!(method.as_str(), "login" | "account-refresh" | "cancel-login" | "set-signin-browser") {
             if method == "account-refresh" { self.finish_startup_account(ui); }
             if ok && label=="login-player" && result["player"].is_string() {
-                self.toast(ui,"success",&self.lang.t("ui.player_account_signed_in_ac36aa2"));
+                // A new sign-in can replace the credential even when its
+                // display name (and therefore the projected role) is unchanged.
+                self.saved_players_read = SavedPlayersRead::Idle;
+                if result["playerSaved"] == false {
+                    self.toast(ui, "info", &self.lang.text_cs("Xbox player signed in, but this sign-in could not be saved on this device.",
+                        "Hráč Xbox je přihlášený, ale přihlášení se nepodařilo uložit v tomto zařízení."));
+                } else {
+                    self.toast(ui,"success",&self.lang.t("ui.player_account_signed_in_ac36aa2"));
+                }
             }
             if !ok {
                 let message = error.and_then(|value| value.get("message")).and_then(Value::as_str)
@@ -3046,9 +3082,8 @@ impl Controller {
             self.saved_list_attempted=false;
         }
         if before_auth.username!=next_auth.username || before_auth.player!=next_auth.player || before_auth.stored!=next_auth.stored
-            || (self.snapshot.child("auth").and_then(|a|a.child("savedPlayers")).is_some()
-                && next.child("auth").and_then(|a|a.child("savedPlayers")).is_none() && !next_auth.running) {
-            self.saved_players_attempted=false;
+            || Self::saved_player_management_confirmed(&self.snapshot) != Self::saved_player_management_confirmed(&next) {
+            self.saved_players_read = SavedPlayersRead::Idle;
         }
         if self.expanded_download.as_deref().is_some_and(|id| {
             !next.items("downloads").iter().any(|row| row.text("id") == Some(id))
@@ -3279,6 +3314,9 @@ impl Controller {
             self.detail.close();
             self.manage_menu_open = false;
             self.gallery = None;
+            if page == "settings" && matches!(self.saved_players_read, SavedPlayersRead::Checked(None)) {
+                self.saved_players_read = SavedPlayersRead::Idle;
+            }
         }
         self.recent_collection_open=false;
         self.page = page.to_string();
@@ -3997,27 +4035,11 @@ impl Controller {
             "settings-account-management" if ready=>self.manage_saved_accounts(ui,wire),
             "settings-saved-use" if ready=>self.request_saved_mutation(ui,crate::core_saved_accounts::USE,target),
             "settings-saved-forget" if ready=>self.request_saved_mutation(ui,crate::core_saved_accounts::FORGET,target),
-            "settings-players-read" if ready && self.saved_player_management() && !self.account_busy()=>{
-                self.saved_players_expanded=true;
-                self.saved_players_attempted=true;
-                if let Err(message)=self.send(ui,wire,crate::core_saved_players::READ,Vec::new(),"saved-players-list") {self.toast(ui,"error",&message);}
-                self.paint(ui);
-            }
-            "settings-players-hide" if ready=>{
-                self.saved_players_expanded=false;
-                self.paint(ui);
-            }
-            "settings-players-enable" if ready=>{
-                if let Some(args)=self.saved_player_args(crate::core_saved_players::ENABLE,"") {
-                    if let Err(message)=self.send(ui,wire,crate::core_saved_players::ENABLE,args,"saved-players-enable") {self.toast(ui,"error",&message);}
-                    self.paint(ui);
-                }
-            }
             "settings-player-use" if ready=>self.confirm_saved_player(ui,crate::core_saved_players::USE,target),
             "settings-player-forget" if ready=>self.confirm_saved_player(ui,crate::core_saved_players::FORGET,target),
             "settings-account-sign-out" if ready=>self.request_signout(ui,false),
             "settings-player-sign-out" if ready=>self.request_signout(ui,true),
-            "settings-player-sign-in" if ready && (self.saved_management_open() || self.saved_players().is_some()) && !self.account_busy()=>{
+            "settings-player-sign-in" if ready && !self.account_busy()=>{
                 if let Some(args)=self.player_signin_args() {self.begin_signin_browser(ui,args);}
             }
             "settings-offline-refresh" if ready=>self.check_offline_permissions(ui,wire),

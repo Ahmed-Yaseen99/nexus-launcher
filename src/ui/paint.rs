@@ -1803,10 +1803,11 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
     ui.set_settings_account_title(account_name.map(str::to_owned).unwrap_or_else(|| {
         if auth.stored == Some(false) { t.t("ui.not_signed_in_491fc91") } else { t.t("ui.account_status_unavailable_3b97a47") }
     }).into());
-    ui.set_settings_player_overline(t.t("ui.xbox_player_account_021c236").into());
-    ui.set_settings_player_title(auth.player.as_deref().map(|player| match auth.gamertag.as_deref().filter(|tag| *tag != player) {
+    let player_name = auth.player.as_deref().map(|player| match auth.gamertag.as_deref().filter(|tag| *tag != player) {
         Some(tag) => format!("{tag} · {player}"), None => player.to_owned(),
-    }).unwrap_or_else(||t.t("ui.no_separate_player_account_44980b5")).into());
+    });
+    ui.set_settings_account_player_role(player_name.map(|name| t.text_cs("Xbox player: {name}", "Hráč Xbox: {name}").replace("{name}", &name)).unwrap_or_default().into());
+    ui.set_settings_player_title(t.text_cs("Separate player account", "Samostatný hráčský účet").into());
     ui.set_settings_player_detail(t.t("ui.player_account_help_1d6f365").into());
     let account_busy = ctrl.account_busy();
     let can_cancel = ctrl.can_cancel_sign_in();
@@ -1823,24 +1824,19 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
     ui.set_settings_account_logout_busy(ctrl.signout_pending(false));
     ui.set_settings_player_logout_label(t.t("ui.sign_out_player_account_013bd34").into());
     let players=ctrl.saved_players();
-    let show_player=ctrl.saved_management_open() || players.is_some();
-    ui.set_settings_player_logout_visible(show_player && ctrl.signout_visible(true));
+    let player_signout=ctrl.signout_visible(true);
+    let player_signin=ctrl.player_signin_args().is_some();
+    ui.set_settings_player_card_visible(player_signout || player_signin || ctrl.saved_player_management());
+    ui.set_settings_player_logout_visible(player_signout);
     ui.set_settings_player_logout_enabled(ctrl.signout_enabled(true));
     ui.set_settings_player_logout_busy(ctrl.signout_pending(true));
-    let player_signin=show_player && ctrl.player_signin_args().is_some();
     ui.set_settings_player_login_visible(player_signin);
     ui.set_settings_player_login_enabled(player_signin&&!account_busy);
-    ui.set_settings_player_login_label(t.t(if auth.player.is_some() {"auth.change_player_account"} else {"ui.sign_in_player_account_c15aa58"}).into());
-    ui.set_settings_saved_player_visible(ctrl.saved_player_management());
-    ui.set_settings_saved_player_hide_visible(ctrl.saved_players_expanded());
-    ui.set_settings_saved_player_open(players.is_some());
+    ui.set_settings_player_login_label(t.t("ui.sign_in_bfd402b").into());
     ui.set_settings_saved_player_actions_enabled(!account_busy);
-    ui.set_settings_saved_player_enable_visible(players.is_some_and(|p|p.flag("enabled")==Some(false)));
-    ui.set_settings_saved_player_check_label(t.text_cs(if players.is_some(){"Refresh saved Xbox players"}else{"Saved Xbox players"},
-        if players.is_some(){"Obnovit uložené Xbox hráče"}else{"Uložení Xbox hráči"}).into());
-    ui.set_settings_saved_player_enable_label(t.text_cs("Remember Xbox players on this device", "Zapamatovat Xbox hráče v tomto zařízení").into());
-    ui.set_settings_saved_player_hide_label(t.text_cs("Hide saved players", "Skrýt uložené hráče").into());
-    ui.set_settings_saved_player_note(t.text_cs("Xbox sign-ins are kept separately from Store accounts in the encrypted portable profile.","Přihlášení Xbox hráčů se ukládají odděleně od Store účtů v šifrovaném portable profilu.").into());
+    ui.set_settings_saved_player_use_allowed(ctrl.implemented(crate::core_saved_players::USE));
+    ui.set_settings_saved_player_forget_allowed(ctrl.implemented(crate::core_saved_players::FORGET));
+    ui.set_settings_saved_player_use_label(t.text_cs("Use", "Použít").into());
     let active_player=auth.player.as_deref().unwrap_or_default();
     let active_store=auth.username.as_deref().unwrap_or_default();
     let same_account=ui.get_settings_saved_active_account().as_str()==active_store && ui.get_settings_saved_player_active().as_str()==active_player;

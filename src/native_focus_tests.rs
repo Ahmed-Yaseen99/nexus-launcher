@@ -4388,7 +4388,7 @@ fn compiled_logout_confirmation_applies_only_to_the_displayed_account_roles() {
 #[test]
 fn compiled_player_login_keeps_the_player_scope_through_browser_selection() {
     use serde_json::{json,Value};
-    use slint::{LogicalPosition,platform::{PointerEventButton,WindowEvent}};
+    use slint::{LogicalPosition,Model,platform::{PointerEventButton,WindowEvent}};
     let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     let clock=Rc::new(Cell::new(Duration::ZERO));
     slint::platform::set_platform(Box::new(ScenePlatform{window:window.clone(),clock:clock.clone()})).unwrap();
@@ -4398,7 +4398,7 @@ fn compiled_player_login_keeps_the_player_scope_through_browser_selection() {
         "auth":{"stored":store.is_some(),"savedAccountsEnabled":true,"running":false,"username":store,"player":player}});
     let active=state(Some("inert Store"),None);
     let changed=state(Some("inert Store"),Some("old Player"));
-    {let mut c=ctrl.borrow_mut();c.page="settings".into();c.implemented.extend(["login".into(),"logout".into(),"saved-accounts".into(),"update-settings".into(),"set-signin-browser".into()]);c.apply_snapshot(&ui,&state(None,None));}
+    {let mut c=ctrl.borrow_mut();c.page="settings".into();c.implemented.extend(["login".into(),"logout".into(),"saved-accounts".into(),"saved-players".into(),"update-settings".into(),"set-signin-browser".into()]);c.apply_snapshot(&ui,&state(None,None));}
     let hit=Rc::new(Cell::new(None));let out=hit.clone();
     ui.global::<crate::generated::Focus>().on_publish(move|_,id,_,x,y,w,h,enabled|if id==6136 && enabled {out.set(Some((x+w/2.,y+h/2.)));});
     let (wire,frames)=crate::wire::Wire::capturing_for_tests();
@@ -4409,7 +4409,10 @@ fn compiled_player_login_keeps_the_player_scope_through_browser_selection() {
     let mut pixels=vec![Rgb8Pixel::default();1440*1050];
     let mut draw=||{for _ in 0..6 {clock.set(clock.get()+Duration::from_millis(35));slint::platform::update_timers_and_animations();window.draw_if_needed(|r|{r.render(&mut pixels,1440);});}};
     draw();assert!(!ui.get_settings_player_login_visible());
-    ctrl.borrow_mut().apply_snapshot(&ui,&active);draw();assert!(ui.get_settings_player_login_enabled());
+    ctrl.borrow_mut().apply_snapshot(&ui,&active);ctrl.borrow_mut().frame(&ui,&wire);draw();
+    assert!(ui.get_settings_player_card_visible() && ui.get_settings_player_login_enabled());
+    assert_eq!(ui.get_settings_saved_player_names().row_count(),0);
+    assert!(frames.try_recv().is_err(),"Legacy Backend must not read the vault or disable ordinary player sign-in");
     let (x,y)=hit.get().unwrap();
     if !(80.0..1000.0).contains(&y) {
         let position=LogicalPosition::new(x,650.);
@@ -4427,13 +4430,17 @@ fn compiled_player_login_keeps_the_player_scope_through_browser_selection() {
     ctrl.borrow_mut().apply_snapshot(&ui,&changed);draw();assert!(!ui.get_settings_player_login_enabled());
     let reply=|request:&Value|{let id=request["id"].as_str().unwrap();wire.complete_request(id);ctrl.borrow_mut().response(&ui,&wire,id,true,&json!({}),None);};
     reply(&save);draw();assert!(frames.try_recv().is_err(),"A changed player must not send the earlier browser intent");
-    assert_eq!(ui.get_settings_player_login_label(),"Change player account");
+    assert_eq!(ui.get_settings_player_login_label(),"Sign in");
     let args=ctrl.borrow().player_signin_args().unwrap();
     ctrl.borrow_mut().save_signin_browser(&ui,&wire,"fixture-browser",args);
     let save=receive();reply(&save);draw();
     let login=receive();assert_eq!(login["method"],"login");assert_eq!(login["args"],json!([true,"inert Store","old Player"]));
     assert!(frames.try_recv().is_err());
     assert!(!ui.get_settings_player_login_enabled());
+    let id=login["id"].as_str().unwrap();wire.complete_request(id);
+    ctrl.borrow_mut().response(&ui,&wire,id,true,&json!({"player":"old Player","playerSaved":false}),None);
+    assert!(ui.get_toast_message().contains("could not be saved"));
+    assert!(ui.get_settings_account_player_role().contains("old Player"));
     eprintln!("[player-login-slnt] real-player-button=true scoped-browser-ack=true stale-role-never-falls-back-to-Store=true");
 }
 
@@ -4498,6 +4505,165 @@ fn compiled_saved_accounts_panel_is_opt_in_and_hides_without_forgetting() {
     assert_eq!(forget["args"],json!(["inert-b","inert-b","inert-player"]));
     assert!(frames.try_recv().is_err());
     eprintln!("[saved-accounts-slnt] real-open-hide-and-mutation-clicks=true only-captured-saved-account=true cancelled-or-stale-scope-sends-nothing=true active-forget-explained=true");
+}
+
+#[test]
+fn compiled_saved_players_follow_confirmed_management_and_current_roles() {
+    use serde_json::{json, Value};
+    use slint::{LogicalPosition, Model, platform::{PointerEventButton, WindowEvent}};
+    const FIRST: &str = "11111111-1111-1111-1111-111111111111:22222222-2222-2222-2222-222222222222:none";
+    const SECOND: &str = "33333333-3333-3333-3333-333333333333:22222222-2222-2222-2222-222222222222:none";
+    const THIRD: &str = "33333333-3333-3333-3333-333333333333:44444444-4444-4444-4444-444444444444:none";
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform {window: window.clone(), clock: clock.clone()})).unwrap();
+    let ui = crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(1440, 1100));
+    ui.show().unwrap();
+    let ctrl = Rc::new(RefCell::new(Controller::new(crate::i18n::Lang::new("en"))));
+    let state = |open, store, player, scope, accounts: &[&str]| json!({
+        "settings":{"firstRunCompleted":true,"interfaceLanguage":"en","multiAccountEnabled":open},
+        "credentialStore":{"provider":"portable"},"savedPlayersSupported":true,"games":[],
+        "auth":{"stored":true,"running":false,"savedAccountsEnabled":true,"username":store,"player":player,
+            "savedPlayers":{"enabled":true,"store":store,"active":player,"scope":scope,"accounts":accounts}},
+    });
+    let (a, b) = ("inert-player-a", "inert-player-b");
+    let (store_a, store_b) = ("inert-store-a", "inert-store-b");
+    let cached = state(false, store_a, a, FIRST, &[a, "stale-player"]);
+    let open = state(true, store_a, a, FIRST, &[a, b]);
+    let second = state(true, store_b, a, SECOND, &[a, b]);
+    let third = state(true, store_b, b, THIRD, &[a, b]);
+    {
+        let mut c = ctrl.borrow_mut();
+        c.page = "settings".into();
+        c.implemented.extend(["update-settings", "saved-accounts", "saved-players", "use-player", "forget-player",
+            "remember-players", "login", "logout", "set-signin-browser"].map(str::to_owned));
+        c.apply_snapshot(&ui, &cached);
+    }
+    let (wire, frames) = crate::wire::Wire::capturing_for_tests();
+    let report = Rc::new(RefCell::new(std::collections::HashMap::new()));
+    let out = report.clone();
+    ui.global::<crate::generated::Focus>().on_publish(move |generation,id,_,x,y,w,h,enabled| {
+        out.borrow_mut().insert(id, (generation, LogicalPosition::new(x+w/2.,y+h/2.), enabled));
+    });
+    let weak = ui.as_weak();
+    let c = ctrl.clone();
+    let w = wire.clone();
+    ui.on_intent(move |action,target,value| if let Some(ui) = weak.upgrade() {
+        c.borrow_mut().intent(&ui, &w, "fixture", &crate::domain::connection::Connection::Ready, &action, &target, &value);
+    });
+    let mut pixels = vec![Rgb8Pixel::default(); 1440*1100];
+    let mut draw = || for _ in 0..6 {
+        clock.set(clock.get() + Duration::from_millis(35));
+        slint::platform::update_timers_and_animations();
+        window.draw_if_needed(|r| { r.render(&mut pixels, 1440); });
+    };
+    let rendered = |id| report.borrow().get(&id).copied().filter(|(generation, _, _)|
+        *generation == ui.global::<crate::generated::Focus>().get_generation());
+    let hit = |id| rendered(id).filter(|(_, _, enabled)| *enabled).map(|(_, p, _)| p);
+    let click = |id, draw: &mut dyn FnMut()| {
+        let mut position = hit(id).unwrap_or_else(|| panic!("No rendered control {id}"));
+        if !(80.0..1060.0).contains(&position.y) {
+            let scroll = LogicalPosition::new(position.x, 700.0);
+            ui.window().dispatch_event(WindowEvent::PointerMoved {position: scroll});
+            ui.window().dispatch_event(WindowEvent::PointerScrolled {position: scroll, delta_x: 0.0, delta_y: 550.0-position.y});
+            draw();
+            position = hit(id).unwrap();
+        }
+        assert!((80.0..1060.0).contains(&position.y), "Control {id} is not clickable: {position:?}");
+        for event in [WindowEvent::PointerMoved {position}, WindowEvent::PointerPressed {position, button: PointerEventButton::Left},
+            WindowEvent::PointerReleased {position, button: PointerEventButton::Left}] {
+            ui.window().dispatch_event(event);
+        }
+        draw();
+    };
+    let request = |method: &str, args: Value| -> Value {
+        let frame: Value = serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+        assert_eq!(frame["method"], method);
+        assert_eq!(frame["args"], args);
+        assert!(frames.try_recv().is_err());
+        frame
+    };
+    let reply = |frame: &Value, result: &Value| {
+        let id = frame["id"].as_str().unwrap();
+        wire.complete_request(id);
+        ctrl.borrow_mut().response(&ui, &wire, id, true, result, None);
+    };
+    let put = |view: &Value| ctrl.borrow_mut().apply_snapshot(&ui, view);
+    let tick = || ctrl.borrow_mut().frame(&ui, &wire);
+
+    tick(); draw();
+    assert!(!ui.get_settings_player_card_visible());
+    assert_eq!(ui.get_settings_account_player_role(), "Xbox player: inert-player-a");
+    assert!(hit(6135).is_none() && hit(6136).is_none() && frames.try_recv().is_err());
+    click(6137, &mut draw);
+    let show = request("update-settings", json!([{"multiAccountEnabled":true}]));
+    reply(&show, &open["settings"]);
+    tick(); draw();
+    assert!(!ui.get_settings_player_card_visible() && frames.try_recv().is_err());
+    let mut open_with_cached_list = cached.clone();
+    open_with_cached_list["settings"]["multiAccountEnabled"] = true.into();
+    put(&open_with_cached_list); tick(); tick(); draw();
+    let list = request("saved-players", json!([]));
+    assert!(ui.get_settings_player_card_visible());
+    assert_eq!(ui.get_settings_player_title(), "Separate player account");
+    assert_eq!(ui.get_settings_saved_player_names().row_count(), 0);
+    reply(&list, &open["auth"]["savedPlayers"]);
+    assert_eq!(ui.get_settings_saved_player_names().row_count(), 0, "Wait for the matching Core snapshot");
+    put(&open); tick(); draw();
+    assert_eq!(ui.get_settings_saved_player_names().row_count(), 2);
+    assert_eq!(ui.get_settings_player_login_label(), "Sign in");
+    assert_eq!(ui.get_settings_saved_current_label(), "In use");
+    assert!(hit(6136).is_some() && hit(18401).is_some() && hit(18501).is_some());
+    assert!(hit(18400).is_none() && hit(18500).is_none());
+    for id in [18600, 18601, 18602] { assert!(rendered(id).is_none(), "Obsolete control {id} is rendered"); }
+    for (action, target) in [("settings-player-use", a), ("settings-player-forget", a), ("settings-player-use", "unknown"),
+        ("settings-players-read", ""), ("settings-players-enable", ""), ("settings-players-hide", "")] {
+        ctrl.borrow_mut().intent(&ui, &wire, "fixture", &crate::domain::connection::Connection::Ready, action, target, "");
+    }
+    assert!(!ui.get_dialog_open() && frames.try_recv().is_err());
+    click(18401, &mut draw);
+    assert!(ui.get_dialog_detail().contains(b) && frames.try_recv().is_err());
+    put(&second);
+    assert_eq!(ui.get_settings_saved_player_names().row_count(), 0);
+    tick(); tick();
+    let list = request("saved-players", json!([]));
+    reply(&list, &second["auth"]["savedPlayers"]);
+    put(&second); tick(); draw();
+    click(8830, &mut draw);
+    assert!(!ui.get_dialog_open() && frames.try_recv().is_err(), "The same inactive name is not confirmation for a new scope");
+    click(18401, &mut draw); click(8830, &mut draw);
+    let use_player = request("use-player", json!([b, SECOND]));
+    reply(&use_player, &third["auth"]["savedPlayers"]);
+    put(&third); tick(); tick();
+    let list = request("saved-players", json!([]));
+    reply(&list, &third["auth"]["savedPlayers"]);
+    put(&third); tick(); draw();
+    assert_eq!(ui.get_settings_saved_player_active(), b);
+    // Focus announcements are not removals: the log can retain a last
+    // rectangle for a repeater row destroyed within the same render frame.
+    // Controller navigation must use the live model rather than that log.
+    assert_eq!(ui.get_settings_saved_player_names().row_data(1).unwrap(), b);
+    assert!(!ctrl.borrow().keyboard_field_allowed(&ui,18401) && !ctrl.borrow().keyboard_field_allowed(&ui,18501));
+    assert!(ctrl.borrow().keyboard_field_allowed(&ui,18500));
+    click(18500, &mut draw); click(8830, &mut draw);
+    let forget = request("forget-player", json!([a, THIRD]));
+    let after_forget = state(true, store_b, b, THIRD, &[b]);
+    reply(&forget, &after_forget["auth"]["savedPlayers"]);
+    put(&after_forget); tick(); draw();
+    assert_eq!(ui.get_settings_saved_player_names().row_count(), 1);
+    click(6137, &mut draw);
+    let hide = request("update-settings", json!([{"multiAccountEnabled":false}]));
+    let closed = state(false, store_b, b, THIRD, &[b]);
+    reply(&hide, &closed["settings"]);
+    put(&closed); tick(); tick(); draw();
+    assert!(!ui.get_settings_player_card_visible() && ui.get_settings_saved_player_names().row_count() == 0);
+    assert_eq!(ui.get_settings_account_player_role(), "Xbox player: inert-player-b");
+    assert_eq!(ui.get_settings_account_title(), store_b);
+    for action in ["settings-player-sign-in", "settings-player-sign-out"] {
+        ctrl.borrow_mut().intent(&ui, &wire, "fixture", &crate::domain::connection::Connection::Ready, action, "", "");
+    }
+    assert!(!ui.get_dialog_open() && frames.try_recv().is_err());
 }
 
 

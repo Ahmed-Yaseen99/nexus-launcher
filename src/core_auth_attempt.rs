@@ -55,11 +55,11 @@ impl<V: AuthView> Attempt<V> {
         self.signer.first_library_page(market, library)
     }
 
-    pub(crate) fn player_status(&self,expected:&crate::core_logout::Roles)->io::Result<Value> {
+    pub(crate) fn player_status(&self,expected:&crate::core_logout::Roles,cancel:&std::sync::atomic::AtomicBool)->io::Result<Value> {
         if self.settled!=Some(Settlement::TransportComplete) {
             return Err(crate::core::invalid("The Xbox player sign-in did not complete."));
         }
-        self.signer.player_status(expected)
+        self.signer.player_status(expected,cancel)
     }
 
     #[cfg(test)]

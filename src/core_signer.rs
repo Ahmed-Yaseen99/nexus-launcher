@@ -7,6 +7,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nix::fcntl::{fcntl, FcntlArg, OFlag};
 use serde_json::Value;
@@ -50,6 +51,7 @@ pub struct Signer {
     profile_lock: Option<File>,
     fresh_profile: Option<PathBuf>,
     player_store: Option<File>,
+    player_vault_backend:Option<File>,
 }
 
 fn signin_args(reauthenticate:bool,player:bool)->Vec<&'static str> {
@@ -74,10 +76,10 @@ impl Signer {
 
     pub(crate) fn start_reauthentication(profile: &Path) -> io::Result<Self> { Self::start_kind(profile, true,None) }
 
-    pub(crate) fn start_player(profile:&Path,expected:&crate::core_logout::Roles)->io::Result<Self> {
-        Self::start_kind(profile,false,Some(expected))
+    pub(crate) fn start_player(profile:&Path,expected:&crate::core_logout::Roles,cancel:&AtomicBool)->io::Result<Self> {
+        Self::start_kind(profile,false,Some((expected,cancel)))
     }
-    fn start_kind(profile:&Path, reauthenticate:bool, player:Option<&crate::core_logout::Roles>) -> io::Result<Self> {
+    fn start_kind(profile:&Path, reauthenticate:bool, player:Option<(&crate::core_logout::Roles,&AtomicBool)>) -> io::Result<Self> {
         let component=|owner|if reauthenticate {crate::core_account::reauth_cli(owner)}else{crate::core_account::sign_in_cli(owner)};
         let owner = fs::metadata("/proc/self")?.uid();
         let (lock, verified) = match profile_directory(profile, owner) {
@@ -98,7 +100,7 @@ impl Signer {
         // reauthentication intent admits it, using the identity-bound component.
         // Check under the held profile lease before any native signer starts.
         let current=crate::core_account::status(profile)?;
-        let player_store=if let Some(expected)=player {
+        let player_store=if let Some((expected,_))=player {
             if crate::core_logout::Roles::observed(&current).as_ref()!=Some(expected) || !expected.active() {
                 return Err(invalid("The active accounts changed before player sign-in."));
             }
@@ -106,27 +108,73 @@ impl Signer {
         } else {admit(current["stored"].as_bool(), reauthenticate)?;None};
         let bin = match verified { Some(bin) => bin, None => component(owner)? };
         private_directory(lock.try_clone()?, owner)?;
+        let mut vault=false;
+        if let (Some((roles,cancel)),Some(store))=(player,player_store.as_ref()) {
+            let check=||->io::Result<()> {
+                if cancel.load(Ordering::Acquire) {return Err(io::Error::new(io::ErrorKind::Interrupted,"Sign-in cancelled."));}
+                crate::core_entitlements::lease_owner(profile,&lock).map_err(|_|invalid("The sign-in profile changed."))?;
+                crate::core_saved_accounts::same_store(profile,owner,store)?;
+                if crate::core_logout::Roles::observed(&crate::core_account::status(profile)?).as_ref()!=Some(roles) {
+                    return Err(invalid("The active accounts changed before player sign-in."));
+                }
+                Ok(())
+            };
+            check()?;
+            let prepare=||->io::Result<bool> {
+                let available=crate::core_saved_players::player_vault_available(profile,&bin,owner)?;
+                // Preserve an existing player before a possible role switch.
+                // A first sign-in needs no vault mutation until it succeeds,
+                // and can materialize legacy account state in the process.
+                if available&&roles.player().is_some() {
+                    crate::core_saved_players::ensure_player_vault(profile,&bin,owner,roles,cancel,check)?;
+                }
+                check()?;
+                Ok(available)
+            };
+            vault=prepare().map_err(|error| {
+                if error.kind()==io::ErrorKind::Interrupted {error}else{invalid("Could not prepare automatic Xbox player saving.")}
+            })?;
+        }
         let mut command = portable_command(profile, &bin);
         // This fixed CLI needs no helpers for login. An explicit non-directory
         // PATH prevents its optional SMBIOS probe from launching pkexec or
         // waiting for a desktop elevation prompt before the protocol starts.
         command.env("PATH", "/dev/null").args(signin_args(reauthenticate,player.is_some()));
+        if let Some((_,cancel))=player{crate::core_saved_players::check_cancel(cancel)?;}
         let mut signer = Self::spawn(&mut command, Some(lock))?;
         signer.fresh_profile = Some(profile.to_owned());
         signer.player_store=player_store;
+        signer.player_vault_backend=vault.then_some(bin);
         Ok(signer)
     }
 
-    pub(crate) fn player_status(&self,expected:&crate::core_logout::Roles)->io::Result<Value> {
+    pub(crate) fn player_status(&self,expected:&crate::core_logout::Roles,cancel:&AtomicBool)->io::Result<Value> {
         let unavailable=||invalid("The Xbox player sign-in could not be verified.");
         let profile=self.fresh_profile.as_deref().ok_or_else(unavailable)?;
         let lease=self.profile_lock.as_ref().ok_or_else(unavailable)?;
         let captured=self.player_store.as_ref().ok_or_else(unavailable)?.metadata()?;
         let owner=crate::core_entitlements::lease_owner(profile,lease).map_err(|_|unavailable())?;
-        let auth=crate::core_account::status(profile)?;
+        let mut auth=crate::core_account::status(profile)?;
         let actual=crate::core_account::existing_store(profile,owner)?.ok_or_else(unavailable)?.metadata()?;
         if (captured.dev(),captured.ino())!=(actual.dev(),actual.ino()) || !expected.verifies_player_signin(&auth) {
             return Err(unavailable());
+        }
+        if let Some(backend)=&self.player_vault_backend {
+            let roles=crate::core_logout::Roles::observed(&auth).ok_or_else(unavailable)?;
+            let check=||->io::Result<()> {
+                crate::core_entitlements::lease_owner(profile,lease).map_err(|_|unavailable())?;
+                crate::core_saved_accounts::same_store(profile,owner,self.player_store.as_ref().ok_or_else(unavailable)?)?;
+                if crate::core_logout::Roles::observed(&crate::core_account::status(profile)?).as_ref()!=Some(&roles){return Err(unavailable());}
+                Ok(())
+            };
+            let saved=crate::core_saved_players::ensure_player_vault(profile,backend,owner,&roles,cancel,check).ok();
+            check()?;
+            // Report the browser login as successful even when its active
+            // credentials could not be copied to the reusable saved list.
+            let retained=saved.as_ref().and_then(|v|v["accounts"].as_array()).is_some_and(|rows|
+                roles.player().is_some_and(|player|rows.iter().any(|row|row.as_str()==Some(player))));
+            if let Some(saved)=saved {auth["savedPlayers"]=saved;}
+            auth["playerSaved"]=retained.into();
         }
         Ok(auth)
     }
@@ -141,7 +189,7 @@ impl Signer {
     fn spawn(command: &mut Command, lock: Option<File>) -> io::Result<Self> {
         let child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
         let mut this = Self { child, input: None, output: None, reader: Reader::default(), session: Session::default(),
-            draining: false, profile_lock: lock, fresh_profile: None, player_store:None };
+            draining: false, profile_lock: lock, fresh_profile: None, player_store:None, player_vault_backend:None };
         this.input = this.child.stdin.take();
         this.output = this.child.stdout.take().map(BufReader::new);
         let fd = this.output.as_ref().ok_or_else(|| invalid("Missing signer pipe"))?.get_ref().as_raw_fd();
@@ -246,10 +294,10 @@ mod tests {
         let slot=tempfile::Builder::new().prefix("player-signin-admission-").tempdir_in(crate::core::profiles_root()).unwrap();
         let profile=slot.path().join("service");
         let roles=crate::core_logout::Roles::request(&[Value::String("inert store".into()),Value::Null]).unwrap();
-        assert!(Signer::start_player(&profile,&roles).is_err());assert!(!profile.exists());
+        assert!(Signer::start_player(&profile,&roles,&AtomicBool::new(false)).is_err());assert!(!profile.exists());
         let owner=fs::metadata("/proc/self").unwrap().uid();
         drop(crate::core::ensure_profile_directory(&profile,owner).unwrap());
-        assert!(Signer::start_player(&profile,&roles).is_err());assert_eq!(fs::read_dir(&profile).unwrap().count(),0);
+        assert!(Signer::start_player(&profile,&roles,&AtomicBool::new(false)).is_err());assert_eq!(fs::read_dir(&profile).unwrap().count(),0);
         let binary=crate::core_account::sign_in_cli(owner).unwrap();
         let mut command=portable_command(&profile,&binary);command.args(["login","--help"]);
         let bytes=crate::core_account::read_bounded(&mut command,4096,Duration::from_secs(6)).unwrap();

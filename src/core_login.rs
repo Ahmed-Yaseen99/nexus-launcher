@@ -143,14 +143,6 @@ pub(crate) fn scratch_for_browser(runtime:&Path,browser:&crate::core_login_brows
 }
 fn run(profile:&PathBuf,market:&str,cancel:&AtomicBool,tx:&mpsc::Sender<Event>,intent:&Intent)->Result<Completed,&'static str> {
     let browser=crate::core_login_browser::resolve(profile).map_err(|_|"The selected sign-in browser is unavailable.")?;
-    let signer=match intent {
-        Intent::Player(expected)=>Signer::start_player(profile,expected),
-        Intent::Store(true)=>Signer::start_reauthentication(profile),
-        Intent::Store(false)=>Signer::start(profile),
-    }
-        .map_err(|e|if e.kind()==io::ErrorKind::AlreadyExists {
-        "This profile already has a Store account. Use Refresh status."
-    }else{"The native Xodus sign-in could not start."})?;
     // Chromium's process-singleton socket is AF_UNIX and must fit sun_path.
     // The isolated source/profile paths are too long, including for TMPDIR.
     // Use the owner's short runtime directory; this is not persistent storage.
@@ -162,6 +154,17 @@ fn run(profile:&PathBuf,market:&str,cancel:&AtomicBool,tx:&mpsc::Sender<Event>,i
         use std::os::unix::ffi::OsStrExt;
         if !browser.is_firefox()&&scratch.path().as_os_str().as_bytes().len()>48 {return Err("The browser runtime path is too long.");}
     }
+    if cancel.load(Ordering::Acquire){return Err("Sign-in cancelled.");}
+    let signer=match intent {
+        Intent::Player(expected)=>Signer::start_player(profile,expected,cancel),
+        Intent::Store(true)=>Signer::start_reauthentication(profile),
+        Intent::Store(false)=>Signer::start(profile),
+    }.map_err(|e|if e.kind()==io::ErrorKind::AlreadyExists {
+        "This profile already has a Store account. Use Refresh status."
+    }else if e.kind()==io::ErrorKind::Interrupted {"Sign-in cancelled."}
+    else if intent.player() && e.to_string()=="Could not prepare automatic Xbox player saving." {
+        "Could not prepare automatic Xbox player saving. The Store and active Xbox accounts were not switched."
+    }else{"The native Xodus sign-in could not start."})?;
     let display=["DISPLAY","WAYLAND_DISPLAY","XAUTHORITY","XDG_RUNTIME_DIR","DBUS_SESSION_BUS_ADDRESS"].into_iter()
         .filter_map(|key|std::env::var(key).ok().map(|value|(key.to_owned(),value))).collect();
     let view=BrowserView::new(scratch.path().to_owned(),display,browser);
@@ -192,8 +195,9 @@ fn run(profile:&PathBuf,market:&str,cancel:&AtomicBool,tx:&mpsc::Sender<Event>,i
         thread::sleep(Duration::from_millis(4));
     }
     if let Intent::Player(expected)=intent {
-        let account=attempt.player_status(expected).map_err(|_|"The Xbox player sign-in could not be verified. Refresh account status.")?;
-        let payload=json!({"stored":account["stored"],"player":account["player"]});
+        let account=attempt.player_status(expected,cancel).map_err(|_|"The Xbox player sign-in could not be verified. Refresh account status.")?;
+        let mut payload=json!({"stored":account["stored"],"player":account["player"]});
+        if let Some(saved)=account["playerSaved"].as_bool(){payload["playerSaved"]=saved.into();}
         return Ok(Completed{library:None,payload,account:Some(account)});
     }
     let _=tx.send(Event::Note("Sign-in returned. Verifying your Microsoft Store Library..."));

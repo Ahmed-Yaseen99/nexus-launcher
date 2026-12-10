@@ -73,6 +73,7 @@ export component SettingsPage inherits Rectangle {
     in property <[ToggleRow]> controller-defaults;
     callback controller-toggled(string, bool);
     in property <string> account-title;
+    in property <string> account-player-role;
     in property <string> account-status;
     in property <string> account-status-tone;
     in property <string> account-note;
@@ -88,20 +89,13 @@ export component SettingsPage inherits Rectangle {
     in property <string> player-login-label;
     in property <bool> player-login-visible;
     in property <bool> player-login-enabled;
-    in property <bool> saved-player-visible;
-    in property <bool> saved-player-open;
-    in property <bool> saved-player-enable-visible;
-    in property <bool> saved-player-hide-visible;
+    in property <bool> player-card-visible;
     in property <bool> saved-player-actions-enabled;
-    in property <string> saved-player-check-label;
-    in property <string> saved-player-enable-label;
-    in property <string> saved-player-hide-label;
-    in property <string> saved-player-note;
+    in property <bool> saved-player-use-allowed;
+    in property <bool> saved-player-forget-allowed;
+    in property <string> saved-player-use-label;
     in property <[string]> saved-player-names;
     in property <string> saved-player-active;
-    callback saved-player-check;
-    callback saved-player-enable;
-    callback saved-player-hide;
     callback saved-player-use(string);
     callback saved-player-forget(string);
     in property <bool> saved-management-visible;
@@ -124,7 +118,6 @@ export component SettingsPage inherits Rectangle {
     in property <bool> account-refresh-enabled;
     in property <bool> offline-visible;
     in property <string> offline-title;
-    in property <string> player-overline;
     in property <string> player-title;
     in property <string> player-detail;
     in property <string> offline-detail;
@@ -568,6 +561,7 @@ export component SettingsPage inherits Rectangle {
                     spacing: 4px;
                     Text { text: root.account-overline; color: Tokens.text; font-size: 16px; font-weight: 650; }
                     Text { text: root.account-title; color: Tokens.text; font-size: 13px; wrap: word-wrap; }
+                    if root.account-player-role != "": Text { text: root.account-player-role; color: Tokens.muted; font-size: 12px; wrap: word-wrap; }
                 }
                 // Right-aligned 24px from the card edge, matching the OFF
                 // and other header badges instead of a hardcoded 140px slot.
@@ -651,33 +645,22 @@ export component SettingsPage inherits Rectangle {
                 }
             }
 
-            if root.player-logout-visible || root.player-login-visible || root.saved-player-visible: SettingsCard {
+            if root.player-card-visible: SettingsCard {
                 height: player-body.preferred-height + 48px;
                 player-body := VerticalLayout {
                     x: 24px; y: 24px; width: parent.width - 48px; height: self.preferred-height; spacing: 12px;
-                    CardHeading { overline: root.player-overline; title: root.player-title; detail: root.player-detail; }
-                    HorizontalLayout {
+                    CardHeading { title: root.player-title; detail: root.player-detail; }
+                    if root.player-login-visible || root.player-logout-visible: HorizontalLayout {
                         spacing: 10px; alignment: start;
                         if root.player-login-visible: PrimaryButton { label: root.player-login-label; enabled: root.player-login-enabled; focus-id: 6136; clicked => { root.player-login(); } }
                         if root.player-logout-visible: SecondaryButton { label: root.player-logout-label; enabled: root.player-logout-enabled; busy: root.player-logout-busy; focus-id: 6135; clicked => { root.player-logout(); } }
-                    }
-                    if root.saved-player-visible: HorizontalLayout {
-                        alignment: start;
-                        spacing: 10px;
-                        SecondaryButton { label: root.saved-player-check-label; enabled: root.saved-player-actions-enabled; focus-id: 18600; clicked => { root.saved-player-check(); } }
-                        if root.saved-player-hide-visible: SecondaryButton { label: root.saved-player-hide-label; enabled: root.saved-player-actions-enabled; focus-id: 18602; clicked => { root.saved-player-hide(); } }
-                    }
-                    if root.saved-player-open: Text { text: root.saved-player-note; color: Tokens.muted; font-size: 12px; wrap: word-wrap; }
-                    if root.saved-player-enable-visible: HorizontalLayout {
-                        alignment: start;
-                        SecondaryButton { label: root.saved-player-enable-label; enabled: root.saved-player-actions-enabled; focus-id: 18601; clicked => { root.saved-player-enable(); } }
                     }
                     for player[i] in root.saved-player-names: HorizontalLayout {
                         spacing: 8px;
                         Text { text: player; horizontal-stretch: 1; min-width: 20px; overflow: elide; color: Tokens.text; font-size: 13px; vertical-alignment: center; }
                         if player == root.saved-player-active: Text { text: root.saved-current-label; color: Tokens.muted; vertical-alignment: center; height: 44px; }
-                        if player != root.saved-player-active: SecondaryButton { label: root.saved-use-label; enabled: root.saved-player-actions-enabled; focus-id: 18400 + i; clicked => { root.saved-player-use(player); } }
-                        if player != root.saved-player-active: SecondaryButton { label: root.saved-forget-label; enabled: root.saved-player-actions-enabled; focus-id: 18500 + i; clicked => { root.saved-player-forget(player); } }
+                        if player != root.saved-player-active && root.saved-player-use-allowed: SecondaryButton { label: root.saved-player-use-label; enabled: root.saved-player-actions-enabled; focus-id: 18400 + i; clicked => { root.saved-player-use(player); } }
+                        if player != root.saved-player-active && root.saved-player-forget-allowed: SecondaryButton { label: root.saved-forget-label; enabled: root.saved-player-actions-enabled; focus-id: 18500 + i; clicked => { root.saved-player-forget(player); } }
                     }
                 }
             }

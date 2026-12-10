@@ -276,6 +276,7 @@ export component App inherits Window {
     in property <string> settings-controller-help;
     in property <[ToggleRow]> settings-controller-defaults;
     in property <string> settings-account-title;
+    in property <string> settings-account-player-role;
     in property <string> settings-account-login-label;
     in property <string> settings-account-logout-label;
     in property <bool> settings-account-logout-visible;
@@ -288,15 +289,11 @@ export component App inherits Window {
     in property <string> settings-player-login-label;
     in property <bool> settings-player-login-visible;
     in property <bool> settings-player-login-enabled;
-    in property <bool> settings-saved-player-visible;
-    in property <bool> settings-saved-player-open;
-    in property <bool> settings-saved-player-enable-visible;
-    in property <bool> settings-saved-player-hide-visible;
+    in property <bool> settings-player-card-visible;
     in property <bool> settings-saved-player-actions-enabled;
-    in property <string> settings-saved-player-check-label;
-    in property <string> settings-saved-player-enable-label;
-    in property <string> settings-saved-player-hide-label;
-    in property <string> settings-saved-player-note;
+    in property <bool> settings-saved-player-use-allowed;
+    in property <bool> settings-saved-player-forget-allowed;
+    in property <string> settings-saved-player-use-label;
     in property <[string]> settings-saved-player-names;
     in property <string> settings-saved-player-active;
     in property <string> settings-saved-player-scope;
@@ -320,7 +317,6 @@ export component App inherits Window {
     in property <bool> settings-account-refresh-enabled;
     in property <bool> settings-offline-visible;
     in property <string> settings-offline-title;
-    in property <string> settings-player-overline;
     in property <string> settings-player-title;
     in property <string> settings-player-detail;
     in property <string> settings-offline-detail;
@@ -1309,6 +1305,7 @@ export component App inherits Window {
                     controller-defaults: root.settings-controller-defaults;
                     controller-toggled(key, value) => { root.intent("settings-controller-default", key, value ? "true" : "false"); }
                     account-title: root.settings-account-title;
+                    account-player-role: root.settings-account-player-role;
                     account-status: root.settings-account-status;
                     account-status-tone: root.settings-account-status-tone;
                     account-note: root.settings-account-note;
@@ -1323,18 +1320,14 @@ export component App inherits Window {
                     player-logout-busy: root.settings-player-logout-busy;
                     player-login-label: root.settings-player-login-label;
                     player-login-visible: root.settings-player-login-visible;
-                     player-login-enabled: root.settings-player-login-enabled;
-                     saved-player-visible: root.settings-saved-player-visible;
-                     saved-player-open: root.settings-saved-player-open;
-                     saved-player-enable-visible: root.settings-saved-player-enable-visible;
-                     saved-player-hide-visible: root.settings-saved-player-hide-visible;
-                     saved-player-actions-enabled: root.settings-saved-player-actions-enabled;
-                     saved-player-check-label: root.settings-saved-player-check-label;
-                     saved-player-enable-label: root.settings-saved-player-enable-label;
-                     saved-player-hide-label: root.settings-saved-player-hide-label;
-                     saved-player-note: root.settings-saved-player-note;
-                     saved-player-names: root.settings-saved-player-names;
-                     saved-player-active: root.settings-saved-player-active;
+                    player-login-enabled: root.settings-player-login-enabled;
+                    player-card-visible: root.settings-player-card-visible;
+                    saved-player-actions-enabled: root.settings-saved-player-actions-enabled;
+                    saved-player-use-allowed: root.settings-saved-player-use-allowed;
+                    saved-player-forget-allowed: root.settings-saved-player-forget-allowed;
+                    saved-player-use-label: root.settings-saved-player-use-label;
+                    saved-player-names: root.settings-saved-player-names;
+                    saved-player-active: root.settings-saved-player-active;
                     saved-management-visible: root.settings-saved-management-visible;
                     saved-management-enabled: root.settings-saved-management-enabled;
                     saved-management-busy: root.settings-saved-management-busy;
@@ -1357,9 +1350,8 @@ export component App inherits Window {
                     account-refresh-busy: root.settings-account-refresh-busy;
                     offline-visible: root.settings-offline-visible;
                     offline-title: root.settings-offline-title;
-                     player-overline: root.settings-player-overline;
-                     player-title: root.settings-player-title;
-                     player-detail: root.settings-player-detail;
+                    player-title: root.settings-player-title;
+                    player-detail: root.settings-player-detail;
                     offline-detail: root.settings-offline-detail;
                     offline-status: root.settings-offline-status;
                     offline-tone: root.settings-offline-tone;
@@ -1515,12 +1507,9 @@ export component App inherits Window {
                     account-login => { root.intent("settings-account-sign-in", "", ""); }
                     account-logout => { root.intent("settings-account-sign-out", "", ""); }
                     player-logout => { root.intent("settings-player-sign-out", "", ""); }
-                     player-login => { root.intent("settings-player-sign-in", "", ""); }
-                     saved-player-check => { root.intent("settings-players-read", "", ""); }
-                     saved-player-enable => { root.intent("settings-players-enable", "", ""); }
-                     saved-player-hide => { root.intent("settings-players-hide", "", ""); }
-                     saved-player-use(name) => { root.intent("settings-player-use", name, ""); }
-                     saved-player-forget(name) => { root.intent("settings-player-forget", name, ""); }
+                    player-login => { root.intent("settings-player-sign-in", "", ""); }
+                    saved-player-use(name) => { root.intent("settings-player-use", name, ""); }
+                    saved-player-forget(name) => { root.intent("settings-player-forget", name, ""); }
                     saved-management-clicked => { root.intent("settings-account-management", "", ""); }
                     saved-use(account) => { root.intent("settings-saved-use",account,""); }
                     saved-forget(account) => { root.intent("settings-saved-forget",account,""); }
