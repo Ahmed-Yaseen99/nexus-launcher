@@ -1977,7 +1977,7 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
             t.text_cs("Update", "Aktualizovat")
         } else {t.t("ui.install_569ca49")});
         crate::generated::RuntimeFamilyRow {id:id.into(),title:title.into(),detail:lines.join("\n").into(),status:status.into(),tone:tone.into(),
-            install_label:install_label.unwrap_or_default().into(),install_enabled:ctrl.can_install_runtime_release(id)}
+            install_label:install_label.unwrap_or_default().into(),install_enabled:ctrl.can_install_runtime_release(id) }
     }).collect();
     ui.set_settings_runtime_families(sync_control_rows(ui.get_settings_runtime_families(),families,|a,b|
         a.id == b.id && a.install_label == b.install_label));
@@ -2414,7 +2414,7 @@ fn paint_overlays(ctrl: &mut Controller, ui: &App) {
             ui.set_dialog_danger(dialog.danger.clone().unwrap_or_default().into());
             ui.set_dialog_show_cancel(true);
             ui.set_dialog_show_confirm(dialog.confirm.is_some());
-            ui.set_dialog_confirm_danger(dialog.kind=="delete-files-confirm");
+            ui.set_dialog_confirm_danger(dialog.kind == "delete-files-confirm");
             let deletion_checkbox=dialog.kind=="cancel-download" && dialog.danger.is_some();
             ui.set_dialog_delete_check_label(if deletion_checkbox {t.text_cs("Permanently delete this incomplete installation","Trvale smazat tuto neúplnou instalaci").into()}else{Default::default()});
             ui.set_dialog_delete_checked(deletion_checkbox&&ctrl.cancel_delete_checked);

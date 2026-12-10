@@ -15,6 +15,10 @@ for name in critical:
  p=payload/name;p.parent.mkdir(mode=0o755,parents=True,exist_ok=True);p.write_bytes((('#!/bin/sh\nexit 77\n' if name in ['proton','files/bin/wine','files/bin/wineserver'] else 'inert fixture '+marker)+'\n').encode());p.chmod(0o755 if name in ['proton','files/bin/wine','files/bin/wineserver'] else 0o644);files[name]=hashlib.sha256(p.read_bytes()).hexdigest()
 p=payload/'XODUS_NEXUS_PATCH.json';p.write_text(json.dumps(metadata));files[p.name]=hashlib.sha256(p.read_bytes()).hexdigest()
 z=payload/'files/share/default_pfx/dosdevices/z:';z.parent.mkdir(mode=0o755,parents=True,exist_ok=True);z.symlink_to('/')
+if marker in ['automatic-cache-old','automatic-cache-new']:
+ name='files/share/default_pfx/drive_c/windows/Installer/'+('aec3.msi' if marker.endswith('old') else '6f0.msi')
+ p=payload/name;p.parent.mkdir(mode=0o755,parents=True,exist_ok=True);p.write_bytes(b'Inert template installer cache')
+ files[name]=hashlib.sha256(p.read_bytes()).hexdigest()
 manifest={'schema':1,'family':family,'sourceRepository':repository,'sourceCommit':graph['proton'],'arch':'x64','prefixSchema':1,'sourceLockSha256':lock,'files':files,'symlinks':{'files/share/default_pfx/dosdevices/z:':'/'}}
 manifest['buildId']=hashlib.sha256(json.dumps(manifest,ensure_ascii=False,separators=(',',':')).encode()).hexdigest();(payload/'nexus-family.json').write_text(json.dumps(dict(manifest,buildId='f'*64) if marker=='bad-build-id' else manifest,indent=2))
 binary=base+'-x86_64.tar.xz'

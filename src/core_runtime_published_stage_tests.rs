@@ -317,3 +317,130 @@ fn published_update_keeps_unscannable_prefixes_and_rebases_only_the_opened_title
     assert_eq!(fs::read(&save).unwrap(),b"unchanged save");
     assert_eq!(dirty.metadata().unwrap().permissions().mode()&0o777,0o777);
 }
+
+#[test]
+fn explicit_runtime_cleanup_rebases_only_owned_slots_and_reclaims_the_older_build() {
+    use std::os::unix::fs::{DirBuilderExt,PermissionsExt,symlink};
+    let first=ReleaseFixture::new("cleanup-old");let next=ReleaseFixture::new("cleanup-new");
+    let publish=|release:&ReleaseFixture| {
+        let approval=release.approval_for(&first.state);let job=work();
+        let stage=prepare_with(&first.profile,&approval,&job,|u,n|release.metadata(u,n),|u|release.archive(u,release.archive.clone())).unwrap();
+        let mut state=Publication::default();stage.publish(&first.profile,&job,&mut state).unwrap();assert!(state.committed);
+        crate::core_runtime::managed(&first.root,"nexus").unwrap()
+    };
+    let old=publish(&first);
+    let alias=crate::core_runtime_import::current_files(&old.root).unwrap().unwrap();
+    let compat=first._slot.path().join("compatdata/game");let pfx=compat.join("pfx");
+    let system=pfx.join("drive_c/windows/system32");let wow=pfx.join("drive_c/windows/syswow64");
+    let cache=pfx.join("drive_c/windows/Packer");
+    for path in [&system,&wow,&cache]{fs::DirBuilder::new().recursive(true).mode(0o700).create(path).unwrap();}
+    fs::set_permissions(&cache,fs::Permissions::from_mode(0o777)).unwrap();
+    let save=pfx.join("canary.sav");fs::write(&save,b"never change progress").unwrap();
+    let x64="lib/wine/x86_64-windows/xgameruntime.dll";let x86="lib/wine/i386-windows/winhttp.dll";
+    symlink(alias.join(x64),system.join("xgameruntime.dll")).unwrap();
+    symlink(old.root.join("files").join(x86),wow.join("winhttp.dll")).unwrap();
+    // Out-of-scope slot that happens to look like a Wine DLL must not move.
+    let custom=cache.join("xgameruntime.dll");symlink(alias.join(x64),&custom).unwrap();
+    let vendor=system.join("Vendor/xgameruntime.dll");fs::create_dir(vendor.parent().unwrap()).unwrap();
+    symlink(alias.join(x64),&vendor).unwrap();
+    symlink("../../../../totally missing",pfx.join("irrelevant link")).unwrap();
+    let foreign=first.root.join("variants/nexus-cachyos/unrelated");fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+    fs::write(&foreign,b"other family").unwrap();
+    let active=publish(&next);let active_id=active.build_id.as_deref().unwrap();
+    let active_raw=crate::core_runtime::update_pointer(&first.root,"nexus").unwrap().0;
+    assert_eq!(alias.canonicalize().unwrap(),old.root.join("files"));
+    let cleanup=|| {
+        let mut report=super::super::retention::cleanup::Report::default();
+        super::super::retention::cleanup::apply(&first.profile,&first.root,"nexus",active_id,&active_raw,&work(),&mut report).unwrap();
+        report.view("nexus",None)
+    };
+    let held=directory(&compat).unwrap();held.try_lock().unwrap();
+    let mut report=super::super::retention::cleanup::Report::default();
+    assert!(super::super::retention::cleanup::apply(&first.profile,&first.root,"nexus",active_id,&active_raw,&work(),&mut report).is_err());
+    assert_eq!(system.join("xgameruntime.dll").canonicalize().unwrap(),old.root.join("files").join(x64));
+    drop(held);
+    let old_module=old.root.join("files").join(x64);
+    let payload=fs::read(&old_module).unwrap();fs::write(&old_module,b"custom component").unwrap();
+    let unknown=cleanup();assert_eq!(unknown["removed"],0);assert_eq!(unknown["rebased"],0);
+    assert_eq!(fs::read(system.join("xgameruntime.dll")).unwrap(),b"custom component");
+    fs::write(&old_module,payload).unwrap();
+    let kept=cleanup();assert_eq!(kept["removed"],0);assert_eq!(kept["rebased"],1);assert_eq!(kept["remaining"],1);
+    assert_eq!(fs::read_link(&custom).unwrap(),alias.join(x64));
+    assert_eq!(fs::read_link(&vendor).unwrap(),alias.join(x64));
+    assert!(old.root.is_dir());
+    assert_eq!(system.join("xgameruntime.dll").canonicalize().unwrap(),old.root.join("files").join(x64));
+    assert_eq!(wow.join("winhttp.dll").canonicalize().unwrap(),active.root.join("files").join(x86));
+    // The test owns this one explicitly-created link inside its temp prefix.
+    fs::remove_file(&custom).unwrap();
+    fs::remove_file(&vendor).unwrap();
+    // The final endpoint is current but the intermediate old directory is used.
+    let indirect=pfx.join("generation parent");
+    symlink(old.root.join("..").join(active_id).join("files").join(x64),&indirect).unwrap();
+    assert_eq!(cleanup()["remaining"],1);
+    fs::remove_file(indirect).unwrap();
+    let extra=old.root.join("unrecognized-user-file");fs::write(&extra,b"must not remove unverified data").unwrap();
+    let unverified=cleanup();assert_eq!(unverified["removed"],0);assert_eq!(unverified["remaining"],1);
+    assert_eq!(fs::read(&extra).unwrap(),b"must not remove unverified data");
+    fs::remove_file(extra).unwrap();
+    let cleaned=cleanup();assert_eq!(cleaned["removed"],1);assert_eq!(cleaned["remaining"],0);
+    assert!(!old.root.exists());assert_eq!(alias.canonicalize().unwrap(),active.root.join("files"));
+    assert_eq!(fs::read_link(&alias).unwrap().components().next(),Some(std::path::Component::CurDir));
+    assert_eq!(fs::read(&save).unwrap(),b"never change progress");
+    assert_eq!(fs::read(&foreign).unwrap(),b"other family");
+    assert_eq!(cache.metadata().unwrap().permissions().mode()&0o777,0o777);
+    assert_eq!(cleanup()["removed"],0);
+}
+
+#[test]
+fn published_update_automatically_reclaims_old_runtime_unless_a_prefix_still_references_it() {
+    use std::os::unix::fs::{DirBuilderExt,PermissionsExt,symlink};
+    for keep_dependency in [false,true] {
+        let first=ReleaseFixture::new("automatic-cache-old");let next=ReleaseFixture::new("automatic-cache-new");
+        let publish=|release:&ReleaseFixture| {
+            let approval=release.approval_for(&first.state);let job=work();
+            let stage=prepare_with(&first.profile,&approval,&job,|u,n|release.metadata(u,n),|u|release.archive(u,release.archive.clone())).unwrap();
+            let mut state=Publication::default();stage.publish_update(&first.profile,&job,&mut state).unwrap();
+            assert!(state.committed && state.durability=="confirmed");
+            (crate::core_runtime::managed(&first.root,"nexus").unwrap(),state.old_runtime_cleanup)
+        };
+        let (old,notice)=publish(&first);assert_eq!(notice,None);
+        let alias=crate::core_runtime_import::current_files(&old.root).unwrap().unwrap();
+        let pfx=first._slot.path().join("compatdata/game/pfx");
+        let system=pfx.join("drive_c/windows/system32");let cache=pfx.join("drive_c/windows/Installer");
+        for dir in [&system,&cache] {fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).unwrap();}
+        fs::set_permissions(&cache,fs::Permissions::from_mode(0o777)).unwrap();
+        let save=pfx.join("progress.sav");fs::write(&save,b"never move these bytes").unwrap();
+        let xgr="lib/wine/x86_64-windows/xgameruntime.dll";
+        let relative=Path::new("../../../../../../").join("runtimes/variants/nexus/.nexus-active-files").join(xgr);
+        symlink(&relative,system.join("xgameruntime.dll")).unwrap();
+        assert_eq!(system.join("xgameruntime.dll").canonicalize().unwrap(),alias.join(xgr).canonicalize().unwrap());
+        let pending_compat=first._slot.path().join("compatdata/Pending title");
+        fs::DirBuilder::new().mode(0o700).create(&pending_compat).unwrap();
+        let pending=crate::core_save_import::cleanup_pending_fixture(&pending_compat,&old.root);
+        let pending_receipt=pending_compat.join(".nexus-pending-prefix-v1.json");
+        let receipt=fs::read(&pending_receipt).unwrap();
+        let relative_cache="share/default_pfx/drive_c/windows/Installer/aec3.msi";
+        if keep_dependency {symlink(alias.join(relative_cache),cache.join("aec3.msi")).unwrap();}
+        else {fs::write(cache.join("aec3.msi"),b"local copy, not a dependency").unwrap();}
+
+        let (active,notice)=publish(&next);
+        assert_ne!(active.root,old.root);
+        assert!(active.root.join("files/share/default_pfx/drive_c/windows/Installer/6f0.msi").is_file());
+        assert!(!active.root.join("files").join(relative_cache).exists());
+        assert_eq!(fs::read_link(system.join("xgameruntime.dll")).unwrap(),relative);
+        let correct=if keep_dependency {&old.root}else{&active.root};
+        assert_eq!(system.join("xgameruntime.dll").canonicalize().unwrap(),correct.join("files").join(xgr));
+        assert_eq!(fs::read(pending_receipt).unwrap(),receipt);
+        assert_eq!(fs::read_link(pending.join("dosdevices/c:")).unwrap(),Path::new("../drive_c"));
+        assert!(!pending_compat.join("pfx").exists());
+        assert_eq!(fs::read(save).unwrap(),b"never move these bytes");
+        assert_eq!(cache.metadata().unwrap().permissions().mode()&0o777,0o777);
+        if keep_dependency {
+            assert_eq!(notice,Some("referenced"));assert!(old.root.is_dir());
+            assert_eq!(cache.join("aec3.msi").canonicalize().unwrap(),old.root.join("files").join(relative_cache));
+        } else {
+            assert_eq!(notice,None);assert!(!old.root.exists());
+            assert_eq!(fs::read(cache.join("aec3.msi")).unwrap(),b"local copy, not a dependency");
+        }
+    }
+}

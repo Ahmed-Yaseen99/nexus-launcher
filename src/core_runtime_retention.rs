@@ -17,6 +17,9 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+#[path="core_runtime_cleanup.rs"]
+pub(super) mod cleanup;
+
 const SHARED: &str = ".nexus-active-files";
 const FAMILIES: [&str; 2] = ["nexus", "nexus-cachyos"];
 const MAX_ENTRIES: usize = 650_000;
@@ -278,6 +281,14 @@ impl std::fmt::Display for IncompleteScan {
 }
 impl std::error::Error for IncompleteScan {}
 fn incomplete_scan(reason:&'static str)->io::Error {io::Error::other(IncompleteScan(reason))}
+#[derive(Debug)]
+struct MissingSharedFile;
+impl std::fmt::Display for MissingSharedFile {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.write_str("The new runtime is missing a shared prefix file. The current runtime and saves were kept.")
+    }
+}
+impl std::error::Error for MissingSharedFile {}
 fn scan_links(
     entry: &Path,
     logical_path: &Path,
@@ -378,6 +389,7 @@ fn configured_roots(state: &Value, roots: &mut BTreeSet<PathBuf>) -> io::Result<
         for g in rows {
             add(roots, &g["runtimePrefixDataRoot"], false)?;
             add(roots, &g["importedRuntimeContext"]["dataRoot"], false)?;
+            add(roots, &g["importedRuntimeContext"]["runtimeRoot"], true)?;
         }
     }
     if let Some(prefs) = state["gamePreferences"].as_object() {
@@ -567,13 +579,15 @@ fn prune(
     name: &str,
     keep: &HashSet<String>,
     cancel: &AtomicBool,
-) -> io::Result<usize> {
+    cleanup:Option<(&super::Work,&dyn Fn()->io::Result<()>)>,
+    removed:&mut usize,
+) -> io::Result<()> {
     let releases = Dir::capture(&family.path.join("releases"))?;
     let receipts = Dir::capture(&family.path.join("receipts"))?;
-    let mut removed = 0;
     let mount = mount_id(&releases.path)?;
     for entry in fs::read_dir(releases.base())? {
         check(cancel)?;
+        if let Some((work,_))=cleanup{work.check()?;}
         let entry = entry?;
         let id = entry.file_name();
         let Some(id) = id.to_str().filter(|id| build_id(id) && !keep.contains(*id)) else {
@@ -586,7 +600,7 @@ fn prune(
             continue;
         };
         if receipt["buildId"] != id
-            || crate::core_runtime::verify_managed_build(&runtime.path, name, &receipt, false)
+            || crate::core_runtime::verify_managed_build(&runtime.path, name, &receipt, cleanup.is_some())
                 .is_err()
         {
             continue;
@@ -601,6 +615,7 @@ fn prune(
         if stamp(&fs::symlink_metadata(&candidate)?) != original {
             return Err(deferred());
         }
+        if let Some((_,bound))=cleanup{bound()?;}
         check(cancel)?;
         let trash = tempfile::Builder::new()
             .prefix(".nexus-runtime-retired-")
@@ -610,9 +625,9 @@ fn prune(
         releases.fd.sync_all()?;
         // Removal is confined to this exact, successfully quarantined release.
         trash.close()?;
-        removed += 1;
+        *removed += 1;
     }
-    Ok(removed)
+    Ok(())
 }
 
 fn scan_store(
@@ -627,7 +642,13 @@ fn scan_store(
     let uid = owner()?;
     let mut count = 0;
     for dir in roots {
-        scan_data_root(&dir, releases, keep, &mut count, uid, cancel, &visit)?;
+        scan_data_root(&dir, releases, keep, &mut count, uid, cancel, &visit).map_err(|error| {
+            // Only ordinary prefix traversal failures are eligible for the
+            // preserved-alias fallback. Profile/active-client errors and a
+            // positive incompatible file finding are not scan uncertainty.
+            if error.kind()==io::ErrorKind::Interrupted || error.get_ref().is_some_and(|e|e.is::<IncompleteScan>()||e.is::<MissingSharedFile>()) {error}
+            else {incomplete_scan("Some existing prefix dependencies could not be inspected.")}
+        })?;
     }
     Ok(leases)
 }
@@ -666,6 +687,26 @@ fn scan_data_root(
 /// Move the shared link only after proving the whole prefix dependency set.
 /// If a bounded scan is incomplete, keep that link on the old verified build
 /// and let Play rebase each already-managed prefix against the current build.
+fn keep_alias(runtime:&Dir,family:&Dir,anchor:String,incomplete:bool)->io::Result<Followers> {
+    let family_name=family.path.file_name().and_then(OsStr::to_str).ok_or_else(deferred)?;
+    let receipts=Dir::capture(&family.path.join("receipts"))?;
+    let receipt:Value=serde_json::from_slice(&receipts.read(&format!("{anchor}.json"),64*1024)?)?;
+    if receipt["buildId"]!=anchor{return Err(deferred());}
+    crate::core_runtime::verify_managed_build(&runtime.path,family_name,&receipt,false)?;
+    checked_alias_files(family,&anchor)?;
+    Ok(Followers{anchor:Some(anchor),incomplete})
+}
+
+/// A verified in-channel update need not walk all prefixes before selecting
+/// the new build. Leave the old alias pointing at exactly the old files;
+/// automatic reclamation can then prove what the prefixes actually use.
+pub(super) fn preserve_for_published_update(runtime:&Dir,family:&Dir,cancel:&AtomicBool)->io::Result<Followers> {
+    check(cancel)?;
+    active_processes(&runtime.path)?;
+    let Some((anchor,_))=read_alias(family)? else{return Ok(Followers::default());};
+    keep_alias(runtime,family,anchor,false)
+}
+
 pub(super) fn validate_followers(
     runtime: &Dir,
     family: &Dir,
@@ -676,21 +717,12 @@ pub(super) fn validate_followers(
     let name = family.path.join(SHARED);
     let Some((anchor,pinned))=read_alias(family)? else{return Ok(Followers::default());};
     active_processes(&runtime.path)?;
-    let keep_alias=|incomplete|->io::Result<Followers> {
-        let family_name=family.path.file_name().and_then(OsStr::to_str).ok_or_else(deferred)?;
-        let receipts=Dir::capture(&family.path.join("receipts"))?;
-        let receipt:Value=serde_json::from_slice(&receipts.read(&format!("{anchor}.json"),64*1024)?)?;
-        if receipt["buildId"]!=anchor{return Err(deferred());}
-        crate::core_runtime::verify_managed_build(&runtime.path,family_name,&receipt,false)?;
-        checked_alias_files(family,&anchor)?;
-        Ok(Followers{anchor:Some(anchor.clone()),incomplete})
-    };
     if pinned {
         check(cancel)?;
         // Still check profile identity/other Launcher leases, but don't try
         // again to prove a dependency set that we're explicitly retaining.
         let _scope=prefix_roots(runtime,profile)?;
-        return keep_alias(false);
+        return keep_alias(runtime,family,anchor,false);
     }
     match scan_store(
         runtime,
@@ -702,16 +734,14 @@ pub(super) fn validate_followers(
             if let Ok(suffix) = link.strip_prefix(&name) {
                 let target = new_build.join("files").join(suffix);
                 if File::open(&target).is_err() {
-                    return Err(invalid(
-                        "The new runtime is missing a shared prefix file. The current runtime and saves were kept.",
-                    ));
+                    return Err(io::Error::other(MissingSharedFile));
                 }
             }
             Ok(())
         },
     ) {
         Ok(_)=>Ok(Followers::default()),
-        Err(e) if e.get_ref().is_some_and(|e|e.is::<IncompleteScan>())=>{check(cancel)?;keep_alias(true)},
+        Err(e) if e.get_ref().is_some_and(|e|e.is::<IncompleteScan>())=>{check(cancel)?;keep_alias(runtime,family,anchor,true)},
         Err(e)=>Err(e),
     }
 }
@@ -759,7 +789,9 @@ pub(super) fn after_publication(
         cancel,
         |_| Ok(()),
     )?;
-    prune(runtime, family, name, &keep, cancel)
+    let mut removed=0;
+    prune(runtime, family, name, &keep, cancel,None,&mut removed)?;
+    Ok(removed)
 }
 
 #[cfg(test)]
@@ -774,6 +806,15 @@ mod tests {
         let e=budget(&mut count,0).unwrap_err();
         assert!(e.get_ref().unwrap().is::<IncompleteScan>());
         assert!(deferred().get_ref().is_none_or(|e|!e.is::<IncompleteScan>()));
+    }
+
+    #[test]
+    fn scan_scope_includes_the_parent_of_runtime_only_imports() {
+        let state=serde_json::json!({"settings":{"runtimeRoot":"/owned/native/runtimes"},"games":[
+            {"importedRuntimeContext":{"runtimeRoot":"/owned/other/runtimes"}}
+        ]});
+        let mut roots=BTreeSet::new();configured_roots(&state,&mut roots).unwrap();
+        assert_eq!(roots,BTreeSet::from([PathBuf::from("/owned/native"),PathBuf::from("/owned/other")]));
     }
 
     #[test]

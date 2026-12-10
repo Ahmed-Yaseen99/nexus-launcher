@@ -127,8 +127,29 @@ fn prepare_with<R:Read>(profile:&Path,approval:&ApprovedRelease,work:&Work,
         previous_pointer:pointer,sdk,canonical,metadata:candidate,verify_previous_provenance:approval.requires_installed_build()})
 }
 
+struct CleanupTicket {root:PathBuf,family:String,build:String,raw:Vec<u8>}
+
 impl PreparedRelease {
+    #[cfg(test)]
     fn publish(self,profile:&Path,work:&Work,state:&mut Publication)->io::Result<()> {
+        self.publish_inner(profile,work,state,false).map(drop)
+    }
+
+    fn publish_update(self,profile:&Path,work:&Work,state:&mut Publication)->io::Result<()> {
+        // Consuming PreparedRelease drops its profile and runtime leases.
+        // Cleanup acquires them afresh and is bound to the exact new pointer.
+        if let Some(ticket)=self.publish_inner(profile,work,state,true)? {
+            let cleanup_work=Work{cancel:work.cancel.clone(),phase:work.phase.clone(),deadline:std::time::Instant::now()+Duration::from_secs(600)};
+            let mut report=super::retention::cleanup::Report::default();
+            let outcome=super::retention::cleanup::apply(profile,&ticket.root,&ticket.family,&ticket.build,&ticket.raw,&cleanup_work,&mut report);
+            state.old_runtime_cleanup=report.update_status(outcome.is_err());
+        }
+        // The new selection was already committed. A deferred cleanup is not
+        // an installation failure and must not stop the rest of Update all.
+        Ok(())
+    }
+
+    fn publish_inner(self,profile:&Path,work:&Work,state:&mut Publication,automatic:bool)->io::Result<Option<CleanupTicket>> {
         let context=||->io::Result<()> {
             work.check()?;self.root.check()?;
             crate::core_entitlements::lease_owner(profile,&self.profile_lease).map_err(|_|invalid("The launcher profile changed"))?;
@@ -144,15 +165,26 @@ impl PreparedRelease {
         };
         context()?;
         let family=self.root.child("variants")?.child(&self.selected.family)?;
-        let followers=super::retention::validate_followers(&self.root,&family,&self.payload.root,profile,&work.cancel)?;
-        publish_verified(&self.root,&family,PublishInput{checked:&self.payload,canonical:self.canonical.clone(),
+        let reclaim=automatic && self.verify_previous_provenance
+            && self.previous_pointer.as_deref().and_then(|bytes|serde_json::from_slice::<Value>(bytes).ok())
+                .is_some_and(|previous|previous["buildId"].as_str()!=self.payload.build_id.as_deref());
+        let followers=if reclaim {super::retention::preserve_for_published_update(&self.root,&family,&work.cancel)?}
+            else {super::retention::validate_followers(&self.root,&family,&self.payload.root,profile,&work.cancel)?};
+        let raw=publish_verified(&self.root,&family,PublishInput{checked:&self.payload,canonical:self.canonical.clone(),
             selected:&self.selected,target:&self.candidate,candidate:&self.metadata,old:self.previous_pointer.as_deref(),local:false,followers:&followers},work,state,context)?;
+        if reclaim {
+            if let Some(build)=state.build.clone() {
+                return Ok(Some(CleanupTicket{root:self.root.path.clone(),family:self.selected.family.clone(),build,raw}));
+            }
+            state.old_runtime_cleanup=Some("incomplete");
+            return Ok(None);
+        }
         // This publication still owns the shared-runtime lock. Defer cleanup
         // if any prefix or older client cannot be proven safe.
         if let Err(error)=super::retention::after_publication(&self.root,&family,&self.selected.family,self.previous_pointer.as_deref(),&followers,profile,&work.cancel) {
             eprintln!("[nexus] Old runtime cleanup deferred: {error}");
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -161,7 +193,7 @@ pub(super) fn install(profile:&Path,approval:&ApprovedRelease,work:&Work,state:&
     let prepared=prepare_with(profile,approval,work,
         |url,max|core_components::fetch(url,max,&work.cancel),
         |url|Ok(core_components::asset_response(url,true,&work.cancel)?.into_body().into_reader()))?;
-    prepared.publish(profile,work,state)?;
+    prepared.publish_update(profile,work,state)?;
     work.phase("Runtime installed");
     Ok(())
 }

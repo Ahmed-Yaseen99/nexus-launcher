@@ -385,6 +385,17 @@ pub(crate) fn verify_open_binding(compat: &fs::File, id: &str, identity: &Identi
     verify_binding(&crate::core::beneath(compat), id, identity, None)
 }
 
+/// Recognize a managed pending-import tree only for read-only inspection.
+/// Folder names are not game identities; take the id from the owned binding.
+pub(crate) fn inspect_named_pending(compat:&fs::File,name:&str,uid:u32)->io::Result<Option<fs::File>> {
+    let path=crate::core::beneath(compat);
+    let row=marker(&path)?.ok_or_else(bad)?;
+    let id=row["gameId"].as_str().filter(|id|game_id(id)).ok_or_else(bad)?;
+    if row["schema"]!=4||row["layout"]!="named"||row["name"]!=name||!valid_name(name){return Err(bad());}
+    verify_open_binding(compat,id,&Identity::Named(name.into()))?;
+    crate::core_save_import::pending_prefix(compat,id,uid)
+}
+
 fn verify_binding(compat: &Path, id: &str, identity: &Identity, prefix_schema: Option<u64>) -> io::Result<()> {
     let current = marker(compat)?;
     if let Some(current) = current {

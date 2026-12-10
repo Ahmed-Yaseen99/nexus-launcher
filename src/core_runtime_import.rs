@@ -610,12 +610,12 @@ fn install(
     });
     *committed=state.committed;*build_out=state.build;*durability=state.durability;
     if result.is_ok() {work.phase("Runtime imported");}
-    result
+    result.map(drop)
 }
 
-struct Publication {committed:bool,build:Option<String>,durability:&'static str}
+struct Publication {committed:bool,build:Option<String>,durability:&'static str,old_runtime_cleanup:Option<&'static str>}
 impl Default for Publication {
-    fn default()->Self {Self{committed:false,build:None,durability:"not-committed"}}
+    fn default()->Self {Self{committed:false,build:None,durability:"not-committed",old_runtime_cleanup:None}}
 }
 
 struct PublishInput<'a> {
@@ -630,7 +630,7 @@ struct PublishInput<'a> {
 }
 
 fn publish_verified(root:&Dir,family:&Dir,input:PublishInput<'_>,work:&Work,state:&mut Publication,
-                    check_context:impl Fn()->io::Result<()>)->io::Result<()> {
+                     check_context:impl Fn()->io::Result<()>)->io::Result<Vec<u8>> {
     let PublishInput{checked,canonical,selected,target,candidate,old,local,followers}=input;
     let build=checked.build_id.as_deref().ok_or_else(||invalid("Missing verified runtime build identity"))?;
     state.build=Some(build.into());
@@ -680,7 +680,8 @@ fn publish_verified(root:&Dir,family:&Dir,input:PublishInput<'_>,work:&Work,stat
     }
     work.phase("Publishing verified family selection");
     let mut temporary=tempfile::NamedTempFile::new_in(family.base())?;
-    temporary.write_all(&serde_json::to_vec(&pointer)?)?;temporary.as_file().sync_all()?;
+    let raw_pointer=serde_json::to_vec(&pointer)?;
+    temporary.write_all(&raw_pointer)?;temporary.as_file().sync_all()?;
     check_context()?;still_current()?;
     followers.preserve(family)?;
     let current=family.base().join("current.json");
@@ -690,12 +691,12 @@ fn publish_verified(root:&Dir,family:&Dir,input:PublishInput<'_>,work:&Work,stat
     family.fd.sync_all()?;
     state.durability="confirmed";
     if let Some(previous)=old.filter(|bytes|serde_json::from_slice::<Value>(bytes).is_ok_and(|old|old["buildId"]!=pointer["buildId"])) {
-        if let Some(current)=family.pointer()? {rollback::record(family,&current,previous)?;}
+        rollback::record(family,&raw_pointer,previous)?;
     }
-    if crate::core_runtime::update_pointer(&root.path,&selected.family)?.1!=pointer {
+    if crate::core_runtime::update_pointer(&root.path,&selected.family)?.0!=raw_pointer {
         return Err(invalid("Published runtime needs verification; selection was not silently rolled back"));
     }
-    Ok(())
+    Ok(raw_pointer)
 }
 
 fn lock_runtime_root(root:&Dir)->io::Result<File> {runtime_lock(root,false)}
@@ -839,7 +840,7 @@ impl Service {
         let worker=std::thread::Builder::new().name("nexus-runtime-install".into()).spawn(move||{
             let mut state=Publication::default();
             let result=published::install(&profile,&approval,&work,&mut state);
-            json!({"family":family,"success":result.is_ok(),"committed":state.committed,"buildId":state.build,"durability":state.durability,"error":result.err().map(|e|e.to_string())})
+            json!({"family":family,"success":result.is_ok(),"committed":state.committed,"buildId":state.build,"durability":state.durability,"oldRuntimeCleanup":state.old_runtime_cleanup,"error":result.err().map(|e|e.to_string())})
         })?;
         self.job=Some(Job{request:request.into(),family:id,cancel,phase,worker:Some(worker)});
         Ok(())
@@ -859,11 +860,11 @@ impl Service {
     }
 }
 pub(crate) fn apply_component_runtime(profile:&Path,approval:&crate::core_components::ApprovedRelease,cancel:Arc<AtomicBool>)
-    ->(io::Result<()>,bool,bool,Option<String>) {
+    ->(io::Result<()>,bool,bool,Option<String>,Option<&'static str>) {
     let work=Work{cancel,phase:Arc::new(Mutex::new(String::new())),deadline:Instant::now()+Duration::from_secs(1800)};
     let mut state=Publication::default();
     let result=published::install(profile,approval,&work,&mut state);
-    (result,state.committed,state.durability=="confirmed",state.build)
+    (result,state.committed,state.durability=="confirmed",state.build,state.old_runtime_cleanup)
 }
 
 pub(crate) fn reconcile_component_runtime(profile:&Path,approval:&crate::core_components::ApprovedRelease,build:&str,cancel:&AtomicBool)->io::Result<()> {

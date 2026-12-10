@@ -1441,6 +1441,24 @@ fn write_pending(
     compat.sync_all()
 }
 
+#[cfg(test)]
+pub(crate) fn cleanup_pending_fixture(compat:&Path,old_runtime:&Path)->std::path::PathBuf {
+    let uid=owner().unwrap();
+    let dir=crate::core::directory(compat).unwrap();
+    let pending=child(&dir,OsStr::new(PENDING),uid,true).unwrap();
+    let path=compat.join(PENDING);
+    fs::create_dir(path.join("drive_c")).unwrap();
+    fs::create_dir(path.join("dosdevices")).unwrap();
+    std::os::unix::fs::symlink("../drive_c",path.join("dosdevices/c:")).unwrap();
+    std::os::unix::fs::symlink("/",path.join("dosdevices/z:")).unwrap();
+    let id="fixture-pending-game";
+    let name=compat.file_name().unwrap().to_str().unwrap();
+    write_pending(&dir,&pending,id,old_runtime,BTreeMap::new(),uid,&AtomicBool::new(false)).unwrap();
+    let mut binding=OpenOptions::new().write(true).create_new(true).mode(0o600).open(compat.join(MARKER)).unwrap();
+    serde_json::to_writer(&mut binding,&json!({"schema":4,"layout":"named","gameId":id,"name":name,"prefixSchema":1,"arch":"x64"})).unwrap();
+    path
+}
+
 fn removed_optional_wine_link(path: &Path, suffix: &Path) -> bool {
     let Some(leaf) = path.file_name().and_then(OsStr::to_str) else {
         return false;
@@ -1506,7 +1524,7 @@ pub(crate) fn retire_optional_link(
     Ok(())
 }
 
-fn activation_target(
+pub(crate) fn activation_target(
     runtime: &Path,
     manifest: &Value,
     path: &Path,

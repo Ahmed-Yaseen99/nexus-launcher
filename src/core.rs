@@ -1701,7 +1701,7 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 if method==Some("cancel-runtime-family-import"){let request=args.first().and_then(Value::as_str).filter(|_|args.len()==1).ok_or_else(||invalid("Choose the active import request"))?;return runtime_import.cancel(request).map(Some);}
                 if play.is_some()||launching.is_some()||install.is_some()||vc.is_some()||login.is_some()||cancel_download.is_some()||runtime_probe.is_some()||components.busy(){return Err(invalid("Finish the current launcher operation before changing a runtime"));}
                 if method==Some("runtime-family-install") {
-                    if args.len()==4 && (game_updates.is_some()||update_preview.busy()||vc_probe.busy()||steam.busy()||content.busy()) {
+                    if args.len()==4 && (save_import.mutating()||game_updates.is_some()||update_preview.busy()||vc_probe.busy()||steam.busy()||content.busy()) {
                         return Err(invalid("Finish the active launcher operation before applying component updates"));
                     }
                     let approval=components.approve_install(&snapshot(profile)?,args)?;
@@ -1709,10 +1709,10 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                         crate::app_paths::ensure_default_runtime(std::fs::metadata("/proc/self")?.uid())?;
                     }
                     runtime_import.start_published(profile,id,approval)?;
-                 } else if method==Some(crate::core_runtime_import::rollback::APPLY) {
-                     let [family,stamp]=args.as_slice() else{return Err(invalid("Review the same runtime family before applying rollback"));};
-                     runtime_import.start_rollback(profile,id,family.as_str().unwrap_or(""),stamp.as_str().unwrap_or(""))?;
-                 } else {runtime_import.start(profile,id,args)?;}
+                  } else if method==Some(crate::core_runtime_import::rollback::APPLY) {
+                      let [family,stamp]=args.as_slice() else{return Err(invalid("Review the same runtime family before applying rollback"));};
+                      runtime_import.start_rollback(profile,id,family.as_str().unwrap_or(""),stamp.as_str().unwrap_or(""))?;
+                  } else {runtime_import.start(profile,id,args)?;}
                 data["runtimeImport"]=runtime_import.view();
                 seq+=1;send(json!({"v":wire::VERSION,"kind":"event","seq":seq,"target":"main","name":"snapshot","data":data}))
                     .map_err(|_|invalid("Runtime progress could not be sent"))?;
@@ -1791,9 +1791,9 @@ pub fn serve(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     "component-updates-plan" if args.is_empty()=>components.start(id,&fresh)?,
                      "component-updates-plan" if matches!(args.as_slice(),[scope] if scope=="backend")=>components.start_backend_plan(id)?,
-                    "component-updates-apply"|"component-updates-retry"=>{
-                        if play.is_some()||launching.is_some()||install.is_some()||vc.is_some()||login.is_some()||cancel_download.is_some()
-                            ||game_updates.is_some()||update_preview.busy()||runtime_probe.is_some()||vc_probe.busy()||runtime_import.busy()||steam.busy()||content.busy(){
+                     "component-updates-apply"|"component-updates-retry"=>{
+                         if play.is_some()||launching.is_some()||install.is_some()||vc.is_some()||login.is_some()||cancel_download.is_some()
+                             ||save_import.mutating()||game_updates.is_some()||update_preview.busy()||runtime_probe.is_some()||vc_probe.busy()||runtime_import.busy()||steam.busy()||content.busy(){
                             return Err(invalid("Finish the active launcher operation before applying component updates"));
                         }
                         components.start_batch(profile,id,&fresh,args,method==Some("component-updates-retry"))?;

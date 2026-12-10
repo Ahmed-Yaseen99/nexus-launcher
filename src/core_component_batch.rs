@@ -60,15 +60,15 @@ impl State {
         self.start_with_backend(request,plan,args,retry,move |target,old,signal|{
             if let Some(build)=old {
                 let result=reconcile_component_runtime(&profile,target,build,signal);
-                Attempt {result,committed:true,confirmed:true,build:Some(build.into()),reconciling:true}
+                Attempt {result,committed:true,confirmed:true,build:Some(build.into()),reconciling:true,old_runtime_cleanup:None}
             } else {
-                let (result,committed,confirmed,build)=apply_component_runtime(&profile,target,signal.clone());
-                Attempt {result,committed,confirmed,build,reconciling:false}
+                let (result,committed,confirmed,build,old_runtime_cleanup)=apply_component_runtime(&profile,target,signal.clone());
+                Attempt {result,committed,confirmed,build,reconciling:false,old_runtime_cleanup}
             }
         },move |target,signal| {
             let mut committed=false;
             let result=crate::core_managed_backend::install(&backend_profile,target,signal,&mut committed);
-            Attempt{result,committed,confirmed:committed,build:None,reconciling:false}
+            Attempt{result,committed,confirmed:committed,build:None,reconciling:false,old_runtime_cleanup:None}
         },move |target,signal| crate::core_launcher_release::stage(target,&launcher_profile,signal))
     }
     #[cfg(test)]
@@ -141,6 +141,7 @@ struct Attempt {
     confirmed:bool,
     build:Option<String>,
     reconciling:bool,
+    old_runtime_cleanup:Option<&'static str>,
 }
 
 fn run(items:Vec<Value>,targets:Vec<ApprovedRelease>,mut rows:Vec<Row>,retry:Option<&str>,cancel:&Arc<AtomicBool>,phase:&Mutex<String>,
@@ -184,7 +185,11 @@ fn run(items:Vec<Value>,targets:Vec<ApprovedRelease>,mut rows:Vec<Row>,retry:Opt
             let old_build=previous.and_then(|index|rows[index].activated_build.as_deref());
             let attempt=install(target,old_build,cancel);
             match attempt.result {
-                Ok(())=>Row::new(item,"updated",attempt.committed,false,Value::Null),
+                Ok(())=>{
+                    let mut row=Row::new(item,"updated",attempt.committed,false,Value::Null);
+                    if let Some(status)=attempt.old_runtime_cleanup{row.view["oldRuntimeCleanup"]=json!(status);}
+                    row
+                }
                 Err(error)=>{
                     stopped=true;
                     let stale=is_stale(&error);

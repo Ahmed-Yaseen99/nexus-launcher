@@ -3395,6 +3395,124 @@ fn settings_runtime_row_updates_one_reviewed_family_after_confirmation() {
 }
 
 #[test]
+fn compiled_runtime_updates_replace_manual_cleanup_and_report_retained_versions() {
+    use serde_json::{json, Value};
+    use slint::{LogicalPosition, Model, platform::{PointerEventButton::Left, WindowEvent}};
+
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform { window: window.clone(), clock: clock.clone() })).unwrap();
+    let ui = crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(1440, 1050));
+    ui.show().unwrap();
+    let ctrl = Rc::new(RefCell::new(Controller::new(crate::i18n::Lang::new("en"))));
+    ctrl.borrow_mut().page = "settings".into();
+    ctrl.borrow_mut().implemented.extend([
+        "runtime-family-install", "cancel-runtime-family-import", "runtime-family-cleanup",
+    ].map(str::to_owned));
+    let (wire, frames) = crate::wire::Wire::capturing_for_tests();
+    let ready = &crate::domain::connection::Connection::Ready;
+    let c = ctrl.clone(); let w = wire.clone(); let weak = ui.as_weak();
+    ui.on_intent(move |action, target, value| {
+        if let Some(ui) = weak.upgrade() {
+            c.borrow_mut().intent(&ui, &w, "fixture", &crate::domain::connection::Connection::Ready, &action, &target, &value);
+        }
+    });
+    let hits = Rc::new(RefCell::new(std::collections::BTreeMap::new()));
+    let observed = hits.clone();
+    ui.global::<crate::generated::Focus>().on_publish(move |_, id, _, x, y, w, h, enabled| {
+        if matches!(id, 6156 | 6157) || enabled && matches!(id, 6194 | 6195 | 8800 | 8830) {
+            observed.borrow_mut().insert(id, (x + w / 2., y + h / 2.));
+        }
+    });
+    let mut pixels = vec![Rgb8Pixel::default(); 1440 * 1050];
+    let mut draw = || {
+        for _ in 0..6 {
+            clock.set(clock.get() + Duration::from_millis(35));
+            slint::platform::update_timers_and_animations();
+            window.draw_if_needed(|r| { r.render(&mut pixels, 1440); });
+        }
+    };
+    let locate = |id, draw: &mut dyn FnMut()| {
+        let (x, y) = hits.borrow()[&id];
+        if !(100.0..975.0).contains(&y) {
+            let position = LogicalPosition::new(x, 650.);
+            ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+            ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: 570. - y });
+            draw();
+        }
+        let (x, y) = hits.borrow()[&id];
+        assert!((80.0..1000.0).contains(&y), "control {id} y={y}");
+        LogicalPosition::new(x, y)
+    };
+    let press = |position| {
+        ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+        ui.window().dispatch_event(WindowEvent::PointerPressed { position, button: Left });
+    };
+    let release = |position| ui.window().dispatch_event(WindowEvent::PointerReleased { position, button: Left });
+    let click = |id, draw: &mut dyn FnMut()| { let at = locate(id, draw); press(at); release(at); draw(); };
+    let next = || serde_json::from_slice::<Value>(&frames.try_recv().unwrap()[4..]).unwrap();
+    let reply = |request: &Value, result: Value| {
+        let id = request["id"].as_str().unwrap();
+        wire.complete_request(id);
+        ctrl.borrow_mut().response(&ui, &wire, id, true, &result, None);
+    };
+    let put = |state: &Value| ctrl.borrow_mut().apply_snapshot(&ui, state);
+    let root = "/owned/fixture-runtime";
+    let review = |id: &str| json!({
+        "id":id,"runtimeRoot":root,"planId":"verified-batch","createdAt":chrono::Utc::now().to_rfc3339(),
+        "currentVersion":"1","installSupported":true,"updateAvailable":true,"compatible":true,
+        "allowPrerelease":false,"available":{"version":"2","channel":"stable","candidateSha256":"c".repeat(64)},
+    });
+    let state = json!({"settings":{"firstRunCompleted":true,"runtimeRoot":root},"games":[],
+        "runtime":{"root":root,"variants":[],"managedFamilies":[
+            {"id":"nexus","installed":{"id":"nexus","buildId":"a".repeat(64)}},
+            {"id":"nexus-cachyos","installed":{"id":"nexus-cachyos","buildId":"b".repeat(64)}}]},
+        "componentUpdates":{"plan":{"id":"verified-batch"}},
+        "runtimeReleaseReviews":{"nexus":review("nexus"),"nexus-cachyos":review("nexus-cachyos")},
+    });
+    put(&state); draw();
+    assert!(ui.get_settings_runtime_families().iter().all(|row| row.install_label == "Update" && row.install_enabled));
+    for (update, obsolete) in [(6194, 6156), (6195, 6157)] {
+        assert!(hits.borrow().contains_key(&update));
+        assert!(!hits.borrow().contains_key(&obsolete), "A legacy capability must not expose manual cleanup");
+    }
+    ctrl.borrow_mut().intent(&ui, &wire, "fixture", ready, "runtime-cleanup", "nexus",
+        &json!(["nexus", root, "a".repeat(64)]).to_string());
+    assert!(!ui.get_dialog_open() && frames.try_recv().is_err());
+
+    click(6194, &mut draw);
+    assert_eq!(ui.get_dialog_title(), "Update runtime?");
+    let detail = ui.get_dialog_detail();
+    for expected in ["Standard Runtime", "verified prefix links", "removes unused versions", "rollback", "saves stay"] {
+        assert!(detail.contains(expected), "missing update disclosure: {expected}");
+    }
+    assert!(frames.try_recv().is_err(), "Opening the review must never start an update");
+    click(8800, &mut draw);
+    assert!(!ui.get_dialog_open() && frames.try_recv().is_err());
+    click(6194, &mut draw); click(8830, &mut draw);
+    let update = next();
+    assert_eq!(update["method"], "runtime-family-install");
+    assert_eq!(update["args"], json!(["nexus", "c".repeat(64), {"allowCachyos":false,"allowPrerelease":false}, "verified-batch"]));
+    assert_eq!(ui.get_dialog_title(), "Installing runtime");
+    assert!(!ui.get_dialog_show_confirm());
+    assert!(frames.try_recv().is_err());
+    click(8800, &mut draw);
+    let cancel = next();
+    assert_eq!(cancel["method"], "cancel-runtime-family-import");
+    assert_eq!(cancel["args"], json!([update["id"]]));
+    assert!(ui.get_dialog_open() && ui.get_dialog_busy() && frames.try_recv().is_err());
+    reply(&cancel, json!({"cancelled":true}));
+    reply(&update, json!({"family":"nexus","success":true,"committed":true,"durability":"confirmed",
+        "buildId":"d".repeat(64),"oldRuntimeCleanup":"stopped"}));
+    draw();
+    assert_eq!(ui.get_dialog_title(), "Runtime installed");
+    let detail = ui.get_dialog_detail();
+    assert!(detail.contains("The verified runtime is active") && detail.contains("Cleanup stopped"), "{detail}");
+    assert!(!ui.get_dialog_show_confirm() && frames.try_recv().is_err());
+}
+
+#[test]
 fn settings_have_a_scoped_backend_update_and_no_saved_data_import() {
     use serde_json::json;
     let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);

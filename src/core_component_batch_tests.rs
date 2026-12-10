@@ -21,7 +21,7 @@ fn finish(batch:&mut State)->Value {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
-fn success()->Attempt {Attempt{result:Ok(()),committed:true,confirmed:true,build:None,reconciling:false}}
+fn success()->Attempt {Attempt{result:Ok(()),committed:true,confirmed:true,build:None,reconciling:false,old_runtime_cleanup:None}}
 
 #[test]
 fn component_batch_owns_one_plan_and_retries_only_the_failed_item() {
@@ -31,7 +31,7 @@ fn component_batch_owns_one_plan_and_retries_only_the_failed_item() {
     assert!(batch.start_with("early",&plan,&[id.clone(),standard.clone()],true,|_,_,_|unreachable!()).is_err());
     batch.start_with("first",&plan,&[id.clone()],false, |target,old,_|{
         assert_eq!(target.family(),"nexus");assert!(old.is_none());
-        Attempt{result:Err(invalid("Inert transfer failure")),committed:false,confirmed:false,build:None,reconciling:false}
+        Attempt{result:Err(invalid("Inert transfer failure")),committed:false,confirmed:false,build:None,reconciling:false,old_runtime_cleanup:None}
     }).unwrap();
     assert!(batch.start_with("busy",&plan,&[id.clone()],false,|_,_,_|unreachable!()).is_err());
     let report=finish(&mut batch);
@@ -57,7 +57,7 @@ fn component_batch_preserves_order_and_never_reinstalls_after_commit() {
         assert!(old.is_none());calls+=1;
         if calls==1 {assert_eq!(target.family(),"nexus");return success();}
         assert_eq!(calls,2);assert_eq!(target.family(),"nexus-cachyos");
-        Attempt{result:Err(invalid("Activation verification interrupted")),committed:true,confirmed:true,build:Some("exact-build".into()),reconciling:false}
+        Attempt{result:Err(invalid("Activation verification interrupted")),committed:true,confirmed:true,build:Some("exact-build".into()),reconciling:false,old_runtime_cleanup:None}
     }).unwrap();
     let report=finish(&mut batch);
     assert_eq!(report["items"][1]["outcome"],"updated");
@@ -76,7 +76,7 @@ fn component_batch_stale_and_unconfirmed_publication_do_not_allow_retry() {
         batch.start_with("run",&plan,&[id.clone()],false,move |target,_,_|{
             assert_eq!(target.family(),"nexus");
             let result=Err(if committed {invalid("Unconfirmed publication")} else {stale("The installed build changed")});
-            Attempt{result,committed,confirmed:false,build:Some("build".into()),reconciling:false}
+            Attempt{result,committed,confirmed:false,build:Some("build".into()),reconciling:false,old_runtime_cleanup:None}
         }).unwrap();
         let report=finish(&mut batch);
         assert_eq!(report["items"][1]["outcome"],if committed {"committed-needs-attention"}else{"stale"});
@@ -96,10 +96,15 @@ fn update_all_applies_reviewed_backend_and_runtimes_before_offering_restart() {
     let fallback=order.clone();let backend_order=order.clone();let launcher_order=order.clone();
     let mut batch=State::default();batch.reset(targets);
     batch.start_with_backend("verified",&plan,&[json!("reviewed-plan")],false,
-        move|target,_,_|{fallback.lock().unwrap().push(target.family().to_owned());success()},
+        move|target,_,_|{fallback.lock().unwrap().push(target.family().to_owned());let mut result=success();
+            if target.family()=="nexus"{result.old_runtime_cleanup=Some("referenced");}result},
         move|target,_|{assert_eq!(target.version,"0.2.18");backend_order.lock().unwrap().push("backend".into());success()},move|target,_|{assert_eq!(target.version,"0.5.2");launcher_order.lock().unwrap().push("launcher".into());Ok(())}).unwrap();
     let report=finish(&mut batch);
     assert_eq!(*order.lock().unwrap(),["backend","nexus","nexus-cachyos","launcher"]);
     assert_eq!(report["restartRequired"],true);
+    assert_eq!(report["items"][1]["outcome"],"updated");
+    assert_eq!(report["items"][1]["oldRuntimeCleanup"],"referenced");
+    assert_eq!(report["items"][2]["outcome"],"updated");
+    assert!(report["items"][2].get("oldRuntimeCleanup").is_none());
     assert_eq!(report["items"][3]["outcome"],"updated");
 }

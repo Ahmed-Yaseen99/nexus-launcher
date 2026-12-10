@@ -1551,12 +1551,15 @@ impl Controller {
         if !self.implemented("runtime-family-install") {return None;}
         self.runtime_release_review(family).filter(|view|view.flag("installSupported")==Some(true) && view.flag("updateAvailable")==Some(true))
     }
-    pub(crate) fn can_install_runtime_release(&self,family:&str)->bool {
-        self.runtime_input_idle() && self.dialog.is_none() && self.pending_chooser.is_none() && self.runtime_import_root().is_some()
+    fn runtime_mutation_idle(&self) -> bool {
+        self.runtime_input_idle() && self.pending_chooser.is_none()
             && !self.snapshot.child("componentUpdates").is_some_and(|v|v.bool_or("running",false))
             && !self.snapshot.child("gameOperation").is_some_and(|v|matches!(v.text("status"),Some("preparing"|"running"|"stopping"|"finalizing")))
             && !self.snapshot.items("downloads").iter().any(|row| matches!(row.text("status"),Some("queued"|"running"))
                 || row.text("status")==Some("paused") && row.flag("canPause")==Some(true))
+    }
+    pub(crate) fn can_install_runtime_release(&self,family:&str)->bool {
+        self.runtime_mutation_idle() && self.dialog.is_none() && self.runtime_import_root().is_some()
             && self.runtime_install_offer(family).is_some_and(|view|view.flag("compatible")==Some(true))
     }
     fn install_runtime_release(&mut self,ui:&App,wire:&Wire,family:&str) {
@@ -1569,8 +1572,8 @@ impl Controller {
                 (Some(current), Some(target)) => format!("{name}: {current} → {target}"),
                 _ => name,
             };
-            let explanation = self.lang.text_cs("Only this runtime family will be updated. Games, prefixes and saves stay in place.",
-                "Aktualizuje se jen tato rodina runtime. Hry, prefixy a uložené pozice zůstanou beze změny.");
+            let explanation = self.lang.text_cs("Only this runtime family will be updated. Nexus reconnects verified prefix links and removes unused versions, including an unused rollback version. Games and saves stay in place.",
+                "Aktualizuje se jen tato rodina runtime. Nexus přepojí ověřené odkazy v prefixech a smaže nepoužívané verze, případně i verzi pro návrat. Hry a uložené pozice zůstanou na místě.");
             self.dialog=Some(DialogState{kind:"runtime-update-confirm".into(),target:json!(args).to_string(),
                 title:self.lang.text_cs("Update runtime?","Aktualizovat runtime?"),detail:format!("{version_line}\n\n{explanation}"),
                 cancel:self.lang.t("ui.cancel_19766ed"),confirm:Some(self.lang.text_cs("Update","Aktualizovat")),danger:None,busy:false});
@@ -1606,7 +1609,7 @@ impl Controller {
         self.paint(ui);
     }
     fn take_runtime_selection(&mut self,id:u64)->Option<(String,Option<String>)>{let (owner,family,root)=self.runtime_chooser.take()?;if owner!=id{self.runtime_chooser=Some((owner,family,root));return None;}if self.page!="settings"||self.runtime_import_root()!=root||!self.dialog.as_ref().is_some_and(|d|d.kind=="runtime-folder-pick"&&d.target==family){return None;}Some((family,root))}
-    pub(crate) fn can_cancel_runtime_import(&self)->bool{self.implemented("cancel-runtime-family-import")&&!self.pending.values().any(|m|m=="cancel-runtime-family-import")&&self.dialog.as_ref().is_some_and(|d|d.kind=="runtime-import-running"&&self.pending.get(&d.target).is_some_and(|m|matches!(m.as_str(),"runtime-family-import"|"runtime-family-install"|crate::core_runtime_import::rollback::APPLY)))}
+    pub(crate) fn can_cancel_runtime_import(&self)->bool{self.companion_note.is_empty()&&self.implemented("cancel-runtime-family-import")&&!self.pending.values().any(|m|m=="cancel-runtime-family-import")&&self.dialog.as_ref().is_some_and(|d|d.kind=="runtime-import-running"&&self.pending.get(&d.target).is_some_and(|m|matches!(m.as_str(),"runtime-family-import"|"runtime-family-install"|crate::core_runtime_import::rollback::APPLY)))}
     fn cancel_runtime_import(&mut self,ui:&App,wire:&Wire){if !self.can_cancel_runtime_import(){return;}let request=self.dialog.as_ref().unwrap().target.clone();if let Err(e)=self.send(ui,wire,"cancel-runtime-family-import",vec![json!(request)],"runtime-stop"){self.toast(ui,"error",&self.lang.text(&e));}self.paint(ui);}
     fn runtime_import_result_valid(value:&Value,family:&str)->bool{value["family"]==family&&value["success"]==true&&value["committed"]==true&&value["durability"]=="confirmed"&&value["buildId"].as_str().is_some_and(|s|s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)))}
     fn steam_available(&self)->bool{self.companion_note.is_empty()&&self.implemented("prepare-steam-shortcut")&&self.implemented("add-to-steam")&&!self.pending.values().any(|m|matches!(m.as_str(),"prepare-steam-shortcut"|"add-to-steam"))}
@@ -1964,11 +1967,17 @@ impl Controller {
             let rollback=method==crate::core_runtime_import::rollback::APPLY;
             let family=label.strip_prefix(if rollback{"runtime-rollback:"}else if published{"runtime-install:"}else{"runtime-import:"}).unwrap_or("");
             let success=ok&&Self::runtime_import_result_valid(result,family);
-            let message=if success&&rollback {self.lang.text_cs("The previous runtime is active for this family.","V této rodině je aktivní předchozí runtime.")}else if success{self.lang.text(if published {"Runtime installed for this family. The previous version, games, prefixes, saves and global runtime selection were kept."}
-                else {"Runtime imported and selected for this family. Existing games, prefixes, saves and global runtime selection were kept."})}else{
+            let mut message=if success&&rollback {self.lang.text_cs("The previous runtime is active for this family.","V této rodině je aktivní předchozí runtime.")}else if success&&published {
+                self.lang.text_cs("The verified runtime is active for this family. Games and saves stayed in place.","Ověřený runtime je pro tuto rodinu aktivní. Hry i uložené pozice zůstaly na místě.")
+            }else if success{self.lang.text("Runtime imported and selected for this family. Existing games, prefixes, saves and global runtime selection were kept.")}else{
                 let state=match result.get("committed").and_then(Value::as_bool){Some(false)=>"The active family selection was not changed.",Some(true)=>"The family selection was published. Verify its state before retrying; it was not rolled back automatically.",None=>"Publication could not be confirmed. Check the runtime selection before retrying."};
                 let detail=result.get("error").and_then(Value::as_str).or_else(||error.and_then(|e|e["message"].as_str())).unwrap_or("Runtime import did not return a verified result.");format!("{}\n\n{}",self.lang.text(state),self.lang.text(detail))
             };
+            if success&&published {
+                if let Some(notice)=self.old_runtime_cleanup_notice(result["oldRuntimeCleanup"].as_str()) {
+                    message.push_str("\n\n");message.push_str(&notice);
+                }
+            }
             self.dialog=Some(DialogState{kind:"runtime-import-result".into(),target:id.into(),title:if rollback {self.lang.text_cs("Runtime rollback","Návrat runtime")}else{self.lang.text(match (published,success){(true,true)=>"Runtime installed",(true,false)=>"Runtime installation needs attention",(false,true)=>"Runtime imported",(false,false)=>"Runtime import needs attention"})},detail:message,cancel:self.lang.t("ui.close_7d9eb7a"),confirm:None,danger:None,busy:false});self.refresh_settings_runtimes(ui,wire);self.paint(ui);return;
         }
         if method=="update-settings"&&label=="runtime-root"{
@@ -4209,6 +4218,10 @@ impl Controller {
         if lines.is_empty() { lines.push(self.lang.text("No component update results are available.")); }
         let backend=plan.text("scope")==Some("backend");
         if applicable && backend {lines.push(self.lang.text_cs("Only Nexus Backend will be updated. Restart Nexus to use the new version.","Aktualizuje se jen Nexus Backend. Nová verze se použije po restartu Nexusu."));}
+        if applicable && plan.items("items").iter().any(|row|row.text("component")==Some("runtime")&&row.text("state")==Some("ready")) {
+            lines.push(self.lang.text_cs("Runtime updates reconnect verified prefix links and remove unused versions, including an unused rollback version. Games and saves stay in place.",
+                "Aktualizace runtime přepojí ověřené odkazy v prefixech a smažou nepoužívané verze, případně i verzi pro návrat. Hry a uložené pozice zůstanou na místě."));
+        }
         self.dialog = Some(DialogState {
             kind: "component-update-preview".into(), target: plan.string("id"),
             title: if backend {self.lang.text_cs("Nexus Backend update","Aktualizace backendu Nexus")} else {self.lang.text_cs("Component updates", "Aktualizace součástí")}, detail: lines.join("\n\n"),
@@ -4336,10 +4349,25 @@ impl Controller {
                 let message: String = message.chars().filter(|ch| !ch.is_control()).take(320).collect();
                 if !message.is_empty() { line.push_str(&format!("\n{}", self.lang.text(&message))); }
             }
+            if matches!(id,"runtime-nexus"|"runtime-nexus-cachyos") && item.text("outcome")==Some("updated") {
+                if let Some(notice)=self.old_runtime_cleanup_notice(item.text("oldRuntimeCleanup")) {
+                    line.push('\n');line.push_str(&notice);
+                }
+            }
             lines.push(line);
         }
         if lines.is_empty() { return self.lang.text("No component update results are available."); }
         lines.join("\n\n")
+    }
+
+    fn old_runtime_cleanup_notice(&self,status:Option<&str>)->Option<String> {
+        Some(match status? {
+            "referenced"=>self.lang.text_cs("An older runtime was kept because an existing prefix still uses its files.","Starší runtime zůstal na disku, protože jeho soubory ještě používá některý prefix."),
+            "unverified"=>self.lang.text_cs("Some old runtime files could not be verified and were kept.","Některé soubory staršího runtime nešlo ověřit, proto zůstaly na disku."),
+            "incomplete"=>self.lang.text_cs("The new runtime is active, but checking whether older versions can be removed did not finish.","Nový runtime je aktivní, ale kontrola, zda lze smazat starší verze, nedoběhla."),
+            "stopped"=>self.lang.text_cs("The new runtime is active. Cleanup stopped before all unused versions could be removed.","Nový runtime je aktivní. Úklid se zastavil před odstraněním všech nepoužívaných verzí."),
+            _=>return None,
+        })
     }
 
     pub fn component_update_phase(&self, plan_id: &str) -> Option<String> {
@@ -7605,6 +7633,15 @@ mod runtime_import_ui_tests{
 
 #[cfg(test)]mod runtime_feedback_tests{
  use super::*;
+ #[test]fn automatic_runtime_cleanup_notice_is_only_for_an_updated_runtime_with_a_known_blocker(){
+  let c=Controller::new(Lang::new("en"));
+  let report=|outcome,status|json!({"items":[{"id":"runtime-nexus","outcome":outcome,"oldRuntimeCleanup":status}]});
+  for (outcome,status) in [("updated",Value::Null),("updated",json!("bad fixture")),("failed-before-commit",json!("referenced"))] {
+      assert!(!c.component_update_result(None,&report(outcome,status)).contains("was kept because"));
+  }
+  let detail=c.component_update_result(None,&report("updated",json!("referenced")));
+  assert!(detail.contains("Updated")&&detail.contains("was kept because an existing prefix still uses its files"));
+ }
  #[test]fn existing_runtime_choices_remain_usable_only_for_matching_root(){
  let mut c=Controller::new(Lang::new("en"));c.pending.insert("inventory".into(),"runtime-families".into());c.snapshot=Json::from_value(&json!({"settings":{"runtimeRoot":"/owned/runtimes"},"runtime":{"root":"/owned/runtimes","variants":[]}}));assert!(c.runtime_scan_pending());assert!(!c.runtime_choices_loading());c.snapshot=Json::from_value(&json!({"settings":{"runtimeRoot":"/other/runtimes"},"runtime":{"root":"/owned/runtimes","variants":[]}}));assert!(c.runtime_choices_loading());
  }
