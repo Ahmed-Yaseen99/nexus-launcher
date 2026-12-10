@@ -155,6 +155,7 @@ export struct DownloadRow {
 }
 
 export struct MenuItem {
+    key: string,
     label: string,
     enabled: bool,
     danger: bool,
@@ -163,6 +164,7 @@ export struct MenuItem {
 
 export struct MenuEntry {
     key: string,
+    scope: string,
     label: string,
     detail: string,
     checked: bool,

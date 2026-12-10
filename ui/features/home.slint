@@ -151,6 +151,7 @@ export component HomePage inherits Rectangle {
     in property <image> spotlight-art;
     in property <bool> spotlight-art-loaded;
     in property <GameCard> featured-card;
+    in property <[string]> featured-actions;
     in property <string> overline;
     in property <string> title;
     in property <string> body;
@@ -192,8 +193,8 @@ export component HomePage inherits Rectangle {
     in property <int> gamepass-more-id;
     in property <int> picks-arrow-id;
     in property <int> gamepass-arrow-id;
-    callback primary-clicked;
-    callback featured-opened;
+    callback primary-clicked(string);
+    callback featured-opened(string);
     callback library-clicked;
     callback open-game(string);
     callback see-all-clicked;
@@ -225,7 +226,7 @@ export component HomePage inherits Rectangle {
                     property <length> lead-width: root.recent.length > 1 ? (self.width - self.gap) * 0.6667 : self.width;
                     property <length> small-height: (self.height - self.gap) / 2;
                     background: transparent;
-                    if root.has-featured: Rectangle {
+                     for featured-action in root.featured-actions: Rectangle {
                         x: 0px; y: 0px;
                         width: tiles.lead-width; height: parent.height;
                         border-radius: 9px; background: #171b20; border-width: 1px; border-color: #ffffff1a; clip: true;
@@ -236,7 +237,7 @@ export component HomePage inherits Rectangle {
                             background: @linear-gradient(0deg, #0a0c10ec, #0a0c1000);
                         }
                         Ring { id: root.secondary-button-id; radius: 9px; inset: true; }
-                        TouchArea { clicked => { Focus.request(root.secondary-button-id,Kind.Card); root.featured-opened(); } }
+                         TouchArea { clicked => { Focus.request(root.secondary-button-id,Kind.Card); root.featured-opened(featured-action); } }
                         VerticalLayout {
                             x: 24px; y: 24px; width: parent.width - 48px; height: parent.height - 48px; spacing: 10px;
                             Rectangle { vertical-stretch: 1.0; }
@@ -250,7 +251,7 @@ export component HomePage inherits Rectangle {
                                     button-width-floor: root.primary-mode == "play" ? 112px : 0px;
                                     play-accent: root.primary-mode == "play";
                                     has-icon: root.primary-mode == "stop"; icon: @image-url("../../assets/icons/x.svg");
-                                    enabled: root.primary-enabled; busy: root.primary-busy; clicked => { root.primary-clicked(); }
+                                     enabled: root.primary-enabled; busy: root.primary-busy; clicked => { root.primary-clicked(featured-action); }
                                 }
 
                             }

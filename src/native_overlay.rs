@@ -1644,7 +1644,7 @@ fn apply_panel(view: &GuideView, panel: &Panel, previous: Option<&Panel>) {
     view.set_inbox_retry(panel.inbox.retry);
     view.set_inbox_retry_label(panel.inbox.retry_label.as_str().into());
     if previous.is_none_or(|old| old.inbox.rows != panel.inbox.rows) {
-        view.set_inbox_rows(ModelRc::new(VecModel::from(
+        view.set_inbox_rows(crate::ui::models::sync_control_rows(view.get_inbox_rows(),
             panel
                 .inbox
                 .rows
@@ -1655,8 +1655,7 @@ fn apply_panel(view: &GuideView, panel: &Panel, previous: Option<&Panel>) {
                     preview: row.preview.as_str().into(),
                     unread: row.unread,
                 })
-                .collect::<Vec<_>>(),
-        )));
+                .collect(), |a,b| a.token == b.token));
     }
     view.set_profile_available(panel.profile_available);
     view.set_profile_open(panel.profile.is_some());
@@ -1746,13 +1745,12 @@ fn apply_panel(view: &GuideView, panel: &Panel, previous: Option<&Panel>) {
     if previous.is_none_or(|old| {
         old.people != panel.people || old.friend_pictures != panel.friend_pictures
     }) {
-        view.set_people(ModelRc::new(VecModel::from(
+        view.set_people(crate::ui::models::sync_control_rows(view.get_people(),
             panel
                 .people
                 .iter()
                 .map(|person| roster(person, &panel.friend_pictures))
-                .collect::<Vec<_>>(),
-        )));
+                .collect(), |a,b| a.token == b.token));
     }
     view.set_incoming_title(panel.incoming_title.as_str().into());
     view.set_accept_label(panel.accept_label.as_str().into());

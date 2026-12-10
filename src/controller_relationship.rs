@@ -322,6 +322,7 @@ impl Controller {
                 let index = Action::ALL.iter().position(|a| *a == action).unwrap();
                 rows.push(MenuEntry {
                     key: action.key().into(),
+                    scope: self.social.profile_target.as_str().into(),
                     label: action_label(&self.lang, action).into(),
                     detail: "".into(),
                     checked: false,
@@ -378,7 +379,8 @@ impl Controller {
             }
         };
         ui.set_relationship_status(localized(lang, en, cs).into());
-        ui.set_relationship_actions(slint::ModelRc::new(slint::VecModel::from(rows)));
+        ui.set_relationship_actions(crate::ui::models::sync_control_rows(ui.get_relationship_actions(),rows,|a,b|
+            a.scope == b.scope && a.key == b.key));
         ui.set_relationship_confirm(confirm.map_or("", Action::key).into());
         ui.set_relationship_confirm_label(
             confirm

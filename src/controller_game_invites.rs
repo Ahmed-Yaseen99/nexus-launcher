@@ -291,19 +291,18 @@ impl Controller {
     }
 
     pub(crate) fn paint_incoming_invites(&self, ui: &App) {
-        use slint::{ModelRc, VecModel};
-        ui.set_social_incoming_invites(ModelRc::new(VecModel::from(self.incoming_invite_rows())));
+        use crate::ui::models::sync_control_rows;
+        let same = |a:&crate::generated::RuntimeInviteRow,b:&crate::generated::RuntimeInviteRow| a.id == b.id && a.enabled == b.enabled;
+        let operation = self.incoming_owner().map_or("", |owner| owner.operation.as_str());
+        let unchanged = ui.get_social_invite_operation().as_str() == operation;
+        ui.set_social_incoming_invites(sync_control_rows(ui.get_social_incoming_invites(),self.incoming_invite_rows(),|a,b| unchanged && same(a,b)));
         let chat = self.social.selected.as_deref().filter(|_| self.social.tab == "chats")
             .map_or_else(Vec::new, |peer| self.chat_invite_rows(peer));
-        ui.set_social_chat_invites(ModelRc::new(VecModel::from(chat)));
+        ui.set_social_chat_invites(sync_control_rows(ui.get_social_chat_invites(),chat,|a,b| unchanged && same(a,b)));
         ui.set_social_chat_join_game_label(self.lang.text_cs("Join game", "Připojit se ke hře").into());
         ui.set_social_chat_start_game_hint(self.lang.text_cs("Open this game to join", "Pro připojení spusť hru").into());
         ui.set_social_invite_failure(self.incoming_invite_failure().into());
-        ui.set_social_invite_operation(
-            self.incoming_owner()
-                .map_or("", |owner| owner.operation.as_str())
-                .into(),
-        );
+        ui.set_social_invite_operation(operation.into());
         ui.set_social_invite_title(self.lang.t("ui.game_invitations_f9a1a45").into());
         ui.set_social_invite_accept(join_label(&self.lang).into());
     }

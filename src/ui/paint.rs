@@ -8,8 +8,13 @@ use crate::domain::snapshot::{self, AuthVm, BackendVm, GameVm, SettingsVm};
 use crate::game_tools::{DUAL_SENSE, DUAL_SHOCK_4};
 use crate::generated::{App, GameCard, NavRow, RecentRow, Icons, QueuePreviewRow};
 use slint::ComponentHandle;
-use crate::ui::models::{model,sync_model};
+use crate::ui::models::{model,sync_control_rows,sync_model};
 use slint::Model;
+
+fn same_game_controls(a: &GameCard, b: &GameCard) -> bool {
+    a.key == b.key && a.product == b.product && a.action == b.action
+        && a.focus_id == b.focus_id && a.action_id == b.action_id && a.menu_id == b.menu_id
+}
 
 /// Builds one typed row for the shared `GameCard` model.
 #[allow(clippy::too_many_arguments)]
@@ -185,7 +190,7 @@ pub fn paint(ctrl: &mut Controller, ui: &App) {
     }];
     ui.set_nav(sync_model(ui.get_nav(), nav));
     ui.set_nav_icons(model(vec![ui.global::<Icons>().get_home(), ui.global::<Icons>().get_library(), ui.global::<Icons>().get_store()]));
-    ui.set_bottom_nav(model(bottom));
+    ui.set_bottom_nav(sync_model(ui.get_bottom_nav(), bottom));
     ui.set_bottom_icons(model(vec![ui.global::<Icons>().get_settings()]));
 
     let mut recents = Vec::new();
@@ -207,7 +212,7 @@ pub fn paint(ctrl: &mut Controller, ui: &App) {
             focus_id: 1110 + index as i32,
         });
     }
-    ui.set_recents(sync_model(ui.get_recents(), recents));
+    ui.set_recents(sync_control_rows(ui.get_recents(), recents, |a,b| a.id == b.id));
     ui.set_recents_label(t.t("ui.most_recent_7459b86").into());
 
     ui.set_account_name(auth.label(&t).into());
@@ -238,7 +243,8 @@ pub fn paint(ctrl: &mut Controller, ui: &App) {
     if !ctrl.implemented("check-game-updates"){unavailable.push(t.text("Game update notifications are not available in the native service yet."));}
     if ctrl.notifications.account.is_some()&&ctrl.notifications.inbox.is_none()&&!ctrl.notifications.failed&&ctrl.implemented("xbox-social-inbox"){unavailable.push(t.text("Loading notifications..."));}
     ui.set_notices_unsupported(unavailable.join(" ").into());
-    ui.set_notices(model(notices.into_iter().enumerate().map(|(index,n)|crate::generated::Notice{key:n.key.into(),target:n.target.into(),kind:n.kind.into(),title:if n.title.is_empty(){t.t("notifications.player")}else if n.kind=="cloud"{t.text(&n.title)}else{n.title}.into(),detail:if n.kind=="message"{t.t("notifications.message")}else if n.kind=="cloud"{t.text(&n.detail)}else{t.t_values("notifications.update",&[("version",n.detail.as_str())])}.into(),unread:n.unread,focus_id:15100+index as i32,dismiss_id:if n.kind=="cloud"&&n.unread{0}else{21000+index as i32}}).collect::<Vec<_>>()));
+    let rows = notices.into_iter().enumerate().map(|(index,n)|crate::generated::Notice{key:n.key.into(),target:n.target.into(),kind:n.kind.into(),title:if n.title.is_empty(){t.t("notifications.player")}else{n.title}.into(),detail:if n.kind=="message"{t.t("notifications.message")}else{t.t_values("notifications.update",&[("version",n.detail.as_str())])}.into(),unread:n.unread,focus_id:15100+index as i32,dismiss_id:21000+index as i32}).collect();
+    ui.set_notices(sync_control_rows(ui.get_notices(),rows,|a,b| a.key == b.key && a.target == b.target && a.kind == b.kind));
     ui.set_notices_dismiss_label(t.text_cs("Remove notification", "Odebrat oznámení").into());
 
     // -------------------------------------------------------------- topbar
@@ -272,7 +278,7 @@ pub fn paint(ctrl: &mut Controller, ui: &App) {
     }
     ui.set_search_open(open);
     ui.set_show_search_all(show_all);
-    ui.set_search_results(model(results));
+    ui.set_search_results(sync_control_rows(ui.get_search_results(),results,|a,b| a.id == b.id));
     match snapshot::top_status(&snapshot, &t) {
         Some((label, tooltip)) => {
             ui.set_show_update(true);
@@ -338,6 +344,7 @@ pub fn paint(ctrl: &mut Controller, ui: &App) {
             primary_busy = !primary_enabled;
             if snapshot.child("gameOperation").and_then(|op|op.text("status"))==Some("finalizing"){t.text("Finishing session...")}else{t.t("ui.stop_cae7d57")}
         } else if ctrl.home_vc_blocks_play(&game.id) && !ctrl.home_runtime_checking(&game.id) {
+            primary_mode = "details";
             body = t.text("Install the required Microsoft VC++ runtime before playing.");
             t.text("Open game details")
         } else if ctrl.can_attempt_home(&game.id) || ctrl.home_runtime_checking(&game.id) {
@@ -360,6 +367,8 @@ pub fn paint(ctrl: &mut Controller, ui: &App) {
         let (image, contain) = ctrl.recent_image(game, false);
         card_row(&game.id, &game.title, &overline, "", image, contain, "", "", 1020, 0)
     }).unwrap_or_default();
+    let featured_actions=featured.map(|game|serde_json::json!([game.id,primary_mode]).to_string().into()).into_iter().collect();
+    ui.set_home_spotlight_action(sync_control_rows(ui.get_home_spotlight_action(),featured_actions,PartialEq::eq));
     ui.set_home_featured_card(featured_card);
     ui.set_spotlight_art(spotlight_art.clone().unwrap_or_default());
     ui.set_spotlight_art_loaded(spotlight_art.is_some());
@@ -381,7 +390,7 @@ pub fn paint(ctrl: &mut Controller, ui: &App) {
         let id=product.text("productId").unwrap_or("");let mut row=card_row(id,product.text("title").unwrap_or(""),product.text("publisher").unwrap_or(""),"",image,false,"","",1250+index as i32,0);
         if ctrl.product_access(id).as_deref()==Some("gamepass")||product.text("includedWith").is_some_and(|value|value.to_ascii_lowercase().contains("game pass")){row.badge=t.t("ui.game_pass_5c83b40").into();}row
     }).collect();
-    ui.set_home_secondary(sync_model(ui.get_home_secondary(),secondary_cards));
+    ui.set_home_secondary(sync_control_rows(ui.get_home_secondary(),secondary_cards,same_game_controls));
     ui.set_home_picks_title(t.text("Picks for you").into());
     ui.set_home_picks_busy(picks.is_empty() && ctrl.store.featured_loading);
     ui.set_home_picks_note(if let Some(error)=&ctrl.store.featured_error{t.text(error)}else if picks.is_empty() && ctrl.store.featured_loading{t.text("Loading game picks...")}else if picks.is_empty(){t.text("Browse the Store to discover games.")}else{String::new()}.into());
@@ -395,7 +404,7 @@ pub fn paint(ctrl: &mut Controller, ui: &App) {
         .collect();
     ui.set_recent_title(t.text("Recently played").into());
     ui.set_see_all(t.t("ui.see_all_d7a8c44").into());
-    ui.set_recent_games(sync_model(ui.get_recent_games(), recent_cards));
+    ui.set_recent_games(sync_control_rows(ui.get_recent_games(),recent_cards,same_game_controls));
     ui.set_publisher_fallback(t.t("ui.in_your_library_b9da1b7").into());
     ui.set_home_empty_title(t.text("Nothing played yet").into());
     ui.set_home_empty_action(t.t("ui.view_library_108eb25").into());
@@ -422,7 +431,7 @@ pub fn paint(ctrl: &mut Controller, ui: &App) {
                 .collect()
         })
         .unwrap_or_default();
-    ui.set_gamepass_games(sync_model(ui.get_gamepass_games(), gamepass_rows));
+    ui.set_gamepass_games(sync_control_rows(ui.get_gamepass_games(),gamepass_rows,same_game_controls));
     ui.set_gamepass_busy(gamepass.phase == crate::controller::GamepassPhase::Loading);
     ui.set_gamepass_error(if gamepass.shelf.is_none(){gamepass.error.clone().unwrap_or_default()}else{String::new()}.into());
     ui.set_gamepass_stale(if gamepass.phase == crate::controller::GamepassPhase::Stale && gamepass.shelf.is_some() {
@@ -544,7 +553,7 @@ fn paint_content(ctrl: &mut Controller, ui: &App) {
             action_enabled: enabled,
         });
     }
-    ui.set_content_items(model(items));
+    ui.set_content_items(sync_control_rows(ui.get_content_items(),items,|a,b| a.product_id == b.product_id && a.action == b.action));
 }
 
 /// Xbox social surface (XboxSocial.tsx): tabs, people, inbox, conversation and
@@ -599,8 +608,8 @@ fn paint_social(ctrl: &mut Controller, ui: &App) {
     push("friends", t.t("social.people_7db208"), icons_global.get_people(), 1);
     push("chats", t.t("social.chats_ef5b40"), icons_global.get_chat(), 2);
     push("profile", t.t("social.your_xbox_profile_95979b"), icons_global.get_toast_info(), 3);
-    ui.set_social_tabs(model(tabs));
-    ui.set_social_tab_icons(model(icons));
+    ui.set_social_tabs(sync_control_rows(ui.get_social_tabs(),tabs,|a,b| a.key == b.key));
+    ui.set_social_tab_icons(sync_model(ui.get_social_tab_icons(),icons));
     let own_initial = auth.gamertag.clone().or_else(|| auth.player.clone()).unwrap_or_default();
     let initial: String = own_initial.chars().next().map(|ch| ch.to_uppercase().to_string()).unwrap_or_default();
     ui.set_social_own_initial(initial.into());
@@ -691,7 +700,7 @@ fn paint_social(ctrl: &mut Controller, ui: &App) {
         }
     }
     ui.set_social_people_count(people.len().to_string().into());
-    ui.set_social_people(sync_model(ui.get_social_people(), people));
+    ui.set_social_people(sync_control_rows(ui.get_social_people(),people,|a,b| a.xuid == b.xuid));
     ctrl.paint_incoming_invites(ui);
     ctrl.paint_runtime_invite_picker(ui);
 
@@ -715,7 +724,7 @@ fn paint_social(ctrl: &mut Controller, ui: &App) {
             });
         }
     }
-    ui.set_social_inbox(sync_model(ui.get_social_inbox(), inbox));
+    ui.set_social_inbox(sync_control_rows(ui.get_social_inbox(),inbox,|a,b| a.id == b.id && a.enabled == b.enabled));
 
     // Conversation view.
     let selected = social.selected.clone();
@@ -748,8 +757,10 @@ fn paint_social(ctrl: &mut Controller, ui: &App) {
     let actions=party_actions(ctrl,|id|ctrl.party_friend_name(id).or_else(||social.friends.as_ref().and_then(|rows|rows.items("").iter().find(|row|row.text("xuid")==Some(id)))
         .and_then(|row|row.text("gamertag")).map(str::to_owned)));
     ui.set_social_party_members_title(if actions.iter().any(|row|!row.member_name.is_empty()) {t.text_cs("Party members", "Členové Party").into()} else {Default::default()});
-    ui.set_social_party_actions(model(actions));
-    ui.set_social_party_session(voice.and_then(|v|v.text("session")).unwrap_or("").into());
+    let session=voice.and_then(|v|v.text("session")).unwrap_or("");
+    let same_session=ui.get_social_party_session().as_str()==session;
+    ui.set_social_party_actions(sync_control_rows(ui.get_social_party_actions(),actions,|a,b| same_session && a.key == b.key && a.label == b.label));
+    ui.set_social_party_session(session.into());
     ui.set_social_party_error(voice.and_then(|v|v.text("error")).map(|s|t.text(s)).unwrap_or_default().into());
     ui.set_social_party_status(match phase {
         "connecting"=>t.text_cs("Connecting to Xbox Party…","Připojuji se k Xbox Party…"),
@@ -1437,20 +1448,21 @@ fn paint_detail(ctrl: &mut Controller, ui: &App) {
         ui.set_achievements_dialog_reveal(t.t("ui.reveal_details_e929755").into());
         ui.set_achievements_dialog_note(if partial { t.t("ui.only_part_of_the_achievement_list_is_available_c_676ba89") } else { String::new() }.into());
         ui.set_achievements_dialog_empty(t.t("ui.no_achievements_match_this_filter_311c982").into());
-        ui.set_achievements_dialog_items(model(rows));
+        ui.set_achievements_dialog_items(sync_control_rows(ui.get_achievements_dialog_items(),rows,|a,b|
+            a.key == b.key && a.secret == b.secret));
     } else {
         ui.set_achievements_dialog_items(model(Vec::new()));
     }
 
     // Manage menu items follow the source enablement rules.
-    let manage_items = ctrl.manage_menu_items();
     ui.set_detail_manage_open(ctrl.manage_menu_open);
-    if ctrl.manage_menu_open{
+    if ctrl.manage_menu_open && ctrl.menu.is_none(){
+        let manage_items = ctrl.manage_menu_items();
         let (x,y)=ctrl.manage_menu_anchor;
         ui.set_menu_x(x.clamp(8.0,(ui.get_rendered_width()-223.0).max(8.0)));
         ui.set_menu_y(y.clamp(8.0,(ui.get_rendered_height()-manage_items.len()as f32*38.0-18.0).max(8.0)));
+        ui.set_menu_items(sync_control_rows(ui.get_menu_items(),manage_items,|a,b| a.key == b.key));
     }
-    ui.set_menu_items(sync_model(ui.get_menu_items(),manage_items));
 }
 
 fn detail_operation(t: &crate::i18n::Lang, op: &Json) -> (String, String, &'static str) {
@@ -1546,7 +1558,8 @@ fn paint_queue(ctrl: &mut Controller, ui: &App) {
             cover_loaded:cover.is_some(), cover:cover.unwrap_or_default(),
         }}).collect::<Vec<_>>()
     }else{Vec::new()};
-    ui.set_queue_update_rows(model(updates));
+    ui.set_queue_update_rows(sync_control_rows(ui.get_queue_update_rows(),updates,|a,b|
+        a.id==b.id && a.focus_id==b.focus_id));
     for (index, task) in tasks.iter().enumerate() {
         if (task.kind.as_deref()==Some("update")) != ctrl.queue_updates {continue;}
         let running = task.running();
@@ -1676,7 +1689,10 @@ fn paint_queue(ctrl: &mut Controller, ui: &App) {
         };
         rows.push(row);
     }
-    ui.set_queue_rows(model(rows));
+    // Progress, speed and log changes must not destroy a pressed Pause button.
+    // If the target or meaning changes, cancel the old press instead.
+    ui.set_queue_rows(sync_control_rows(ui.get_queue_rows(),rows,|a,b|
+        a.id==b.id && a.pause_id==b.pause_id && a.paused==b.paused && a.state==b.state));
 }
 
 /// Settings (ui-inventory S-08): every card reads the real draft/snapshot.
@@ -1710,13 +1726,14 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
         };
         crate::generated::LibraryLocationRow {id:row.text("id").unwrap_or("").into(),name:name.into(),path:row.text("path").unwrap_or("").into(),capacity:capacity.into(),is_default,available,removable:row.bool_or("removable",false),default_focus_id:6700+i as i32*2,remove_focus_id:6701+i as i32*2}
     }).collect();
-    ui.set_settings_library_locations(model(rows));
+    ui.set_settings_library_locations(sync_control_rows(ui.get_settings_library_locations(),rows,|a,b|
+        a.id == b.id && a.path == b.path));
     ui.set_settings_title(t.t("ui.settings_74a883a").into());
-    ui.set_settings_language_options(model(ctrl.interface_language_options().into_iter().map(|(_,label,_)|slint::SharedString::from(label)).collect()));
+    ui.set_settings_language_options(sync_control_rows(ui.get_settings_language_options(),ctrl.interface_language_options().into_iter().map(|(_,label,_)|label.into()).collect(),PartialEq::eq));
     ui.set_settings_language_enabled(ctrl.supports_setting("interfaceLanguage") && !ctrl.interface_saving());
     let scale_options=ctrl.interface_scale_options();
     let scale_value=scale_options.iter().find(|(_,_,selected)| *selected).map(|(_,label,_)|label.clone()).unwrap_or_default();
-    ui.set_settings_scale_options(model(scale_options.into_iter().map(|(_,label,_)|label.into()).collect()));
+    ui.set_settings_scale_options(sync_control_rows(ui.get_settings_scale_options(),scale_options.into_iter().map(|(_,label,_)|label.into()).collect(),PartialEq::eq));
     ui.set_settings_scale_value(scale_value.into());
     ui.set_settings_scale_visible(ctrl.supports_setting(crate::core_settings::ui::SCALE));
     ui.set_settings_scale_enabled(ctrl.supports_setting(crate::core_settings::ui::SCALE) && !ctrl.interface_saving());
@@ -1811,8 +1828,14 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
     ui.set_settings_saved_player_enable_label(t.text_cs("Remember Xbox players on this device", "Zapamatovat Xbox hráče v tomto zařízení").into());
     ui.set_settings_saved_player_hide_label(t.text_cs("Hide saved players", "Skrýt uložené hráče").into());
     ui.set_settings_saved_player_note(t.text_cs("Xbox sign-ins are kept separately from Store accounts in the encrypted portable profile.","Přihlášení Xbox hráčů se ukládají odděleně od Store účtů v šifrovaném portable profilu.").into());
-    ui.set_settings_saved_player_active(auth.player.as_deref().unwrap_or_default().into());
-    ui.set_settings_saved_player_names(model(players.into_iter().flat_map(|p|p.items("accounts").iter()).filter_map(Json::as_str).map(Into::into).collect()));
+    let active_player=auth.player.as_deref().unwrap_or_default();
+    let active_store=auth.username.as_deref().unwrap_or_default();
+    let same_account=ui.get_settings_saved_active_account().as_str()==active_store && ui.get_settings_saved_player_active().as_str()==active_player;
+    let player_scope=players.and_then(|p|p.text("scope")).unwrap_or_default();
+    let same_scope=same_account && ui.get_settings_saved_player_scope().as_str()==player_scope;
+    ui.set_settings_saved_player_active(active_player.into());
+    ui.set_settings_saved_player_scope(player_scope.into());
+    ui.set_settings_saved_player_names(sync_control_rows(ui.get_settings_saved_player_names(),players.into_iter().flat_map(|p|p.items("accounts").iter()).filter_map(Json::as_str).map(Into::into).collect(),|a,b| same_scope && a==b));
     let saved_open=ctrl.saved_management_open();
     ui.set_settings_saved_management_visible(ctrl.saved_management_visible());
     ui.set_settings_saved_management_enabled(ctrl.saved_management_visible() && !account_busy && auth.stored.is_some());
@@ -1821,9 +1844,9 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
     ui.set_settings_saved_management_label(t.t(if saved_open {"auth.hide_management"}else{"auth.manage_multiple"}).into());
     ui.set_settings_saved_management_title(t.t("ui.saved_store_accounts_a1c4e72").into());
     ui.set_settings_saved_current_label(t.t("ui.account_in_use_5b09d3f").into());
-    ui.set_settings_saved_active_account(auth.username.as_deref().unwrap_or_default().into());
+    ui.set_settings_saved_active_account(active_store.into());
     ui.set_settings_saved_empty_note(t.text("No saved Store accounts yet. Store sign-ins will be kept on this device.").into());
-    ui.set_settings_saved_account_names(model(if saved_open {auth.saved.iter().map(|name|name.as_str().into()).collect()}else{Vec::new()}));
+    ui.set_settings_saved_account_names(sync_control_rows(ui.get_settings_saved_account_names(),if saved_open {auth.saved.iter().map(|name|name.as_str().into()).collect()}else{Vec::new()},|a,b| same_account && a==b));
     ui.set_settings_saved_use_allowed(ctrl.implemented(crate::core_saved_accounts::USE));
     ui.set_settings_saved_forget_allowed(ctrl.implemented(crate::core_saved_accounts::FORGET));
     ui.set_settings_saved_actions_enabled(ctrl.saved_actions_enabled());
@@ -1943,7 +1966,8 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
         crate::generated::RuntimeFamilyRow {id:id.into(),title:title.into(),detail:lines.join("\n").into(),status:status.into(),tone:tone.into(),
             install_label:install_label.unwrap_or_default().into(),install_enabled:ctrl.can_install_runtime_release(id)}
     }).collect();
-    ui.set_settings_runtime_families(model(families));
+    ui.set_settings_runtime_families(sync_control_rows(ui.get_settings_runtime_families(),families,|a,b|
+        a.id == b.id && a.install_label == b.install_label));
     ui.set_settings_storage_title(t.text_cs("Advanced", "Pokročilé").into());
     ui.set_settings_install_root_label(t.t("ui.default_game_location_5e830cb").into());
     ui.set_settings_market_label(t.text_cs("Store region", "Region obchodu").into());
@@ -2017,8 +2041,12 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
     let diagnostic_index = diagnostic_games.iter().position(|(_,_,selected)|*selected).unwrap_or_default();
     ui.set_settings_diagnostic_game(diagnostic_games[diagnostic_index].1.clone().into());
     ui.set_settings_diagnostic_game_index(diagnostic_index as i32);
-    ui.set_settings_diagnostic_game_options(sync_model(ui.get_settings_diagnostic_game_options(), diagnostic_games.into_iter().map(|(_,title,_)|title.into()).collect()));
-    ui.set_settings_guide_side_options(model(vec![t.t("settings.guide_left").into(),t.t("settings.guide_right").into()]));
+    let keys=diagnostic_games.iter().map(|(key,_,_)|slint::SharedString::from(key.as_str())).collect::<Vec<_>>();
+    let current_keys=ui.get_settings_diagnostic_game_keys();
+    let same_targets=current_keys.iter().eq(keys.iter().cloned());
+    ui.set_settings_diagnostic_game_keys(sync_control_rows(current_keys,keys,PartialEq::eq));
+    ui.set_settings_diagnostic_game_options(sync_control_rows(ui.get_settings_diagnostic_game_options(),diagnostic_games.into_iter().map(|(_,title,_)|title.into()).collect(),|a,b| same_targets && a==b));
+    ui.set_settings_guide_side_options(sync_control_rows(ui.get_settings_guide_side_options(),vec![t.t("settings.guide_left").into(),t.t("settings.guide_right").into()],PartialEq::eq));
     ui.set_settings_diagnostic_report_label(t.t("ui.export_diagnostic_report_f984fba").into());
     ui.set_settings_diagnostic_report_visible(true);
     ui.set_settings_diagnostic_report_enabled(ctrl.diagnostic_report_available());
@@ -2122,7 +2150,7 @@ fn paint_store(ctrl: &mut Controller, ui: &App) {
         art_loaded.push(image.is_some());
         art.push(image.unwrap_or_default());
     }
-    ui.set_store_featured_ids(sync_model(ui.get_store_featured_ids(), ids));
+    ui.set_store_featured_ids(sync_control_rows(ui.get_store_featured_ids(), ids, PartialEq::eq));
     ui.set_store_featured_titles(sync_model(ui.get_store_featured_titles(), titles));
     ui.set_store_featured_subtitles(sync_model(ui.get_store_featured_subtitles(), subtitles));
     ui.set_store_featured_art_loaded(sync_model(ui.get_store_featured_art_loaded(), art_loaded));
@@ -2227,7 +2255,9 @@ fn paint_store(ctrl: &mut Controller, ui: &App) {
     let mut grouped: Vec<crate::generated::CatalogRow> = Vec::new();
     for (index, chunk) in rows.chunks(columns).enumerate() {
         let previous=ui.get_store_rows().row_data(index).map(|row|row.cards).unwrap_or_default();
-        grouped.push(crate::generated::CatalogRow { index: index as i32, cards: sync_model(previous,chunk.to_vec()) });
+        grouped.push(crate::generated::CatalogRow { index: index as i32, cards: sync_control_rows(previous,chunk.to_vec(),|a,b|
+            a.product_id == b.product_id && a.install_action == b.install_action && a.verify == b.verify
+                && a.focus_id == b.focus_id && a.action_id == b.action_id) });
     }
     ui.set_store_rows(sync_model(ui.get_store_rows(), grouped));
     // The bounded `store-access` read for the visible products is issued from
@@ -2261,17 +2291,9 @@ fn paint_overlays(ctrl: &mut Controller, ui: &App) {
     let t = ctrl.lang().clone();
     match &ctrl.menu {
         Some(menu) => {
-            let items: Vec<crate::generated::MenuItem> = menu
-                .items
-                .iter()
-                .map(|item| crate::generated::MenuItem {
-                    label: item.label.clone().into(),
-                    enabled: item.enabled,
-                    danger: item.danger,
-                    focus_id: item.focus_id,
-                })
-                .collect();
-            ui.set_menu_items(sync_model(ui.get_menu_items(),items));
+            let surface = if menu.social_owner.is_some() { "social" } else { "library" };
+            let items = menu.items.iter().map(|item| item.row(surface,&menu.game_id)).collect();
+            ui.set_menu_items(sync_control_rows(ui.get_menu_items(),items,|a,b| a.key == b.key));
             ui.set_menu_x(menu.x);
             ui.set_menu_y(menu.y);
             ui.set_menu_open(true);
@@ -2469,6 +2491,7 @@ fn paint_overlays(ctrl: &mut Controller, ui: &App) {
                 .enumerate()
                 .map(|(index, (key, label, checked))| crate::generated::MenuEntry {
                     key: key.clone().into(),
+                    scope: picker.kind.as_str().into(),
                     label: label.clone().into(),
                     detail: Default::default(),
                     checked: *checked,
@@ -2482,7 +2505,7 @@ fn paint_overlays(ctrl: &mut Controller, ui: &App) {
                 ui.set_picker_focus_id(initial.map_or(4099, |option| option.focus_id));
             }
             ui.set_picker_title(picker.title.clone().into());
-            ui.set_picker_options(model(options));
+            ui.set_picker_options(sync_control_rows(ui.get_picker_options(),options,|a,b| a.scope == b.scope && a.key == b.key));
             ui.set_picker_cancel(t.t("ui.cancel_19766ed").into());
             ui.set_picker_open(true);
         }
@@ -2532,10 +2555,10 @@ fn paint_library(ctrl: &mut Controller, ui: &App, snapshot: &Json, games: &[Game
         "installable" => t.t("ui.ready_to_install_bda18b9"),
         _ => t.t("ui.all_states_f189411"),
     };
-    let options=|kind:&str|model(ctrl.library_filter_options(kind).1.into_iter().map(|(_,label,_)|slint::SharedString::from(label)).collect());
-    ui.set_library_access_options(options("library-access"));
-    ui.set_library_play_options(options("library-play"));
-    ui.set_library_sort_options(options("library-sort"));
+    let options=|kind:&str|ctrl.library_filter_options(kind).1.into_iter().map(|(_,label,_)|slint::SharedString::from(label)).collect();
+    ui.set_library_access_options(sync_control_rows(ui.get_library_access_options(),options("library-access"),PartialEq::eq));
+    ui.set_library_play_options(sync_control_rows(ui.get_library_play_options(),options("library-play"),PartialEq::eq));
+    ui.set_library_sort_options(sync_control_rows(ui.get_library_sort_options(),options("library-sort"),PartialEq::eq));
     ui.set_library_access_label(t.t("ui.access_ec5ba0a").into());
     ui.set_library_access_value(kind_label.into());
     ui.set_library_play_label(t.t("ui.play_state_6f423d1").into());
@@ -2721,7 +2744,7 @@ fn paint_library(ctrl: &mut Controller, ui: &App, snapshot: &Json, games: &[Game
     let mut grouped: Vec<crate::generated::LibraryRow> = Vec::new();
     for (index, chunk) in rows.chunks(columns).enumerate() {
         let previous=ui.get_library_rows().row_data(index).map(|row|row.cards).unwrap_or_default();
-        grouped.push(crate::generated::LibraryRow { index: index as i32, cards: sync_model(previous,chunk.to_vec()) });
+        grouped.push(crate::generated::LibraryRow { index: index as i32, cards: sync_control_rows(previous,chunk.to_vec(),same_game_controls) });
     }
     ui.set_library_rows(sync_model(ui.get_library_rows(), grouped));
     let row_count = installed.len() + products.len();

@@ -278,15 +278,14 @@ impl Controller {
     }
 
     pub(crate) fn paint_runtime_invite_picker(&self, ui: &App) {
-        use slint::{ModelRc, VecModel};
+        use crate::ui::models::sync_control_rows;
         let options = self.recipient_options();
         let labels = std::iter::once(self.lang.t("friends.friend").into())
             .chain(options.iter().map(|(_, label)| label.as_str().into()))
             .collect::<Vec<slint::SharedString>>();
-        ui.set_social_runtime_outgoing(ModelRc::new(VecModel::from(
-            self.runtime_picker_rows(&options),
-        )));
-        ui.set_social_runtime_recipients(ModelRc::new(VecModel::from(labels)));
+        ui.set_social_runtime_outgoing(sync_control_rows(ui.get_social_runtime_outgoing(),self.runtime_picker_rows(&options),|a,b|
+            a.id == b.id && a.choosing == b.choosing && a.recipient == b.recipient));
+        ui.set_social_runtime_recipients(sync_control_rows(ui.get_social_runtime_recipients(),labels,PartialEq::eq));
         ui.set_social_runtime_cancel(self.lang.t("ui.cancel_19766ed").into());
         ui.set_social_runtime_error(self.runtime_picker_failure().into());
     }

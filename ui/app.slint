@@ -140,6 +140,7 @@ export component App inherits Window {
     in property <string> cloud-label;
     in property <[GameCard]> home-secondary;
     in property <GameCard> home-featured-card;
+    in property <[string]> home-spotlight-action;
     in property <string> home-picks-title;
     in property <bool> home-picks-busy;
     in-out property <int> home-picks-first: 0;
@@ -298,6 +299,7 @@ export component App inherits Window {
     in property <string> settings-saved-player-note;
     in property <[string]> settings-saved-player-names;
     in property <string> settings-saved-player-active;
+    in property <string> settings-saved-player-scope;
     in property <bool> settings-saved-management-visible;
     in property <bool> settings-saved-management-enabled;
     in property <bool> settings-saved-management-busy;
@@ -429,6 +431,7 @@ export component App inherits Window {
     in property <string> settings-diagnostic-report-help;
     in property <string> settings-diagnostic-game;
     in property <int> settings-diagnostic-game-index;
+    in property <[string]> settings-diagnostic-game-keys;
     in property <[string]> settings-diagnostic-game-options;
     in property <[string]> settings-guide-side-options;
     in property <bool> settings-diagnostic-report-visible;
@@ -948,6 +951,7 @@ export component App inherits Window {
                     height: parent.height;
                     has-featured: root.home-has-featured;
                     featured-card: root.home-featured-card;
+                    featured-actions: root.home-spotlight-action;
                     spotlight-art: root.spotlight-art;
                     spotlight-art-loaded: root.spotlight-art-loaded;
                     overline: root.spotlight-overline;
@@ -997,8 +1001,8 @@ export component App inherits Window {
                     gamepass-more-id: 1025;
                     picks-arrow-id: 1061;
                     gamepass-arrow-id: 1063;
-                    primary-clicked => { root.intent("home-primary", "", ""); }
-                    featured-opened => { root.intent("home-recent-open",root.home-featured-card.key,""); }
+                     primary-clicked(scope) => { root.intent("home-primary", scope, ""); }
+                     featured-opened(scope) => { root.intent("home-featured-open", scope, ""); }
                     library-clicked => { root.intent("navigate", "library", ""); }
                     open-game(id) => { root.intent("home-recent-open", id, ""); }
                     see-all-clicked => { root.intent("navigate", "library", ""); }
@@ -1954,7 +1958,7 @@ export component App inherits Window {
                 x: 0px; y: 0px;
                 items: root.menu-items;
                 menu-width: 215px;
-                picked(index) => { root.intent("menu-pick", "", index); }
+                 picked(index, key) => { root.intent("menu-pick", key, index); }
             }
         }
 
@@ -1986,7 +1990,7 @@ export component App inherits Window {
                 x: 0px; y: 0px;
                 items: root.menu-items;
                 menu-width: 215px;
-                picked(index) => { root.intent("menu-pick", "", index); }
+                 picked(index, key) => { root.intent("menu-pick", key, index); }
             }
         }
 

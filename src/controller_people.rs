@@ -238,9 +238,9 @@ impl Controller {
         let active = enabled && pane.list != List::Friends && self.social.search.trim().is_empty();
         ui.set_people_list_enabled(enabled);
         ui.set_people_list_choice(pane.list.label(lang).into());
-        ui.set_people_list_options(slint::ModelRc::new(slint::VecModel::from(
+        ui.set_people_list_options(crate::ui::models::sync_control_rows(ui.get_people_list_options(),
             List::ALL.into_iter().map(|entry|slint::SharedString::from(entry.label(lang))).collect::<Vec<_>>(),
-        )));
+            PartialEq::eq));
         ui.set_people_list_key(
             if active {
                 pane.list.key()

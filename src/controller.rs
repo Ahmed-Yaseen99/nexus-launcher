@@ -414,6 +414,19 @@ pub struct MenuItemSpec {
     pub focus_id: i32,
 }
 
+impl MenuItemSpec {
+    fn key(&self, surface: &str, target: &str) -> String {
+        json!([surface,target,self.action]).to_string()
+    }
+
+    pub(crate) fn row(&self, surface: &str, target: &str) -> crate::generated::MenuItem {
+        crate::generated::MenuItem {
+            key:self.key(surface,target).into(), label:self.label.as_str().into(),
+            enabled:self.enabled, danger:self.danger, focus_id:self.focus_id,
+        }
+    }
+}
+
 /// An open modal (source `Confirmation`, remove, cancel-download, ...).
 #[derive(Clone, Debug)]
 pub struct DialogState {
@@ -3384,7 +3397,10 @@ impl Controller {
                 self.search.clear();self.search_open=false;self.social_open=false;
                 self.library.kind="all".into();self.library.play_state="installed".into();self.library.query.clear();self.library.selected=Some(target.into());self.page="library".into();self.open_game_detail(ui,wire,target);
             }
-            "home-primary" => self.home_primary(ui, wire),
+            "home-primary" if self.home_spotlight_matches(ui,target) => self.home_primary(ui, wire),
+            "home-featured-open" if self.home_spotlight_matches(ui,target) => {
+                if let Some(game)=self.home_recent().into_iter().next(){self.open_home_recent(ui,wire,&game);}
+            }
             "home-recent-open" if self.page == "home" && !self.detail.open => {
                 if let Some(game) = self.home_recent().into_iter().find(|game| game.id == target) {
                     self.open_home_recent(ui, wire, &game);
@@ -3668,7 +3684,7 @@ impl Controller {
             "dialog-danger" if ready && self.dialog.as_ref().is_some_and(|d|d.kind=="cancel-download") => self.submit_download_cancel(ui,wire,true),
             "dialog-danger" if ready => self.confirm_delete_files_dialog(ui),
             "dialog-confirm" if ready => self.dialog_confirm(ui, wire),
-            "menu-pick" if ready => self.menu_pick(ui, wire, value),
+            "menu-pick" if ready => self.menu_pick(ui, wire, target, value),
             "menu-open-focused"=>self.open_focused_menu(ui),
             "picker-cancel" => {
                 let back=self.picker.as_ref().is_some_and(|p|p.kind=="install-library");
@@ -4397,6 +4413,12 @@ impl Controller {
         self.paint(ui);
     }
 
+    fn home_spotlight_matches(&self, ui: &App, key: &str) -> bool {
+        use slint::Model;
+        self.page=="home" && !self.detail.open && !key.is_empty()
+            && ui.get_home_spotlight_action().row_data(0).is_some_and(|visible|visible.as_str()==key)
+    }
+
     fn home_primary(&mut self, ui: &App, wire: &Wire) {
         if self.page != "home" || self.detail.open { return; }
         let Some(featured) = self.home_recent().into_iter().next() else {
@@ -4861,9 +4883,7 @@ impl Controller {
     }
 
     pub fn manage_menu_items(&self) -> Vec<crate::generated::MenuItem> {
-        self.detail_menu_specs().into_iter().map(|item| crate::generated::MenuItem {
-            label: item.label.into(), enabled: item.enabled, danger: item.danger, focus_id: item.focus_id,
-        }).collect()
+        self.detail_menu_specs().iter().map(|item| item.row("detail",&self.detail.id)).collect()
     }
 
     fn open_library_menu(&mut self, ui: &App, id: &str, position: &str) {
@@ -6032,14 +6052,14 @@ impl Controller {
         menu.items=items;
     }
 
-    fn menu_pick(&mut self, ui: &App, wire: &Wire, index: &str) {
+    fn menu_pick(&mut self, ui: &App, wire: &Wire, key: &str, index: &str) {
         let Ok(index) = index.parse::<usize>() else { return };
         if let Some(menu)=self.menu.clone().filter(|menu|menu.social_owner.is_some()) {
             use slint::Model;
             if self.social_menu_owner()!=menu.social_owner {self.menu=None;self.paint(ui);return;}
             let Some(person)=ui.get_social_people().iter().find(|row|row.xuid==menu.game_id) else{self.menu=None;self.paint(ui);return;};
             let peer=&menu.game_id;
-            let Some(item)=menu.items.get(index).filter(|item|item.enabled) else{return;};
+            let Some(item)=menu.items.get(index).filter(|item|item.enabled && item.key("social",peer)==key) else{return;};
             if item.action=="social-refresh-peer" { self.refresh_relationship_menu(ui,wire);return; }
             self.menu=None;
             let ready=&crate::domain::connection::Connection::Ready;
@@ -6067,12 +6087,12 @@ impl Controller {
             }
             self.paint(ui);return;
         }
-        let (game_id, items) = if let Some(menu) = &self.menu {
-            (menu.game_id.clone(), menu.items.clone())
+        let (surface, game_id, items) = if let Some(menu) = &self.menu {
+            ("library", menu.game_id.clone(), menu.items.clone())
         } else if self.manage_menu_open && self.detail.open {
-            (self.detail.id.clone(), self.detail_menu_specs())
+            ("detail", self.detail.id.clone(), self.detail_menu_specs())
         } else { return };
-        let Some(item) = items.get(index).filter(|item| item.enabled) else { return };
+        let Some(item) = items.get(index).filter(|item| item.enabled && item.key(surface,&game_id)==key) else { return };
         self.menu = None;
         self.manage_menu_open = false;
         self.paint(ui);

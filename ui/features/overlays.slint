@@ -15,7 +15,7 @@ export component ContextMenu inherits Rectangle {
     in property <[MenuItem]> items;
     in property <length> menu-width: 215px;
     in property <int> first-focus-id: 0;
-    callback picked(int);
+    callback picked(int, string);
 
     width: menu-width;
     height: 10px + items.length * 38px;
@@ -49,7 +49,7 @@ export component ContextMenu inherits Rectangle {
             r := Ring { id: item.focus-id; radius: 3px; enabled: item.enabled; }
             row-hit := TouchArea {
                 enabled: item.enabled;
-                clicked => { Focus.request(item.focus-id, Kind.MenuItem); root.picked(i); }
+                clicked => { Focus.request(item.focus-id, Kind.MenuItem); root.picked(i, item.key); }
             }
         }
     }

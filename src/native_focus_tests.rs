@@ -382,8 +382,8 @@ fn compiled_scene_routes_actual_select_hit_to_its_original_callback(){
   for id in [7218,7230,7231,7232]{assert!(ctrl.borrow().registry.rect(id).is_none());}
   assert!(ui.get_dialog_folder_label().is_empty());
   ctrl.borrow_mut().intent(&ui,&wire,"native-scene-fixture",&crate::domain::connection::Connection::Ready,"detail-manage","","");frame();
-  let index=ui.get_menu_items().iter().position(|row|row.label=="Review diagnostics").unwrap();
-  ctrl.borrow_mut().intent(&ui,&wire,"native-scene-fixture",&crate::domain::connection::Connection::Ready,"menu-pick","",&index.to_string());frame();assert!(ui.get_dialog_folder_label().is_empty());
+   let (index,item)=ui.get_menu_items().iter().enumerate().find(|(_,row)|row.label=="Review diagnostics").unwrap();
+   ctrl.borrow_mut().intent(&ui,&wire,"native-scene-fixture",&crate::domain::connection::Connection::Ready,"menu-pick",&item.key,&index.to_string());frame();assert!(ui.get_dialog_folder_label().is_empty());
   let report:serde_json::Value=serde_json::from_slice(&request_frames.try_recv().unwrap()[4..]).unwrap();assert_eq!(report["method"],"create-diagnostic-report");
   let id=report["id"].as_str().unwrap();wire.complete_request(id);ctrl.borrow_mut().response(&ui,&wire,id,true,&serde_json::json!({"content":"Inert reviewed diagnostics"}),None);frame();
   assert_eq!(ui.get_dialog_folder_label(),"Show log folder");
@@ -1766,6 +1766,7 @@ fn fast_surface_play_does_not_wait_for_info_but_respects_known_blocks() {
 fn home_recent_primary_plays_only_the_exact_installed_game() {
     use crate::domain::connection::Connection;
     use serde_json::{json, Value};
+    use slint::Model;
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     let clock = Rc::new(Cell::new(Duration::ZERO));
     slint::platform::set_platform(Box::new(ScenePlatform { window, clock })).unwrap();
@@ -1796,7 +1797,7 @@ fn home_recent_primary_plays_only_the_exact_installed_game() {
     assert_eq!(ui.get_home_featured_card().key, "xbox-recent:42");
     assert_eq!(ui.get_spotlight_primary_mode(), "store");
     assert_eq!(ui.get_spotlight_primary(), "Search Store");
-    activate(&mut c, "home-primary", "");
+    activate(&mut c, "home-primary", &ui.get_home_spotlight_action().row_data(0).unwrap());
     assert_eq!(c.page, "store");
     let search = next();
     assert_eq!(search["method"], "catalog-search");
@@ -1807,7 +1808,7 @@ fn home_recent_primary_plays_only_the_exact_installed_game() {
     answer(&mut c, &lookup, &json!({"xboxTitleId":"42","productId":"AAA000000001"}));
     assert_eq!(ui.get_spotlight_primary_mode(), "details");
     assert_eq!(ui.get_home_featured_card().subtitle, "Played on Xbox");
-    activate(&mut c, "home-primary", "");
+    activate(&mut c, "home-primary", &ui.get_home_spotlight_action().row_data(0).unwrap());
     assert!(c.detail.open && c.detail.id.is_empty() && !ui.get_expanded_profile());
     let metadata = next();
     assert_eq!(metadata["method"], "game-details");
@@ -1826,7 +1827,7 @@ fn home_recent_primary_plays_only_the_exact_installed_game() {
     assert_eq!(ui.get_home_featured_card().key, "installed-batman");
     assert_eq!(ui.get_spotlight_primary_mode(), "play");
     assert!(ui.get_spotlight_primary_enabled());
-    activate(&mut c, "home-primary", "");
+    activate(&mut c, "home-primary", &ui.get_home_spotlight_action().row_data(0).unwrap());
     let launch = next();
     assert_eq!(launch["method"], "launch-game");
     assert_eq!(launch["args"], json!(["installed-batman"]));
@@ -2471,6 +2472,150 @@ fn compiled_install_queue_card_spacing_and_clear_finished() {
 }
 
 #[test]
+fn compiled_download_progress_preserves_pressed_settings_and_pause() {
+    use serde_json::json;
+    use slint::{LogicalPosition, Model, platform::{PointerEventButton::Left, WindowEvent}};
+
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock=Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform{window:window.clone(),clock:clock.clone()})).unwrap();
+    let ui=crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(1280,760));ui.show().unwrap();
+    let ctrl=Rc::new(RefCell::new(Controller::new(crate::i18n::Lang::new("en"))));
+    let (wire,frames)=crate::wire::Wire::capturing_for_tests();
+    let rects=Rc::new(RefCell::new(Vec::new()));let out=rects.clone();
+    ui.global::<crate::generated::Focus>().on_publish(move|generation,id,layer,x,y,width,height,enabled|{out.borrow_mut().push(FocusRectDto{generation,id,layer,x,y,width,height,enabled});});
+    let c=ctrl.clone();let channel=wire.clone();let weak=ui.as_weak();
+    ui.on_intent(move|action,target,value|{if let Some(ui)=weak.upgrade(){c.borrow_mut().intent(&ui,&channel,"queue-progress-fixture",&crate::domain::connection::Connection::Ready,&action,&target,&value);}});
+    let mut buffer=vec![Rgb8Pixel::default();1280*760];
+    let mut draw=||{
+        for _ in 0..4{clock.set(clock.get()+Duration::from_millis(25));slint::platform::update_timers_and_animations();window.draw_if_needed(|r|{r.render(&mut buffer,1280);});}
+        let mut c=ctrl.borrow_mut();for rect in rects.borrow_mut().drain(..){c.publish_geometry(rect);}c.flush_geometry();
+    };
+    let position=|id|{let r=ctrl.borrow().registry.rect(id).unwrap_or_else(||panic!("Control {id} not rendered"));LogicalPosition::new((r.left+r.right)/2.,(r.top+r.bottom)/2.)};
+    let press=|position|{ui.window().dispatch_event(WindowEvent::PointerMoved{position});ui.window().dispatch_event(WindowEvent::PointerPressed{position,button:Left});};
+    let release=|position|ui.window().dispatch_event(WindowEvent::PointerReleased{position,button:Left});
+    let mut snapshot=json!({"ownedInstallActive":true,"settings":{"firstRunCompleted":true},"downloads":[
+        {"id":"first","title":"Inert game","productId":"AAA000000001","status":"running","phase":"downloading","progress":10,"downloadedBytes":100_000,"totalBytes":1_000_000,"canPause":true},
+        {"id":"second","title":"Other game","productId":"AAA000000002","status":"running","phase":"downloading","progress":15,"downloadedBytes":150_000,"totalBytes":1_000_000,"canPause":true}
+    ]});
+    {let mut c=ctrl.borrow_mut();c.implemented.push("pause-download".into());c.page="downloads".into();c.apply_snapshot(&ui,&snapshot);}
+    draw();assert!(ui.get_queue_rows().row_data(0).unwrap().pause_enabled);
+    let update=|snapshot:&mut serde_json::Value,progress|{snapshot["downloads"][0]["progress"]=json!(progress);snapshot["downloads"][0]["downloadedBytes"]=json!(progress*10_000);ctrl.borrow_mut().apply_snapshot(&ui,snapshot);};
+    let settings=position(1104);press(settings);
+    for progress in [11,12]{update(&mut snapshot,progress);draw();}release(settings);
+    let settings_worked=ctrl.borrow().page=="settings";
+    ctrl.borrow_mut().intent(&ui,&wire,"queue-progress-fixture",&crate::domain::connection::Connection::Ready,"navigate","downloads","");
+    while frames.try_recv().is_ok(){}
+    update(&mut snapshot,13);draw();
+    let pause=position(5100);press(pause);
+    snapshot["downloads"].as_array_mut().unwrap().swap(0,1);
+    ctrl.borrow_mut().apply_snapshot(&ui,&snapshot);draw();release(pause);
+    assert!(frames.try_recv().is_err(),"A click must not retarget to a different transfer after reordering");
+    snapshot["downloads"].as_array_mut().unwrap().swap(0,1);
+    ctrl.borrow_mut().apply_snapshot(&ui,&snapshot);draw();
+    let pause=position(5100);press(pause);
+    for progress in [14,15]{update(&mut snapshot,progress);draw();}release(pause);
+    let command=frames.try_recv().ok().map(|frame|serde_json::from_slice::<serde_json::Value>(&frame[4..]).unwrap());
+    assert_eq!(ui.get_queue_rows().row_data(0).unwrap().progress,15.);
+    assert!(settings_worked && command.as_ref().is_some_and(|c|c["method"]=="pause-download"&&c["args"]==json!(["first"])),
+        "progress interrupted input: Settings={settings_worked}, Pause={command:?}");
+    assert!(frames.try_recv().is_err());
+    ui.hide().unwrap();
+}
+
+#[test]
+fn compiled_background_repaint_preserves_only_the_pressed_target() {
+    use crate::{controller::{MenuItemSpec,MenuState}, domain::connection::Connection::Ready};
+    use serde_json::json;
+    use slint::{LogicalPosition,Model,platform::{PointerEventButton::Left,WindowEvent}};
+
+    let window=MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock=Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform{window:window.clone(),clock:clock.clone()})).unwrap();
+    let ui=crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(1280,800));ui.show().unwrap();
+    let ctrl=Rc::new(RefCell::new(Controller::new(crate::i18n::Lang::new("en"))));
+    let (wire,frames)=crate::wire::Wire::capturing_for_tests();
+    let rects=Rc::new(RefCell::new(Vec::new()));let out=rects.clone();
+    ui.global::<crate::generated::Focus>().on_publish(move|generation,id,layer,x,y,width,height,enabled|{out.borrow_mut().push(FocusRectDto{generation,id,layer,x,y,width,height,enabled});});
+    let c=ctrl.clone();let channel=wire.clone();let weak=ui.as_weak();
+    ui.on_intent(move|action,target,value|{if let Some(ui)=weak.upgrade(){c.borrow_mut().intent(&ui,&channel,"repaint-fixture",&Ready,&action,&target,&value);}});
+    let intent=|action,target,value|ctrl.borrow_mut().intent(&ui,&wire,"repaint-fixture",&Ready,action,target,value);
+    let mut buffer=vec![Rgb8Pixel::default();1280*800];
+    let mut draw=||{
+        for _ in 0..4{clock.set(clock.get()+Duration::from_millis(25));slint::platform::update_timers_and_animations();window.draw_if_needed(|r|{r.render(&mut buffer,1280);});}
+        let mut c=ctrl.borrow_mut();for rect in rects.borrow_mut().drain(..){c.publish_geometry(rect);}c.flush_geometry();
+    };
+    let press_at=|position|{
+        ui.window().dispatch_event(WindowEvent::PointerMoved{position});
+        ui.window().dispatch_event(WindowEvent::PointerPressed{position,button:Left});position
+    };
+    let press=|id|{
+        let r=ctrl.borrow().registry.rect(id).unwrap_or_else(||panic!("Control {id} not rendered"));
+        press_at(LogicalPosition::new((r.left+r.right)/2.,(r.top+r.bottom)/2.))
+    };
+    let release=|position|ui.window().dispatch_event(WindowEvent::PointerReleased{position,button:Left});
+    let mut state=json!({"settings":{"firstRunCompleted":true},"auth":{"player":"repaint-inert"},"downloads":[
+        {"id":"other-transfer","status":"running","progress":10}],"games":[
+        {"id":"alpha","title":"Fixture Alpha","installState":"ready","path":"/inert/alpha"},
+        {"id":"beta","title":"Fixture Beta","installState":"ready","path":"/inert/beta"}],
+        "gameUpdates":{"alpha":{"available":true,"latestVersion":"2"}}});
+    let tick=|state:&mut serde_json::Value,p|{state["downloads"][0]["progress"]=json!(p);ctrl.borrow_mut().apply_snapshot(&ui,state);};
+    tick(&mut state,10);
+    intent("search-edit","","Fixture");draw();
+    assert_eq!(ui.get_search_results().row_data(0).unwrap().id,"alpha");
+    let hit=press(14100);state["games"].as_array_mut().unwrap().swap(0,1);tick(&mut state,11);draw();release(hit);
+    assert!(!ctrl.borrow().detail.open,"A displaced search result must not open another game");
+    assert_eq!(ui.get_search_results().row_data(0).unwrap().id,"beta");
+    let hit=press(14100);tick(&mut state,12);draw();release(hit);
+    assert_eq!(ctrl.borrow().detail.id,"beta","A repaint must not drop the same search result");
+
+    intent("detail-close","","");
+    {let mut c=ctrl.borrow_mut();c.implemented.extend(["check-game-updates".into(),"xbox-social-inbox".into()]);
+        c.notifications.inbox=Some(crate::domain::json::Json::from_value(&json!([])));}
+    intent("notifications-toggle","","");draw();
+    assert!(ui.get_notifications_open());assert_eq!(ui.get_notices().row_count(),1);
+    let notice=LogicalPosition::new(if ui.get_narrow_sidebar(){170.}else{330.},150.);
+    let hit=press_at(notice);state["gameUpdates"]=json!({"beta":{"available":true,"latestVersion":"3"}});tick(&mut state,13);draw();release(hit);
+    assert!(ui.get_notifications_open());assert!(!ctrl.borrow().detail.open,"A replacement notice must not be opened or read");
+    assert_eq!(ui.get_unread_count(),1);
+    let hit=press_at(notice);tick(&mut state,14);draw();release(hit);
+    assert_eq!(ctrl.borrow().detail.id,"beta");assert!(!ui.get_notifications_open());
+
+    intent("detail-close","","");intent("social-toggle","","");draw();
+    let hit=press(9502);tick(&mut state,15);draw();release(hit);
+    assert_eq!(ui.get_social_tab(),"chats","A progress snapshot must not swallow a tab click");
+
+    intent("social-close","","");intent("navigate","library","");
+    {let mut c=ctrl.borrow_mut();c.implemented.extend(["game-folder".into(),"save-folder".into()]);
+        c.menu=Some(MenuState{game_id:"beta".into(),social_owner:None,x:500.,y:250.,items:vec![MenuItemSpec{action:"browse".into(),label:"Browse game files".into(),enabled:true,danger:false,focus_id:7500}]});c.paint(&ui);}
+    draw();while frames.try_recv().is_ok(){}
+    let old_key=ui.get_menu_items().row_data(0).unwrap().key;
+    let hit=press(7500);
+    {let mut c=ctrl.borrow_mut();let item=&mut c.menu.as_mut().unwrap().items[0];item.action="browse-saves".into();item.label="Browse save files".into();c.paint(&ui);}
+    draw();release(hit);
+    intent("menu-pick",&old_key,"0");
+    assert!(frames.try_recv().is_err(),"A stale menu index or press must never dispatch the new action");
+    assert!(ui.get_menu_open());
+    let hit=press(7500);tick(&mut state,16);draw();release(hit);
+    let raw=frames.try_recv().expect("Same menu item remains clickable through progress updates");
+    let request:serde_json::Value=serde_json::from_slice(&raw[4..]).unwrap();
+    assert_eq!(request["method"],"save-folder");assert_eq!(request["args"],json!(["beta"]));
+    assert!(frames.try_recv().is_err());
+
+    intent("navigate","home","");
+    state["games"][0]["lastPlayedAt"]="2026-12-01T10:00:00Z".into();tick(&mut state,17);draw();
+    assert_eq!(ui.get_home_featured_card().key,"beta");
+    let spotlight=ui.get_home_spotlight_action().row_data(0).unwrap();
+    let hit=press(1021);state["games"][1]["lastPlayedAt"]="2026-12-02T10:00:00Z".into();tick(&mut state,18);draw();release(hit);
+    intent("home-featured-open",&spotlight,"");intent("home-primary",&spotlight,"");
+    assert_eq!(ui.get_home_featured_card().key,"alpha");assert!(!ctrl.borrow().detail.open);
+    let hit=press(1021);tick(&mut state,19);draw();release(hit);
+    assert_eq!(ctrl.borrow().detail.id,"alpha");ui.hide().unwrap();
+}
+
+#[test]
 fn compiled_waiting_install_can_cancel_only_the_selected_queue_entry() {
     use serde_json::{json,Value};
     use slint::{ComponentHandle,LogicalPosition,Model,platform::{PointerEventButton,WindowEvent}};
@@ -3015,8 +3160,8 @@ fn detail_menu_browses_the_selected_games_saves_without_an_activity_refresh_butt
     let menu=ui.get_menu_items();
     assert!(menu.iter().any(|row|row.enabled && row.label=="Browse game files"));
     assert!(!menu.iter().any(|row|row.label=="Refresh play activity"));
-    let row=menu.iter().position(|row|row.enabled && row.label=="Browse save files").unwrap();
-    c.intent(&ui,&wire,"fixture",ready,"menu-pick","",&row.to_string());
+     let (row,item)=menu.iter().enumerate().find(|(_,row)|row.enabled && row.label=="Browse save files").unwrap();
+     c.intent(&ui,&wire,"fixture",ready,"menu-pick",&item.key,&row.to_string());
     let frame:Value=serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
     assert_eq!(frame["method"],"save-folder");assert_eq!(frame["args"],json!(["fixture-game"]));
     assert!(!c.manage_menu_open && !ui.get_detail_activity_loading());

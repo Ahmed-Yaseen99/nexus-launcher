@@ -14,6 +14,20 @@ pub fn sync_model<T: Clone + PartialEq + 'static>(current: ModelRc<T>, rows: Vec
     } else { model(rows) }
 }
 
+/// Preserve pressed controls for data-only changes. Never repurpose a pressed
+/// repeater at an index for a different operation or a different target.
+pub fn sync_control_rows<T: Clone + PartialEq + 'static>(
+    current: ModelRc<T>, rows: Vec<T>, same_control: impl Fn(&T, &T) -> bool,
+) -> ModelRc<T> {
+    if current.row_count() == rows.len() && rows.iter().enumerate().all(|(index, row)| {
+        current.row_data(index).is_some_and(|old|same_control(&old,row))
+    }) {
+        sync_model(current, rows)
+    } else {
+        model(rows)
+    }
+}
+
 pub fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
     ModelRc::new(slint::VecModel::from(rows))
 }
