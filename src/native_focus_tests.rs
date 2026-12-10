@@ -3198,6 +3198,93 @@ fn settings_have_a_scoped_backend_update_and_no_saved_data_import() {
 }
 
 #[test]
+fn controller_defaults_and_game_overrides_are_wired_in_native_settings() {
+    use serde_json::{json, Value};
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use slint::Model;
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(ScenePlatform { window: window.clone(), clock: clock.clone() })).unwrap();
+    let ui = crate::generated::App::new().unwrap();
+    window.set_size(PhysicalSize::new(1440, 1100));
+    ui.show().unwrap();
+    let mut c = Controller::new(crate::i18n::Lang::new("en"));
+    c.page = "settings".into();
+    c.implemented.extend(["update-settings", "update-game", "game-locales"].map(str::to_owned));
+    let hits = Rc::new(RefCell::new(std::collections::HashMap::new()));
+    let render = hits.clone();
+    ui.global::<crate::generated::Focus>().on_publish(move |_, id, _, x, y, w, h, _| {
+        render.borrow_mut().insert(id, (x + w / 2., y + h / 2.));
+    });
+    let emitted = Rc::new(RefCell::new(Vec::new()));
+    let intents = emitted.clone();
+    ui.on_intent(move |action, key, value| intents.borrow_mut().push((action, key, value)));
+    c.apply_snapshot(&ui, &json!({"settings":{"firstRunCompleted":true,"interfaceLanguage":"en","closeToTray":true},
+        "editableSettings":["closeToTray","dualSenseCompatibility","dualShock4Compatibility"],
+        "games":[{"id":"fixture-game","title":"Fixture","installState":"ready", "launchTools":{
+            "dualSenseCompatibility":true,"dualShock4Compatibility":false,"mangoHud":true,"launchOptions":"TEST=1 %command%"}}]}));
+    let (wire, frames) = crate::wire::Wire::capturing_for_tests();
+    let ready = &crate::domain::connection::Connection::Ready;
+    assert_eq!(ui.get_settings_controller_title(), "Controllers");
+    assert!(ui.get_settings_controller_defaults().iter().all(|row| row.enabled && !row.checked));
+    let mut pixels = vec![Rgb8Pixel::default(); 1440 * 1100];
+    for _ in 0..8 {
+        clock.set(clock.get() + Duration::from_millis(40));
+        slint::platform::update_timers_and_animations();
+        window.draw_if_needed(|r| { r.render(&mut pixels, 1440); });
+    }
+    let positions = hits.borrow();
+    assert!(positions[&6110].1 < positions[&6126].1 && positions[&6126].1 < positions[&6127].1 && positions[&6127].1 < positions[&6184].1);
+    let (x, y) = positions[&6127];
+    drop(positions);
+    let position = slint::LogicalPosition::new(x, y);
+    for event in [WindowEvent::PointerMoved { position }, WindowEvent::PointerPressed { position, button: PointerEventButton::Left }, WindowEvent::PointerReleased { position, button: PointerEventButton::Left }] {
+        ui.window().dispatch_event(event);
+    }
+    let (action, key, value) = emitted.borrow_mut().pop().unwrap();
+    assert_eq!((action.as_str(), key.as_str(), value.as_str()), ("settings-controller-default", "dualShock4Compatibility", "true"));
+    c.intent(&ui, &wire, "fixture", ready, &action, &key, &value);
+    let request: Value = serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+    assert_eq!(request["method"], "update-settings");
+    assert_eq!(request["args"], json!([{"dualShock4Compatibility":true}]));
+    assert!(ui.get_settings_controller_defaults().iter().all(|row| !row.enabled && !row.checked));
+    let id = request["id"].as_str().unwrap();
+    wire.complete_request(id);
+    c.response(&ui, &wire, id, true, &json!({"firstRunCompleted":true,"interfaceLanguage":"en","dualShock4Compatibility":true}), None);
+    assert!(ui.get_settings_controller_defaults().row_data(1).unwrap().checked);
+
+    c.open_game_settings(&ui, &wire, "fixture-game");
+    let locales: Value = serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+    assert_eq!(locales["method"], "game-locales");
+    c.paint(&ui);
+    let tools = ui.get_game_settings_launch_tools();
+    assert_eq!(tools.dual_sense.value, "Enabled (this game only)");
+    assert_eq!(tools.dual_shock.value, "Use global default (currently on)");
+    assert_eq!(tools.dual_shock.options.row_count(), 3);
+    assert!(tools.dual_shock.help.contains("054c:09cc"));
+    c.intent(&ui, &wire, "fixture", ready, "game-controller-select", "dualSenseCompatibility", "Use global default (currently off)");
+    assert!(!ui.get_picker_open());
+    ui.set_pad(true);
+    c.intent(&ui, &wire, "fixture", ready, "game-controller-picker", "dualShock4Compatibility", "");
+    assert!(ui.get_picker_open());
+    c.intent(&ui, &wire, "fixture", ready, "picker-cancel", "", "");
+    assert_eq!(ui.get_game_settings_launch_tools().dual_shock.value, "Use global default (currently on)");
+    c.intent(&ui, &wire, "fixture", ready, "game-controller-picker", "dualShock4Compatibility", "");
+    c.intent(&ui, &wire, "fixture", ready, "picker-pick", "disabled", "");
+    assert_eq!(ui.get_game_settings_launch_tools().dual_shock.value, "Disabled (this game only)");
+    assert!(frames.try_recv().is_err(), "Selections edit only the draft until Save");
+    c.intent(&ui, &wire, "fixture", ready, "dialog-confirm", "", "");
+    let request: Value = serde_json::from_slice(&frames.try_recv().unwrap()[4..]).unwrap();
+    assert_eq!(request["method"], "update-game");
+    assert_eq!(request["args"][0], "fixture-game");
+    let tools = &request["args"][1]["launchTools"];
+    assert!(tools.get("dualSenseCompatibility").is_none());
+    assert_eq!(tools["dualShock4Compatibility"], "disabled");
+    assert_eq!(tools["mangoHud"], true);
+    assert_eq!(tools["launchOptions"], "TEST=1 %command%");
+}
+
+#[test]
 fn launcher_polish_queue_updates_immediately_and_steam_switch_keeps_its_scope() {
     use serde_json::{json,Value};
     use slint::Model;

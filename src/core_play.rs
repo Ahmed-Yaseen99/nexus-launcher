@@ -182,7 +182,7 @@ pub(crate) fn shared_readiness(profile: &Path, game: &Value, settings: &Value) -
     }
     preferences_ready(game).map_err(|_| "Review the saved game language and launch options.")?;
     let (_, game_root) = game_path(profile, game).map_err(|_| "The game installation folder could not be verified.")?;
-    crate::game_tools::Options::parse(&game["launchTools"]).map_err(|_| "Review the saved game language and launch options.")?.capture(&game_root, false).map_err(|_| "A selected launch tool is not ready. Review this game’s launch tools.")?;
+    crate::game_tools::Options::parse(&game["launchTools"]).map_err(|_| "Review the saved game language and launch options.")?.capture_with_controller_defaults(&game_root, false, settings).map_err(|_| "A selected launch tool is not ready. Review this game’s launch tools.")?;
     if effective_market(settings["market"].as_str().unwrap_or("neutral")).is_none() {
         return Err("Choose a Store market in Settings.");
     }
@@ -539,8 +539,8 @@ impl Session {
             let overlay = steam
                 .as_ref()
                 .is_some_and(|s| !s.overlay_libraries(&home).is_empty());
-            let mut tools =
-                crate::game_tools::Options::parse(&game["launchTools"])?.capture(&path, overlay)?;
+            let mut tools = crate::game_tools::Options::parse(&game["launchTools"])?
+                .capture_with_controller_defaults(&path, overlay, settings)?;
             battleye_notice = crate::core_battleye::configure(
                 &mut tools, &path, executable, owner,
                 crate::core_battleye::Install {

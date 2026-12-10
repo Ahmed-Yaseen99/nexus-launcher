@@ -23,6 +23,7 @@ use serde_json::{json, Value};
 use crate::domain::json::{Fields, Json};
 use crate::domain::snapshot::{self, AuthVm, BackendVm, SettingsVm};
 use crate::domain::wire::{BACKEND_FOLDER,DOWNLOAD_FOLDER, EXPORT_APPLICATION_SHORTCUT, EXPORT_DESKTOP_SHORTCUT, EXPORT_DETAIL_SHORTCUT, EXPORT_FOLDER_SHORTCUT, EXPORT_STEAM_SHORTCUT, GAME_FOLDER, RUNTIME_FOLDER, SAVE_FOLDER};
+use crate::game_tools::{ControllerMode, DUAL_SENSE, DUAL_SHOCK_4};
 use crate::i18n::Lang;
 use crate::wire::{self, Ready, Wire};
 use crate::generated::App;
@@ -428,8 +429,8 @@ pub struct DialogState {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LaunchToolsDraft {
-    pub dual_sense: bool,
-    pub dual_shock_4: bool,
+    dual_sense: ControllerMode,
+    dual_shock_4: ControllerMode,
     pub mango_hud: bool,
     pub gamescope: bool,
     pub gamescope_args: String,
@@ -439,9 +440,13 @@ pub struct LaunchToolsDraft {
 impl LaunchToolsDraft {
     fn from_game(game: &Json) -> Self {
         let Some(tools) = game.child("launchTools") else { return Self::default() };
+        let mode = |key| {
+            if tools.flag(key) == Some(true) { ControllerMode::Enabled }
+            else { tools.text(key).and_then(ControllerMode::from_key).unwrap_or_default() }
+        };
         Self {
-            dual_sense: tools.flag("dualSenseCompatibility") == Some(true),
-            dual_shock_4: tools.flag("dualShock4Compatibility") == Some(true),
+            dual_sense: mode(DUAL_SENSE),
+            dual_shock_4: mode(DUAL_SHOCK_4),
             mango_hud: tools.flag("mangoHud") == Some(true),
             gamescope: tools.flag("gamescope") == Some(true),
             gamescope_args: tools.string("gamescopeArgs"),
@@ -450,9 +455,12 @@ impl LaunchToolsDraft {
     }
 
     fn patch(&self) -> Value {
-        json!({"dualSenseCompatibility": self.dual_sense, "dualShock4Compatibility": self.dual_shock_4,
-            "mangoHud": self.mango_hud, "gamescope": self.gamescope, "gamescopeArgs": self.gamescope_args,
-            "launchOptions": self.launch_options})
+        let mut patch = json!({"mangoHud": self.mango_hud, "gamescope": self.gamescope,
+            "gamescopeArgs": self.gamescope_args, "launchOptions": self.launch_options});
+        for (key, mode) in [(DUAL_SENSE, self.dual_sense), (DUAL_SHOCK_4, self.dual_shock_4)] {
+            if let Some(value) = mode.saved_value() { patch[key] = value; }
+        }
+        patch
     }
 }
 
@@ -1463,6 +1471,13 @@ impl Controller {
     }
     pub(crate) fn interface_saving(&self) -> bool {
         self.pending_labels.values().any(|label| label == "save-interface")
+    }
+    pub(crate) fn controller_default(&self, key: &str) -> bool {
+        self.snapshot.child("settings").and_then(|settings| settings.flag(key)) == Some(true)
+    }
+    pub(crate) fn controller_default_editable(&self, key: &str) -> bool {
+        matches!(key, DUAL_SENSE | DUAL_SHOCK_4) && self.supports_setting(key)
+            && !self.pending.values().any(|method| method == "update-settings")
     }
     pub fn can_edit_diagnostics(&self) -> bool {
         self.supports_setting("verboseLogs")
@@ -2804,6 +2819,8 @@ impl Controller {
                             self.settings.verbose_logs = value;
                             self.toast(ui, "success", &self.lang.t("ui.logging_settings_saved_5a9dd67"));
                         }
+                    } else if label == "save-controller-default" {
+                        self.toast(ui, "success", &self.lang.t("ui.settings_saved_ae493e2"));
                     }
                     self.apply_language();
                     if label == "save-interface" {
@@ -3583,6 +3600,13 @@ impl Controller {
                     }
                 }
             }
+            "settings-controller-default" if ready && self.page == "settings" && self.dialog.is_none()
+                && self.picker.is_none() && matches!(value, "true" | "false") && self.controller_default_editable(target) => {
+                if let Err(reason) = self.send(ui, wire, "update-settings", vec![json!({(target): value == "true"})], "save-controller-default") {
+                    self.toast(ui, "error", &self.lang.text(&reason));
+                }
+                self.paint(ui);
+            }
 
             "dialog-cancel" if self.dialog.as_ref().is_some_and(|dialog|dialog.kind=="vc-running") => self.cancel_vc(ui,wire),
             "dialog-cancel" if self.dialog.as_ref().is_some_and(|d|d.kind=="save-import-preview") => {
@@ -3595,6 +3619,19 @@ impl Controller {
             "dialog-cancel" => self.cancel_dialog(ui),
             "game-runtime-picker" => self.open_game_runtime_picker(ui),
             "game-locale-picker" => self.open_game_locale_picker(ui),
+            "game-controller-picker" if self.picker.is_none() => {
+                let options = self.game_controller_options(target);
+                if !options.is_empty() {
+                    self.picker = Some(PickerState { kind: target.into(), title: self.controller_label(target), options });
+                    self.paint(ui);
+                }
+            }
+            "game-controller-select" if self.picker.is_none() => {
+                if let Some((key, _, _)) = self.game_controller_options(target).into_iter().find(|(_, label, _)| label == value) {
+                    self.select_game_controller_mode(target, &key);
+                    self.paint(ui);
+                }
+            }
             "game-locale-select"|"game-runtime-select"=>self.select_game_setting_label(ui,if action=="game-locale-select"{"game-locale"}else{"game-runtime"},target),
             "game-settings-edit" => {
                 if target=="cloud-saves-disabled" && value=="true" && !self.game_settings.as_ref().is_some_and(|draft|self.game_cloud_disable_supported(&draft.runtime)) {return;}
@@ -3602,8 +3639,6 @@ impl Controller {
                     match target {
                         "title" => draft.title = value.to_owned(),
                         "cloud-saves-disabled" if matches!(value,"true"|"false")=>draft.cloud_saves_disabled=value=="true",
-                        "dual-sense" => draft.launch_tools.dual_sense = value == "true",
-                        "dual-shock-4" => draft.launch_tools.dual_shock_4 = value == "true",
                         "mango-hud" => draft.launch_tools.mango_hud = value == "true",
                         "gamescope" => draft.launch_tools.gamescope = value == "true",
                         "gamescope-args" => draft.launch_tools.gamescope_args = value.to_owned(),
@@ -6850,6 +6885,9 @@ impl Controller {
                     }
                 }
             }
+            DUAL_SENSE | DUAL_SHOCK_4 if picker.options.iter().any(|(option, _, _)| option == key) => {
+                self.select_game_controller_mode(&picker.kind, key);
+            }
             "guide-side" if picker.options.iter().any(|(choice, _, _)| choice == key) => {
                 self.set_guide_side(ui, key);
             }
@@ -6865,6 +6903,41 @@ impl Controller {
 
     pub(crate) fn game_locale_options(&self)->Vec<(String,String,bool)>{
         self.game_settings.as_ref().map(|draft|snapshot::game_locale_choices(&draft.package_locales,&draft.locale,&self.lang)).unwrap_or_default()
+    }
+    pub(crate) fn controller_label(&self, key: &str) -> String {
+        match key {
+            DUAL_SENSE => self.lang.text_cs("DualSense compatibility mode", "Režim kompatibility DualSense"),
+            DUAL_SHOCK_4 => self.lang.text_cs("DualShock 4 compatibility mode", "Režim kompatibility DualShock 4"),
+            _ => String::new(),
+        }
+    }
+    pub(crate) fn game_controller_options(&self, key: &str) -> Vec<(String, String, bool)> {
+        let Some(draft) = self.game_settings.as_ref() else { return Vec::new() };
+        let selection = match key {
+            DUAL_SENSE => draft.launch_tools.dual_sense,
+            DUAL_SHOCK_4 => draft.launch_tools.dual_shock_4,
+            _ => return Vec::new(),
+        };
+        let t = &self.lang;
+        ControllerMode::ALL.into_iter().map(|mode| {
+            let label = match mode {
+                ControllerMode::Inherit if self.controller_default(key) => t.text_cs("Use global default (currently on)", "Převzít globální nastavení (zapnuto)"),
+                ControllerMode::Inherit => t.text_cs("Use global default (currently off)", "Převzít globální nastavení (vypnuto)"),
+                ControllerMode::Enabled => t.text_cs("Enabled (this game only)", "Zapnuto (jen pro tuto hru)"),
+                ControllerMode::Disabled => t.text_cs("Disabled (this game only)", "Vypnuto (jen pro tuto hru)"),
+            };
+            (mode.key().into(), label, mode == selection)
+        }).collect()
+    }
+    fn select_game_controller_mode(&mut self, kind: &str, key: &str) {
+        let Some(mode) = ControllerMode::from_key(key) else { return };
+        let Some(draft) = self.game_settings.as_mut().filter(|draft| draft.save_request.is_none()) else { return };
+        match kind {
+            DUAL_SENSE => draft.launch_tools.dual_sense = mode,
+            DUAL_SHOCK_4 => draft.launch_tools.dual_shock_4 = mode,
+            _ => return,
+        }
+        if let Some(dialog) = self.dialog.as_mut() { dialog.detail.clear(); }
     }
     pub(crate) fn game_runtime_uses_import_origin(&self)->bool {
         let Some(settings)=self.snapshot.child("settings")else{return false;};

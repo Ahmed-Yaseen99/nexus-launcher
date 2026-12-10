@@ -76,8 +76,62 @@ fn managed(value: &str) -> bool {
             || value.starts_with("XODUS_")
             || value.starts_with("STEAM_COMPAT_")
             || value.starts_with("NEXUS_RUST_")
-            || value.starts_with("NEXUS_GAME_"))
+             || value.starts_with("NEXUS_GAME_"))
 }
+
+pub(crate) const DUAL_SENSE: &str = "dualSenseCompatibility";
+pub(crate) const DUAL_SHOCK_4: &str = "dualShock4Compatibility";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ControllerMode {
+    #[default]
+    Inherit,
+    Enabled,
+    Disabled,
+}
+
+impl ControllerMode {
+    pub(crate) const ALL: [Self; 3] = [Self::Inherit, Self::Enabled, Self::Disabled];
+
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.key() == key)
+    }
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Inherit => "default",
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
+        }
+    }
+
+    pub(crate) fn from_saved(value: Option<&Value>) -> io::Result<Self> {
+        match value {
+            None | Some(Value::Bool(false)) => Ok(Self::Inherit),
+            Some(Value::Bool(true)) => Ok(Self::Enabled),
+            Some(Value::String(key)) => Self::from_key(key)
+                .ok_or_else(|| invalid("Invalid controller compatibility setting.")),
+            _ => Err(invalid("Invalid controller compatibility setting.")),
+        }
+    }
+
+    pub(crate) fn saved_value(self) -> Option<Value> {
+        match self {
+            Self::Inherit => None,
+            Self::Enabled => Some(Value::Bool(true)),
+            Self::Disabled => Some(Value::String(self.key().into())),
+        }
+    }
+
+    fn enabled(self, global: bool) -> bool {
+        match self {
+            Self::Inherit => global,
+            Self::Enabled => true,
+            Self::Disabled => false,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Options {
     environment: BTreeMap<String, String>,
@@ -86,8 +140,8 @@ pub(crate) struct Options {
     gamescope_args: Vec<String>,
     gamescope: bool,
     mango: bool,
-    dual_sense: bool,
-    dual_shock: bool,
+    dual_sense: ControllerMode,
+    dual_shock: ControllerMode,
 }
 impl Options {
     pub fn parse(value: &Value) -> io::Result<Self> {
@@ -101,8 +155,8 @@ impl Options {
                     && o.keys().all(|k| {
                         matches!(
                             k.as_str(),
-                            "dualSenseCompatibility"
-                                | "dualShock4Compatibility"
+                            DUAL_SENSE
+                                | DUAL_SHOCK_4
                                 | "mangoHud"
                                 | "gamescope"
                                 | "gamescopeArgs"
@@ -174,8 +228,8 @@ impl Options {
             gamescope_args,
             gamescope: boolean("gamescope")?,
             mango: boolean("mangoHud")?,
-            dual_sense: boolean("dualSenseCompatibility")?,
-            dual_shock: boolean("dualShock4Compatibility")?,
+            dual_sense: ControllerMode::from_saved(object.get(DUAL_SENSE))?,
+            dual_shock: ControllerMode::from_saved(object.get(DUAL_SHOCK_4))?,
         })
     }
     pub fn nondefault(&self) -> bool {
@@ -184,10 +238,17 @@ impl Options {
             || !self.game_args.is_empty()
             || self.gamescope
             || self.mango
-            || self.dual_sense
-            || self.dual_shock
+            || self.dual_sense.enabled(false)
+            || self.dual_shock.enabled(false)
     }
-    pub fn capture(mut self, cwd: &Path, overlay: bool) -> io::Result<Captured> {
+    #[cfg(test)]
+    pub fn capture(self, cwd: &Path, overlay: bool) -> io::Result<Captured> {
+        self.capture_with_controller_defaults(cwd, overlay, &Value::Null)
+    }
+
+    pub(crate) fn capture_with_controller_defaults(mut self, cwd: &Path, overlay: bool, settings: &Value) -> io::Result<Captured> {
+        let dual_sense = self.dual_sense.enabled(settings[DUAL_SENSE].as_bool() == Some(true));
+        let dual_shock = self.dual_shock.enabled(settings[DUAL_SHOCK_4].as_bool() == Some(true));
         let path = std::env::var("NEXUS_GAME_PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
         let explicit_preload = self.environment.contains_key("LD_PRELOAD");
         if !explicit_preload {
@@ -203,7 +264,7 @@ impl Options {
                     .insert("PROTON_DISABLE_HIDRAW".into(), value);
             }
         }
-        if self.dual_sense || self.dual_shock {
+        if dual_sense || dual_shock {
             let disabled = self
                 .environment
                 .get("PROTON_DISABLE_HIDRAW")
@@ -224,10 +285,10 @@ impl Options {
                         .collect::<Vec<_>>()
                 };
                 for device in [
-                    self.dual_sense.then_some("0x054c/0x0ce6"),
-                    self.dual_shock.then_some("0x054c/0x05c4"),
-                    self.dual_shock.then_some("0x054c/0x09cc"),
-                    self.dual_shock.then_some("0x054c/0x0ba0"),
+                    dual_sense.then_some("0x054c/0x0ce6"),
+                    dual_shock.then_some("0x054c/0x05c4"),
+                    dual_shock.then_some("0x054c/0x09cc"),
+                    dual_shock.then_some("0x054c/0x0ba0"),
                 ]
                 .into_iter()
                 .flatten()
@@ -478,6 +539,32 @@ mod tests {
         let result = command.output().unwrap();
         assert!(result.status.success());
         assert!(result.stdout.is_empty());
+    }
+    #[test]
+    fn controller_defaults_and_game_overrides_reach_only_the_captured_game_command() {
+        let cwd = std::env::current_dir().unwrap();
+        let cases = [
+            (Value::Null, json!({}), ""),
+            (json!({"dualSenseCompatibility":false}), json!({"dualSenseCompatibility":true}), "0x054c/0x0ce6"),
+            (json!({"dualShock4Compatibility":"default"}), json!({"dualShock4Compatibility":true}), "0x054c/0x05c4,0x054c/0x09cc,0x054c/0x0ba0"),
+            (json!({"dualSenseCompatibility":true,"dualShock4Compatibility":"disabled"}), json!({"dualSenseCompatibility":false,"dualShock4Compatibility":true}), "0x054c/0x0ce6"),
+            (json!({"dualSenseCompatibility":"disabled","dualShock4Compatibility":"enabled"}), json!({"dualSenseCompatibility":true}), "0x054c/0x05c4,0x054c/0x09cc,0x054c/0x0ba0"),
+            (json!({"dualSenseCompatibility":"disabled","dualShock4Compatibility":"disabled"}), json!({"dualSenseCompatibility":true,"dualShock4Compatibility":true}), ""),
+            (Value::Null, json!({"dualSenseCompatibility":"true"}), ""),
+            (json!({"launchOptions":"PROTON_DISABLE_HIDRAW=0x054C/0x09CC,0x1234/0x5678 %command%"}), json!({"dualSenseCompatibility":true,"dualShock4Compatibility":true}), "0x054C/0x09CC,0x1234/0x5678,0x054c/0x0ce6,0x054c/0x05c4,0x054c/0x0ba0"),
+            (json!({"launchOptions":"PROTON_DISABLE_HIDRAW=1 %command%"}), json!({"dualShock4Compatibility":true}), "1"),
+            (json!({"dualShock4Compatibility":"disabled","launchOptions":"PROTON_DISABLE_HIDRAW=0x1234/0x5678 %command%"}), json!({"dualShock4Compatibility":true}), "0x1234/0x5678"),
+        ];
+        for (tools, settings, expected) in cases {
+            let captured = Options::parse(&tools).unwrap().capture_with_controller_defaults(&cwd, false, &settings).unwrap();
+            let captured = Captured::from_value(&captured.value()).unwrap();
+            let mut command = captured.command(Path::new("/bin/sh"), vec!["-c".into(), "printf %s \"${PROTON_DISABLE_HIDRAW-}\"".into()], &[]);
+            command.env_clear();
+            captured.apply_environment(&mut command);
+            let output = command.output().unwrap();
+            assert!(output.status.success());
+            assert_eq!(output.stdout, expected.as_bytes(), "{tools} with {settings}");
+        }
     }
     #[test]
     fn literal_pipeline_preserves_game_argv_and_rejects_managed_identity() {

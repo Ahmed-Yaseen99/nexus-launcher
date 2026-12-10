@@ -368,6 +368,8 @@ fn snapshot_view(profile: &Path, include_hidden: bool) -> io::Result<Value> {
             (crate::core_settings::AUTO_STEAM):settings[crate::core_settings::AUTO_STEAM].as_bool().unwrap_or(false),
             "parallelDownloads":crate::core_settings::parallel_downloads(settings),
             (crate::core_settings::AUTO_GAME_UPDATES):crate::core_settings::auto_game_updates(settings),
+             (crate::game_tools::DUAL_SENSE):settings[crate::game_tools::DUAL_SENSE].as_bool().unwrap_or(false),
+             (crate::game_tools::DUAL_SHOCK_4):settings[crate::game_tools::DUAL_SHOCK_4].as_bool().unwrap_or(false),
              "verboseLogs":settings["verboseLogs"].as_bool().unwrap_or(false),
              "shaderCacheLimitGiB":crate::shader_cache::configured(directory.as_ref(),owner,settings).gib(),
             "multiAccountEnabled":settings[crate::core_saved_accounts::KEY].as_bool().unwrap_or(false),

@@ -68,6 +68,10 @@ export component SettingsPage inherits Rectangle {
     in property <string> auto-update-label;
     in property <string> auto-update-help;
     callback auto-update-toggled(bool);
+    in property <string> controller-title;
+    in property <string> controller-help;
+    in property <[ToggleRow]> controller-defaults;
+    callback controller-toggled(string, bool);
     in property <string> account-title;
     in property <string> account-status;
     in property <string> account-status-tone;
@@ -459,8 +463,20 @@ export component SettingsPage inherits Rectangle {
                     toggled(value) => { root.tray-toggled(value); }
                 }
                 Rectangle { x: 24px; y: tray-switch.y + tray-switch.height + 8px; width: parent.width - 48px; height: 1px; background: Tokens.line; }
+                controller-options := VerticalLayout {
+                    x: 24px; y: tray-switch.y + tray-switch.height + 24px; width: parent.width - 48px;
+                    height: self.preferred-height; spacing: 8px;
+                    Text { text: root.controller-title; color: Tokens.text; font-size: 14px; font-weight: 650; }
+                    Text { text: root.controller-help; color: Tokens.muted; font-size: 12px; wrap: word-wrap; }
+                    for row in root.controller-defaults: CheckField {
+                        label: row.label; description: row.detail; checked: row.checked;
+                        enabled: row.enabled && !root.busy; as-switch: row.as-switch; focus-id: row.focus-id;
+                        toggled(value) => { root.controller-toggled(row.key, value); }
+                    }
+                }
+                Rectangle { x: 24px; y: controller-options.y + controller-options.height + 8px; width: parent.width - 48px; height: 1px; background: Tokens.line; }
                 overlay-switch := CheckField {
-                    x: 24px; y: tray-switch.y + tray-switch.height + 17px; width: parent.width - 48px;
+                    x: 24px; y: controller-options.y + controller-options.height + 17px; width: parent.width - 48px;
                     label: root.guide-title;
                     checked: root.guide-on; enabled: root.guide-switch-enabled; as-switch: true;
                     focus-id: 6184; toggled(_) => { root.guide-switch-clicked(); }

@@ -13,9 +13,9 @@ import { LibraryPage } from "features/library.slint";
 import { StorePage } from "features/store.slint";
 import { ContextMenu, DialogShell, SelectPicker, Tooltip } from "features/overlays.slint";
 import { QueuePage } from "features/queue.slint";
-import { GameSettingsDialog, LaunchToolFields } from "features/game-settings.slint";
+import { GameSettingsDialog, LaunchToolFields, ControllerModeFieldData } from "features/game-settings.slint";
 import { SettingsPage } from "features/settings.slint";
-import { QueuePreviewRow, DownloadRow, GameUpdateRow, FactRow, GalleryThumb, AchievementRow, RuntimeFamilyRow, LibraryLocationRow } from "models.slint";
+import { QueuePreviewRow, DownloadRow, GameUpdateRow, FactRow, GalleryThumb, AchievementRow, RuntimeFamilyRow, LibraryLocationRow, ToggleRow } from "models.slint";
 import { GameDetailPage, GalleryLightbox, AchievementsDialog } from "features/detail.slint";
 import { FirstRunWizard } from "features/wizard.slint";
 import { ContentDialog } from "features/content.slint";
@@ -28,7 +28,7 @@ import { MenuItem as MenuItemRow, MenuEntry, CatalogCard } from "models.slint";
 import { NavRow, RecentRow, Notice, GameCard } from "models.slint";
 
 export { Tokens }
-export { Focus, LaunchToolFields }
+export { Focus, LaunchToolFields, ControllerModeFieldData }
 
 // Static icon textures available to every page (compiled, not filesystem
 // loaded at runtime).
@@ -271,6 +271,9 @@ export component App inherits Window {
     in property <bool> settings-auto-update-enabled;
     in property <string> settings-auto-update-label;
     in property <string> settings-auto-update-help;
+    in property <string> settings-controller-title;
+    in property <string> settings-controller-help;
+    in property <[ToggleRow]> settings-controller-defaults;
     in property <string> settings-account-title;
     in property <string> settings-account-login-label;
     in property <string> settings-account-logout-label;
@@ -1283,6 +1286,9 @@ export component App inherits Window {
                      auto-update-on: root.settings-auto-update-on; auto-update-enabled: root.settings-auto-update-enabled;
                      auto-update-label: root.settings-auto-update-label; auto-update-help: root.settings-auto-update-help;
                      auto-update-toggled(value) => { root.intent("settings-auto-update", "", value ? "true" : "false"); }
+                    controller-title: root.settings-controller-title; controller-help: root.settings-controller-help;
+                    controller-defaults: root.settings-controller-defaults;
+                    controller-toggled(key, value) => { root.intent("settings-controller-default", key, value ? "true" : "false"); }
                     account-title: root.settings-account-title;
                     account-status: root.settings-account-status;
                     account-status-tone: root.settings-account-status-tone;
@@ -2007,6 +2013,8 @@ export component App inherits Window {
             runtime-label: root.game-settings-runtime-label;
             runtime-scanning: root.game-settings-runtime-scanning;
             runtime-opened => { root.intent("game-runtime-picker", "", ""); }
+            controller-opened(key) => { root.intent("game-controller-picker", key, ""); }
+            controller-selected(key, value) => { root.intent("game-controller-select", key, value); }
             runtime-hint: root.game-settings-runtime-hint;
             cloud-saves-label: root.game-settings-cloud-saves-label;
             cloud-saves-detail: root.game-settings-cloud-saves-detail;

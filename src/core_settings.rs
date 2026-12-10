@@ -1,6 +1,7 @@
 //! The currently supported ordinary preferences, committed atomically.
 //! Unknown settings are refused, never acknowledged without implementation.
 use crate::core::{beneath, invalid, profile_directory, read_state};
+use crate::game_tools::{DUAL_SENSE, DUAL_SHOCK_4};
 use serde_json::Value;
 use std::{
     fs,
@@ -14,7 +15,7 @@ pub(crate) const AUTO_STEAM: &str = "autoAddGamesToSteam";
 /// Opt-in automatic installed-game updates. Default false: without an explicit
 /// opt-in nothing is queued and automatic checks stay read-only.
 pub(crate) const AUTO_GAME_UPDATES: &str = "autoUpdateGames";
-pub(crate) const KEYS: &[&str] = &["interfaceLanguage", ui::SCALE, "closeToTray", "runtimeRoot", "parallelDownloads", "verboseLogs", AUTO_STEAM, AUTO_GAME_UPDATES, crate::shader_cache::KEY, crate::core_download_limit::KEY];
+pub(crate) const KEYS: &[&str] = &["interfaceLanguage", ui::SCALE, "closeToTray", "runtimeRoot", "parallelDownloads", "verboseLogs", AUTO_STEAM, AUTO_GAME_UPDATES, DUAL_SENSE, DUAL_SHOCK_4, crate::shader_cache::KEY, crate::core_download_limit::KEY];
 
 /// Only an explicit stored `true` opts in. A missing, null or malformed value
 /// means false, so an unreadable preference can never start a download.
@@ -42,6 +43,9 @@ pub(crate) fn update(profile: &Path, patch: &Value) -> io::Result<()> {
     for (key, value) in fields {
         match key.as_str() {
             "verboseLogs" | AUTO_STEAM | AUTO_GAME_UPDATES if value.is_boolean() => (),
+            DUAL_SENSE | DUAL_SHOCK_4 => {
+                if !value.is_boolean() { return Err(invalid("Invalid controller compatibility setting.")); }
+            }
             "parallelDownloads" => {
                 if !value.as_i64().is_some_and(valid_parallel_downloads) {
                     return Err(invalid("Choose a whole number from 1 to 16 for parallel streams"));
@@ -126,4 +130,35 @@ fn persist(directory:&fs::File,state:&Value)->io::Result<()> {
         .persist(beneath(directory).join("launcher-state.json"))
         .map_err(|error| error.error)?;
     directory.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn controller_defaults_persist_as_independent_booleans() {
+        let fixture = tempfile::Builder::new().prefix("controller-defaults-")
+            .tempdir_in(crate::core::profiles_root()).unwrap();
+        let profile = fixture.path().join("service");
+        fs::DirBuilder::new().mode(0o700).create(&profile).unwrap();
+        let initial = crate::core::snapshot(&profile).unwrap();
+        for key in [DUAL_SENSE, DUAL_SHOCK_4] {
+            assert!(KEYS.contains(&key));
+            assert_eq!(initial["settings"][key], false);
+        }
+        update(&profile, &json!({(DUAL_SENSE):true})).unwrap();
+        update(&profile, &json!({(DUAL_SHOCK_4):true})).unwrap();
+        let state_path = profile.join("launcher-state.json");
+        let saved = fs::read(&state_path).unwrap();
+        assert!(update(&profile, &json!({(DUAL_SENSE):false,(DUAL_SHOCK_4):"true"})).is_err());
+        assert_eq!(fs::read(&state_path).unwrap(), saved);
+        update(&profile, &json!({(DUAL_SENSE):false})).unwrap();
+        let reopened = crate::core::snapshot(&profile).unwrap();
+        assert_eq!(reopened["settings"][DUAL_SENSE], false);
+        assert_eq!(reopened["settings"][DUAL_SHOCK_4], true);
+        assert_eq!(reopened["games"], initial["games"]);
+    }
 }

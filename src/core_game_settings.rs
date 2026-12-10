@@ -2,6 +2,7 @@
 //! directories, old launcher settings, runtime pointers, prefixes or saves.
 use crate::core::{directory, invalid, profile_directory, read_state};
 use crate::core_install::DownloadPlay;
+use crate::game_tools::{ControllerMode, DUAL_SENSE, DUAL_SHOCK_4};
 use serde_json::{json, Value};
 use std::{
     fs::{self, File}, io,
@@ -69,12 +70,12 @@ fn normalize(patch: &Value) -> io::Result<Value> {
                 let mut normalized = json!({});
                 for (key, value) in tools {
                     match key.as_str() {
-                        "dualSenseCompatibility"
-                        | "dualShock4Compatibility"
-                        | "mangoHud"
-                        | "gamescope"
-                            if value.is_boolean() =>
-                        {
+                        DUAL_SENSE | DUAL_SHOCK_4 => {
+                            if let Some(saved) = ControllerMode::from_saved(Some(value))?.saved_value() {
+                                normalized[key] = saved;
+                            }
+                        }
+                        "mangoHud" | "gamescope" if value.is_boolean() => {
                             normalized[key] = value.clone();
                         }
                         "gamescopeArgs" | "launchOptions" => {
@@ -432,6 +433,22 @@ mod tests {
         assert_eq!(game["path"], "/original/game");
         assert_eq!(game["runtime"], "nexus-cachyos");
         assert_eq!(game["runtimePrefixIdentity"]["layout"], "game");
+    }
+    #[test]
+    fn controller_overrides_normalize_legacy_values_and_preserve_explicit_opt_out() {
+        let patch = |tools: Value| normalize(&json!({"launchTools":tools}));
+        assert_eq!(patch(json!({"dualSenseCompatibility":false,"dualShock4Compatibility":"default","gamescope":false})).unwrap(),
+            json!({"launchTools":{"gamescope":false}}));
+        assert_eq!(patch(json!({"dualSenseCompatibility":true,"dualShock4Compatibility":"disabled","mangoHud":true})).unwrap(),
+            json!({"launchTools":{"dualSenseCompatibility":true,"dualShock4Compatibility":"disabled","mangoHud":true}}));
+        assert_eq!(patch(json!({"dualShock4Compatibility":"enabled"})).unwrap(),
+            json!({"launchTools":{"dualShock4Compatibility":true}}));
+        for invalid in [Value::Null, json!(1), json!("false"), json!("unknown")] {
+            for key in [DUAL_SENSE, DUAL_SHOCK_4] {
+                assert!(patch(json!({(key):invalid})).is_err());
+                assert!(crate::game_tools::Options::parse(&json!({(key):invalid})).is_err());
+            }
+        }
     }
     #[test]
     fn cloud_saves_are_enabled_by_default_and_only_an_explicit_preference_is_stored() {

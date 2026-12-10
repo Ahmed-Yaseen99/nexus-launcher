@@ -3,25 +3,54 @@ import { ScrollView } from "std-widgets.slint";
 import { Tokens } from "../tokens.slint";
 import { Focus, DesktopSelect, PrimaryButton, SecondaryButton, TextField, TextArea, CheckField, SelectControl } from "../primitives.slint";
 
+export struct ControllerModeFieldData {
+    key: string,
+    label: string,
+    help: string,
+    options: [string],
+    value: string,
+    focus-id: int,
+}
+
 export struct LaunchToolFields {
     general-tab: string,
     tools-tab: string,
     save-only: string,
-    dual-sense-help: string,
-    dual-shock-help: string,
-    dual-sense-label: string,
-    dual-shock-label: string,
     mango-hud-label: string,
     gamescope-label: string,
     gamescope-args-label: string,
     launch-options-label: string,
     launch-options-help: string,
-    dual-sense: bool,
-    dual-shock: bool,
+    dual-sense: ControllerModeFieldData,
+    dual-shock: ControllerModeFieldData,
     mango-hud: bool,
     gamescope: bool,
     gamescope-args: string,
     launch-options: string,
+}
+
+component ControllerModeField inherits VerticalLayout {
+    in property <ControllerModeFieldData> field;
+    in property <bool> pad;
+    in property <bool> enabled;
+    in property <bool> restore-keyboard-focus;
+    callback opened;
+    callback selected(string);
+    spacing: 6px;
+    Text { text: root.field.label; color: #cbd0d6; font-size: 13px; wrap: word-wrap; }
+    if !root.pad: DesktopSelect {
+        surface-background: Tokens.dialog-background;
+        height: 44px; model: root.field.options; current-value: root.field.value;
+        enabled: root.enabled;
+        selected(value) => { root.selected(value); }
+    }
+    if root.pad: SelectControl {
+        label: root.field.label; value: root.field.value; control-width: parent.width;
+        enabled: root.enabled; focus-id: root.field.focus-id; keyboard-navigation: true;
+        restore-keyboard-focus: root.restore-keyboard-focus;
+        opened => { root.opened(); }
+    }
+    Text { text: root.field.help; color: Tokens.muted; font-size: 12px; wrap: word-wrap; }
 }
 
 export component GameSettingsDialog inherits Rectangle {
@@ -59,6 +88,8 @@ export component GameSettingsDialog inherits Rectangle {
     callback saved;
     callback runtime-opened;
     callback locale-opened;
+    callback controller-opened(string);
+    callback controller-selected(string, string);
     callback edited(string, string);
 
     background: #000000b3;
@@ -121,8 +152,12 @@ export component GameSettingsDialog inherits Rectangle {
                     }
                     tools-body := VerticalLayout {
                         x: 16px; y: 24px; width: parent.width - 32px; height: self.preferred-height; spacing: 14px;
-                        CheckField { label: root.tools.dual-sense-label; description: root.tools.dual-sense-help; checked: root.tools.dual-sense; enabled: !root.busy; focus-id: 5310; toggled(value) => { root.edited("dual-sense", value ? "true" : "false"); } }
-                        CheckField { label: root.tools.dual-shock-label; description: root.tools.dual-shock-help; checked: root.tools.dual-shock; enabled: !root.busy; focus-id: 5311; toggled(value) => { root.edited("dual-shock-4", value ? "true" : "false"); } }
+                        for entry in [root.tools.dual-sense, root.tools.dual-shock]: ControllerModeField {
+                            field: entry; pad: root.pad; enabled: !root.busy;
+                            restore-keyboard-focus: !root.picker-visible && root.last-picker-opener == entry.focus-id;
+                            opened => { root.last-picker-opener = entry.focus-id; root.controller-opened(entry.key); }
+                            selected(value) => { root.controller-selected(entry.key, value); }
+                        }
                         CheckField { label: root.tools.mango-hud-label; checked: root.tools.mango-hud; enabled: !root.busy; focus-id: 5312; toggled(value) => { root.edited("mango-hud", value ? "true" : "false"); } }
                         CheckField { label: root.tools.gamescope-label; checked: root.tools.gamescope; enabled: !root.busy; focus-id: 5313; toggled(value) => { root.edited("gamescope", value ? "true" : "false"); } }
                         if root.tools.gamescope: VerticalLayout {

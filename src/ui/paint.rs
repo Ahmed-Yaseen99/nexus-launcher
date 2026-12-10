@@ -5,6 +5,7 @@
 use crate::controller::{Controller, package_bytes};
 use crate::domain::json::{Fields, Json};
 use crate::domain::snapshot::{self, AuthVm, BackendVm, GameVm, SettingsVm};
+use crate::game_tools::{DUAL_SENSE, DUAL_SHOCK_4};
 use crate::generated::{App, GameCard, NavRow, RecentRow, Icons, QueuePreviewRow};
 use slint::ComponentHandle;
 use crate::ui::models::{model,sync_model};
@@ -1756,6 +1757,14 @@ fn paint_settings(ctrl: &mut Controller, ui: &App) {
     ui.set_settings_auto_update_help(t.text_cs("Downloads available updates when Nexus is idle and no game is running.", "Stahuje dostupné aktualizace, když je Nexus nečinný a neběží žádná hra.").into());
     ui.set_settings_auto_update_on(snapshot.child("settings").and_then(|s|s.flag(auto_update))==Some(true));
     ui.set_settings_auto_update_enabled(ctrl.supports_setting(auto_update)&&ctrl.implemented("update-installed-game"));
+    ui.set_settings_controller_title(t.text_cs("Controllers", "Ovladače").into());
+    ui.set_settings_controller_help(t.text_cs("Defaults for all games. Override them in each game's launch tools.",
+        "Výchozí nastavení pro všechny hry. Výjimky lze nastavit v možnostech spuštění jednotlivých her.").into());
+    let controller_rows = [(DUAL_SENSE, 6126), (DUAL_SHOCK_4, 6127)].into_iter().map(|(key, focus_id)| crate::generated::ToggleRow {
+        key: key.into(), label: ctrl.controller_label(key).into(), detail: controller_help(&t, key).into(),
+        checked: ctrl.controller_default(key), enabled: ctrl.controller_default_editable(key), as_switch: true, focus_id,
+    }).collect();
+    ui.set_settings_controller_defaults(sync_model(ui.get_settings_controller_defaults(), controller_rows));
     ui.set_settings_launcher_version(env!("CARGO_PKG_VERSION").into());
     let overline = t.t("auth.store_account");
     ui.set_settings_account_overline(overline.into());
@@ -2237,6 +2246,16 @@ fn paint_store(ctrl: &mut Controller, ui: &App) {
     let _ = page;
 }
 
+fn controller_help(t: &crate::i18n::Lang, key: &str) -> String {
+    if key == DUAL_SENSE {
+        t.text_cs("Use SDL input if a DualSense is not detected in-game. Advanced haptics and adaptive triggers may be unavailable.",
+            "Pokud hra nerozpozná DualSense, použij vstup přes SDL. Pokročilá haptika a adaptivní triggery nemusí fungovat.")
+    } else {
+        t.text_cs("Use SDL input if a DualShock 4 is not detected. Also applies to third-party dongles that identify as DualShock 4 (054c:09cc).",
+            "Pokud hra nerozpozná DualShock 4, použij vstup přes SDL. Platí i pro adaptéry jiných výrobců, které se hlásí jako DualShock 4 (054c:09cc).")
+    }
+}
+
 /// Overlays: menu, dialog, select picker.
 fn paint_overlays(ctrl: &mut Controller, ui: &App) {
     let t = ctrl.lang().clone();
@@ -2270,20 +2289,26 @@ fn paint_overlays(ctrl: &mut Controller, ui: &App) {
         } else {String::new()}.into());
         ui.set_game_settings_cloud_saves_disabled(draft.cloud_saves_disabled);
         let tools = &draft.launch_tools;
+        let previous = ui.get_game_settings_launch_tools();
+        let controller_field = |key, focus_id, previous| {
+            let options = ctrl.game_controller_options(key);
+            let value = options.iter().find(|(_, _, selected)| *selected).map(|(_, label, _)| label.as_str().into()).unwrap_or_default();
+            crate::generated::ControllerModeFieldData {
+                key: key.into(), label: ctrl.controller_label(key).into(), help: controller_help(&t, key).into(), focus_id, value,
+                options: sync_model(previous, options.into_iter().map(|(_, label, _)| label.into()).collect()),
+            }
+        };
         ui.set_game_settings_launch_tools(crate::generated::LaunchToolFields {
             general_tab: t.text("General").into(),
             tools_tab: t.t("ui.launch_tools_c1a69e7").into(),
             save_only: Default::default(),
-            dual_sense_help:t.text("Use if a DualSense is not detected. Disables native HIDRAW for this game only. Advanced haptics and adaptive triggers may be unavailable. Does not change Xbox controller settings.").into(),
-            dual_shock_help:t.text("Use SDL input for DualShock 4 controllers, including the wireless adapter.").into(),
-            dual_sense_label: t.t("ui.dualsense_compatibility_mode_666f577").into(),
-            dual_shock_label: t.t("controllers.dualshock4_compatibility").into(),
             mango_hud_label: t.t("ui.enable_mangohud_dcae6c8").into(),
             gamescope_label: t.t("ui.run_in_gamescope_58f2d35").into(),
             gamescope_args_label: t.t("ui.gamescope_options_cb81326").into(),
             launch_options_label: t.t("ui.launch_options_5dfe538").into(),
             launch_options_help: t.text("NAME=value and wrappers before %command%, game arguments after it.").into(),
-            dual_sense: tools.dual_sense, dual_shock: tools.dual_shock_4,
+            dual_sense: controller_field(DUAL_SENSE, 5310, previous.dual_sense.options),
+            dual_shock: controller_field(DUAL_SHOCK_4, 5311, previous.dual_shock.options),
             mango_hud: tools.mango_hud, gamescope: tools.gamescope,
             gamescope_args: tools.gamescope_args.clone().into(),
             launch_options: tools.launch_options.clone().into(),
