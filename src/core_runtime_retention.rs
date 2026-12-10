@@ -40,6 +40,84 @@ pub(crate) fn hold_runtime(root: &Path) -> io::Result<Option<File>> {
 fn expected_target(build: &str) -> PathBuf {
     Path::new("releases").join(build).join("files")
 }
+// Keep exactly the same resolved path, but explicitly fence out older
+// launchers: their set_link accepts only the three plain path components.
+fn pinned_target(build: &str) -> PathBuf {
+    Path::new(".").join(expected_target(build))
+}
+
+fn read_alias(family:&Dir)->io::Result<Option<(String,bool)>> {
+    family.check()?;
+    let path=family.base().join(SHARED);
+    let before=match fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_symlink()&&m.uid()==owner()?=>m,
+        Ok(_)=>return Err(deferred()),
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),
+        Err(e)=>return Err(e),
+    };
+    let target=fs::read_link(&path)?;
+    if stamp(&before)!=stamp(&fs::symlink_metadata(&path)?) {return Err(deferred());}
+    let mut parts=target.components();
+    let pinned=parts.clone().next()==Some(Component::CurDir);
+    if pinned {parts.next();}
+    let (Some(Component::Normal(a)),Some(Component::Normal(b)),Some(Component::Normal(c)),None)=
+        (parts.next(),parts.next(),parts.next(),parts.next()) else {return Err(deferred());};
+    let id=b.to_str().filter(|id|build_id(id)).ok_or_else(deferred)?;
+    let expected=if pinned {pinned_target(id)}else{expected_target(id)};
+    if a!="releases" || c!="files" || target.as_os_str()!=expected.as_os_str(){return Err(deferred());}
+    Ok(Some((id.into(),pinned)))
+}
+
+#[derive(Default)]
+pub(super) struct Followers {anchor:Option<String>,incomplete:bool}
+impl Followers {
+    /// False means the old shared link must not be moved or cleaned up.
+    pub(super) fn may_redirect(&self)->bool {self.anchor.is_none()}
+
+    pub(super) fn preserve(&self,family:&Dir)->io::Result<()> {
+        let Some(id)=&self.anchor else{return Ok(());};
+        let Some((actual,pinned))=read_alias(family)? else{return Err(deferred());};
+        if actual!=*id{return Err(deferred());}
+        if pinned{return Ok(());}
+        let stage=tempfile::Builder::new().prefix(".nexus-runtime-link-").tempdir_in(family.base())?;
+        let link=stage.path().join("link");
+        symlink(pinned_target(id),&link)?;
+        if read_alias(family)?!=Some((id.clone(),false)){return Err(deferred());}
+        fs::rename(link,family.base().join(SHARED))?;
+        family.fd.sync_all()
+    }
+}
+
+fn checked_alias_files(family:&Dir,id:&str)->io::Result<()> {
+    let files=Dir::capture(&family.path.join(expected_target(id)))?;
+    if family.path.join(SHARED).canonicalize()?!=files.path{return Err(deferred());}
+    Ok(())
+}
+
+/// A direct rebase must be a migration of a working managed link, not an
+/// opportunity to adopt an arbitrary or already broken prefix symlink.
+pub(crate) fn old_managed_file(root:&Path,target:&Path)->io::Result<bool> {
+    let Ok(relative)=target.strip_prefix(root.join("variants")) else{return Ok(false);};
+    let mut parts=relative.components();
+    let Some(Component::Normal(family))=parts.next() else{return Ok(false);};
+    if !family.to_str().is_some_and(|name|FAMILIES.contains(&name)){return Ok(false);}
+    let family=Dir::capture(&root.join("variants").join(family))?;
+    let build=match parts.next() {
+        Some(Component::Normal(link)) if link==SHARED=>{
+            let Some((id,_))=read_alias(&family)? else{return Ok(false);};
+            id
+        }
+        Some(Component::Normal(releases)) if releases=="releases"=>{
+            let (Some(Component::Normal(id)),Some(Component::Normal(files)))=(parts.next(),parts.next()) else{return Ok(false);};
+            let Some(id)=id.to_str().filter(|id|build_id(id)&&files=="files") else{return Ok(false);};
+            id.to_owned()
+        }
+        _=>return Ok(false),
+    };
+    let files=family.path.join(expected_target(&build));
+    let Ok(resolved)=target.canonicalize() else{return Ok(false);};
+    Ok(resolved.starts_with(&files)&&Dir::capture(&files).is_ok()&&resolved.is_file())
+}
 pub(super) fn set_link(family: &Dir, build: &str) -> io::Result<PathBuf> {
     if !build_id(build) {
         return Err(deferred());
@@ -137,7 +215,16 @@ pub(crate) fn current_files(runtime: &Path) -> io::Result<Option<PathBuf>> {
     if pointer["buildId"] != build {
         return Err(deferred());
     }
-    set_link(&Dir::capture(family)?, build).map(Some)
+    let family=Dir::capture(family)?;
+    match read_alias(&family)? {
+        // Per-prefix rebase can still use the verified new build. Do not silently
+        // rewrite a shared alias (including one left behind by a crash) on Play.
+        Some((target,pinned))=>{
+            checked_alias_files(&family,&target)?;
+            Ok(Some(if pinned||target!=build{runtime.join("files")}else{family.path.join(SHARED)}))
+        }
+        None=>set_link(&family,build).map(Some),
+    }
 }
 
 fn lexical(path: &Path) -> PathBuf {
@@ -177,12 +264,20 @@ fn check(cancel: &AtomicBool) -> io::Result<()> {
 }
 fn budget(n: &mut usize, depth: usize) -> io::Result<()> {
     if *n >= MAX_ENTRIES || depth > 64 {
-        Err(deferred())
+        Err(incomplete_scan("Runtime prefix scan reached its safety limit."))
     } else {
         *n += 1;
         Ok(())
     }
 }
+
+#[derive(Debug)]
+struct IncompleteScan(&'static str);
+impl std::fmt::Display for IncompleteScan {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {f.write_str(self.0)}
+}
+impl std::error::Error for IncompleteScan {}
+fn incomplete_scan(reason:&'static str)->io::Error {io::Error::other(IncompleteScan(reason))}
 fn scan_links(
     entry: &Path,
     logical_path: &Path,
@@ -228,8 +323,11 @@ fn scan_links(
         // their links rather than rejecting or skipping the subtree.
         let dir = directory(entry)?;
         let opened = dir.metadata()?;
-        if stamp(&info) != stamp(&opened) || opened.uid() != uid || opened.mode() & 0o002 != 0 {
+        if stamp(&info) != stamp(&opened) || opened.uid() != uid {
             return Err(deferred());
+        }
+        if opened.mode() & 0o002 != 0 {
+            return Err(incomplete_scan("A prefix directory is writable by other users."));
         }
         for item in fs::read_dir(beneath(&dir))? {
             let item = item?;
@@ -565,25 +663,36 @@ fn scan_data_root(
     Ok(())
 }
 
-/// Existing stable pointers are switched only if the destination has each
-/// file used by the already-linked managed prefixes. Absence/ambiguity is
-/// a compatibility failure before changing the selected runtime.
+/// Move the shared link only after proving the whole prefix dependency set.
+/// If a bounded scan is incomplete, keep that link on the old verified build
+/// and let Play rebase each already-managed prefix against the current build.
 pub(super) fn validate_followers(
     runtime: &Dir,
     family: &Dir,
     new_build: &Path,
     profile: &Path,
     cancel: &AtomicBool,
-) -> io::Result<()> {
+) -> io::Result<Followers> {
     let name = family.path.join(SHARED);
-    match fs::symlink_metadata(&name) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Ok(m) if m.file_type().is_symlink() && m.uid() == owner()? => (),
-        Ok(_) => return Err(deferred()),
-        Err(e) => return Err(e),
-    }
+    let Some((anchor,pinned))=read_alias(family)? else{return Ok(Followers::default());};
     active_processes(&runtime.path)?;
-    scan_store(
+    let keep_alias=|incomplete|->io::Result<Followers> {
+        let family_name=family.path.file_name().and_then(OsStr::to_str).ok_or_else(deferred)?;
+        let receipts=Dir::capture(&family.path.join("receipts"))?;
+        let receipt:Value=serde_json::from_slice(&receipts.read(&format!("{anchor}.json"),64*1024)?)?;
+        if receipt["buildId"]!=anchor{return Err(deferred());}
+        crate::core_runtime::verify_managed_build(&runtime.path,family_name,&receipt,false)?;
+        checked_alias_files(family,&anchor)?;
+        Ok(Followers{anchor:Some(anchor.clone()),incomplete})
+    };
+    if pinned {
+        check(cancel)?;
+        // Still check profile identity/other Launcher leases, but don't try
+        // again to prove a dependency set that we're explicitly retaining.
+        let _scope=prefix_roots(runtime,profile)?;
+        return keep_alias(false);
+    }
+    match scan_store(
         runtime,
         profile,
         &family.path.join("releases"),
@@ -600,8 +709,11 @@ pub(super) fn validate_followers(
             }
             Ok(())
         },
-    )?;
-    Ok(())
+    ) {
+        Ok(_)=>Ok(Followers::default()),
+        Err(e) if e.get_ref().is_some_and(|e|e.is::<IncompleteScan>())=>{check(cancel)?;keep_alias(true)},
+        Err(e)=>Err(e),
+    }
 }
 
 pub(super) fn after_publication(
@@ -609,6 +721,7 @@ pub(super) fn after_publication(
     family: &Dir,
     name: &str,
     old: Option<&[u8]>,
+    followers:&Followers,
     profile: &Path,
     cancel: &AtomicBool,
 ) -> io::Result<usize> {
@@ -617,7 +730,17 @@ pub(super) fn after_publication(
         .as_str()
         .filter(|s| build_id(s))
         .ok_or_else(deferred)?;
-    set_link(family, build)?;
+    // Unknown dependencies may exist even outside the folders we scanned.
+    // Don't scan twice on a failed pass. Future cleanup can retry, but the
+    // legacy anchor is still retained even after a complete check.
+    if followers.incomplete{return Ok(0);}
+    match &followers.anchor {
+        Some(anchor)=>{
+            if read_alias(family)?!=Some((anchor.clone(),true)){return Err(deferred());}
+            checked_alias_files(family,anchor)?;
+        }
+        None=>{set_link(family,build)?;}
+    }
     let Some(previous) = old.map(serde_json::from_slice::<Value>).transpose()? else {
         return Ok(0);
     };
@@ -626,6 +749,7 @@ pub(super) fn after_publication(
         .filter(|p| build_id(p) && *p != build)
         .ok_or_else(deferred)?;
     let mut keep = HashSet::from([build.to_owned(), rollback.to_owned()]);
+    keep.extend(followers.anchor.iter().cloned());
     active_processes(&runtime.path)?;
     let _leases = scan_store(
         runtime,
@@ -642,6 +766,15 @@ pub(super) fn after_publication(
 mod tests {
     use super::*;
     use std::{cell::RefCell, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn scan_budget_returns_only_the_typed_incomplete_kind() {
+        let mut count=MAX_ENTRIES-1;
+        assert!(budget(&mut count,0).is_ok());
+        let e=budget(&mut count,0).unwrap_err();
+        assert!(e.get_ref().unwrap().is::<IncompleteScan>());
+        assert!(deferred().get_ref().is_none_or(|e|!e.is::<IncompleteScan>()));
+    }
 
     #[test]
     fn prefix_scan_reads_owned_group_writable_directories_and_keeps_referenced_builds() {

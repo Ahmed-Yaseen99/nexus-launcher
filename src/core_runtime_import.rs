@@ -5,7 +5,7 @@ pub(crate) mod published;
 mod retention;
 #[path="core_runtime_rollback.rs"]
 pub(crate) mod rollback;
-pub(crate) use retention::{hold_runtime, current_files, managed_runtime_root};
+pub(crate) use retention::{hold_runtime, current_files, managed_runtime_root, old_managed_file};
 use crate::{
     core::{beneath, directory, invalid},
     core_runtime_release as release,
@@ -600,8 +600,8 @@ fn install(
     }
     let (checked,canonical)=verified_payload(&stage,&snapshot,&selected,&target,&candidate,work)?;
     let mut state=Publication::default();
-    retention::validate_followers(root,family,&checked.root,profile,&work.cancel)?;
-    let result=publish_verified(root,family,PublishInput{checked:&checked,canonical,selected:&selected,target:&target,candidate:&candidate,old:old.as_deref(),local:true},work,&mut state,||{
+    let followers=retention::validate_followers(root,family,&checked.root,profile,&work.cancel)?;
+    let result=publish_verified(root,family,PublishInput{checked:&checked,canonical,selected:&selected,target:&target,candidate:&candidate,old:old.as_deref(),local:true,followers:&followers},work,&mut state,||{
         if crate::core_runtime::configured_root(&crate::core::snapshot(profile)?)? != root.path
             || crate::core_account::sdk_version(owner()?)? != sdk {
             return Err(invalid("Runtime folder or SDK context changed before publication"));
@@ -626,11 +626,12 @@ struct PublishInput<'a> {
     candidate:&'a Value,
     old:Option<&'a [u8]>,
     local:bool,
+    followers:&'a retention::Followers,
 }
 
 fn publish_verified(root:&Dir,family:&Dir,input:PublishInput<'_>,work:&Work,state:&mut Publication,
                     check_context:impl Fn()->io::Result<()>)->io::Result<()> {
-    let PublishInput{checked,canonical,selected,target,candidate,old,local}=input;
+    let PublishInput{checked,canonical,selected,target,candidate,old,local,followers}=input;
     let build=checked.build_id.as_deref().ok_or_else(||invalid("Missing verified runtime build identity"))?;
     state.build=Some(build.into());
     let still_current=||->io::Result<()> {
@@ -681,6 +682,7 @@ fn publish_verified(root:&Dir,family:&Dir,input:PublishInput<'_>,work:&Work,stat
     let mut temporary=tempfile::NamedTempFile::new_in(family.base())?;
     temporary.write_all(&serde_json::to_vec(&pointer)?)?;temporary.as_file().sync_all()?;
     check_context()?;still_current()?;
+    followers.preserve(family)?;
     let current=family.base().join("current.json");
     if old.is_none() {rename_new(temporary.path(),&current)?;}
     else {temporary.persist(&current).map_err(|e|e.error)?;}

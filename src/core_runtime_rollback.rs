@@ -71,14 +71,15 @@ fn apply(profile:&Path,id:&str,review:&str,work:&Work,state:&mut Publication)->i
     let build=picked.candidate["buildId"].as_str().ok_or_else(||invalid("No retained runtime"))?;
     work.phase("Verifying the retained runtime");
     let target=crate::core_runtime::verify_managed_build(&root.path,id,&picked.candidate,true)?;
-    retention::validate_followers(&root,&family,&target.root,profile,&work.cancel)?;
+    let followers=retention::validate_followers(&root,&family,&target.root,profile,&work.cancel)?;
     work.check()?;root.check()?;family.check()?;
     if family.pointer()?.as_deref()!=Some(&picked.raw) {return Err(invalid("The current runtime changed before rollback"));}
     let mut tmp=tempfile::NamedTempFile::new_in(family.base())?;
     tmp.write_all(&picked.previous)?;tmp.as_file().sync_all()?;
-    retention::set_link(&family,build)?;
+    followers.preserve(&family)?;
+    if followers.may_redirect(){retention::set_link(&family,build)?;}
     if let Err(e)=tmp.persist(family.base().join("current.json")) {
-        let _=retention::set_link(&family,current);
+        if followers.may_redirect(){let _=retention::set_link(&family,current);}
         return Err(e.error);
     }
     state.committed=true;state.build=Some(build.to_owned());state.durability="unconfirmed";

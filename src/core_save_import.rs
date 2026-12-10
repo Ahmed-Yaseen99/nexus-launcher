@@ -726,7 +726,7 @@ fn runtime_file_suffix(relative: &Path) -> Option<&Path> {
         .then_some(tail)
 }
 
-fn runtime_component(path: &Path, mut suffix: &Path) -> Option<PathBuf> {
+pub(crate) fn runtime_component(path: &Path, mut suffix: &Path) -> Option<PathBuf> {
     let leaf = path.file_name()?;
     if suffix.file_name()? != leaf {
         return None;
@@ -1468,6 +1468,7 @@ fn removed_optional_wine_link(path: &Path, suffix: &Path) -> bool {
 pub(crate) fn retire_optional_link(
     compat: &File,
     prefix: &File,
+    parent: &File,
     relative: &Path,
     suffix: &Path,
     old: &Path,
@@ -1483,14 +1484,20 @@ pub(crate) fn retire_optional_link(
         if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
             return Err(pending_denied());
         }
-        let parent = crate::core::descend_game_data(
+        let rebound = crate::core::descend_game_data(
             prefix.try_clone()?,
             relative.parent().ok_or_else(pending_denied)?,
             uid,
         )?;
+        let original=parent.metadata()?;
+        let bound=rebound.metadata()?;
+        let mount=crate::core_install_state::evidence::mount_id;
+        if (original.dev(),original.ino())!=(bound.dev(),bound.ino()) || mount(parent)?!=mount(prefix)? || mount(&rebound)?!=mount(prefix)? {
+            return Err(pending_denied());
+        }
         escrow_generated_link(
             compat,
-            &parent,
+            parent,
             relative.file_name().ok_or_else(pending_denied)?,
             old,
         )?;

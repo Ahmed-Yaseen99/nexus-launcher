@@ -144,12 +144,12 @@ impl PreparedRelease {
         };
         context()?;
         let family=self.root.child("variants")?.child(&self.selected.family)?;
-        super::retention::validate_followers(&self.root,&family,&self.payload.root,profile,&work.cancel)?;
+        let followers=super::retention::validate_followers(&self.root,&family,&self.payload.root,profile,&work.cancel)?;
         publish_verified(&self.root,&family,PublishInput{checked:&self.payload,canonical:self.canonical.clone(),
-            selected:&self.selected,target:&self.candidate,candidate:&self.metadata,old:self.previous_pointer.as_deref(),local:false},work,state,context)?;
+            selected:&self.selected,target:&self.candidate,candidate:&self.metadata,old:self.previous_pointer.as_deref(),local:false,followers:&followers},work,state,context)?;
         // This publication still owns the shared-runtime lock. Defer cleanup
         // if any prefix or older client cannot be proven safe.
-        if let Err(error)=super::retention::after_publication(&self.root,&family,&self.selected.family,self.previous_pointer.as_deref(),profile,&work.cancel) {
+        if let Err(error)=super::retention::after_publication(&self.root,&family,&self.selected.family,self.previous_pointer.as_deref(),&followers,profile,&work.cancel) {
             eprintln!("[nexus] Old runtime cleanup deferred: {error}");
         }
         Ok(())

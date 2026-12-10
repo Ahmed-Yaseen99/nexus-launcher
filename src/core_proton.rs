@@ -353,23 +353,28 @@ fn bind(context: &Context, compat: &File) -> io::Result<()> {
     compat.sync_all()
 }
 fn rebase(prefix: &File, runtime: &crate::core_runtime::Resolved, compat: &File) -> io::Result<()> {
+    let uid=prefix.metadata()?.uid();
+    let mount=crate::core_install_state::evidence::mount_id(prefix)?;
     fn walk(
-        path: &Path,
+        dir: &File,
+        relative: &Path,
         releases: &Path,
         files: &Path,
         active: &Path,
         managed_root: Option<&Path>,
         verified_runtime: &crate::core_runtime::Resolved,
         prefix: &File,
-        prefix_path: &Path,
         compat: &File,
+        uid:u32,
+        mount:u64,
         count: &mut usize,
         depth: usize,
     ) -> io::Result<()> {
         if depth > 64 {
             return Err(fail());
         }
-        let rows = match fs::read_dir(path) {
+        let path=beneath(dir);
+        let rows = match fs::read_dir(&path) {
             Ok(r) => r,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
@@ -380,11 +385,19 @@ fn rebase(prefix: &File, runtime: &crate::core_runtime::Resolved, compat: &File)
                 return Err(fail());
             }
             let row = row?;
-            let kind = row.file_type()?;
+            let entry=row.path();
+            let info=entry.symlink_metadata()?;
+            if info.uid()!=uid {continue;}
+            let kind = info.file_type();
             if kind.is_dir() {
-                walk(&row.path(), releases, files, active, managed_root, verified_runtime, prefix, prefix_path, compat, count, depth + 1)?;
+                if !crate::core::owned_game_data(&info,uid){continue;}
+                let child=directory(&entry)?;
+                let opened=child.metadata()?;
+                if !crate::core::owned_game_data(&opened,uid) || !same_entry(&info,&opened)
+                    || crate::core_install_state::evidence::mount_id(&child)?!=mount {continue;}
+                walk(&child,&relative.join(row.file_name()),releases, files, active, managed_root, verified_runtime, prefix, compat,uid,mount,count,depth+1)?;
             } else if kind.is_symlink() {
-                let target = fs::read_link(row.path())?;
+                let target = fs::read_link(&entry)?;
                 if !target.is_absolute() {
                     continue;
                 }
@@ -409,24 +422,39 @@ fn rebase(prefix: &File, runtime: &crate::core_runtime::Resolved, compat: &File)
                 })};
                 let Some(suffix)=suffix.filter(|p|!p.as_os_str().is_empty() && p.components().all(|part|matches!(part,Component::Normal(_)))) else{continue;};
                 let replacement=active.join(suffix);
+                if replacement == target { continue; }
+                if let Some(root)=managed_root.filter(|_|active==files) {
+                    // The pinned alias can also appear in arbitrary user data.
+                    // Rebase only known Wine-owned component slots with a
+                    // currently usable old generation.
+                    if !crate::core_save_import::runtime_component(&relative.join(row.file_name()),suffix).is_some_and(|s|s==suffix)
+                        || !crate::core_runtime_import::old_managed_file(root,&target).unwrap_or(false) {continue;}
+                }
+                let bound=descend_game_data(prefix.try_clone()?,relative,uid)?;
+                if !same_entry(&bound.metadata()?,&dir.metadata()?) || crate::core_install_state::evidence::mount_id(&bound)?!=mount
+                    || !same_entry(&info,&entry.symlink_metadata()?) || fs::read_link(&entry)?!=target {return Err(fail());}
                 let verified=files.join(suffix);
-                if let Err(error) = File::open(&verified) {
+                if let Err(error) = verified.canonicalize().and_then(|resolved| {
+                    if !resolved.starts_with(files){return Err(fail());}
+                    File::open(resolved).map(drop)
+                }) {
                     let managed_target = managed_root.is_some() && target.strip_prefix(releases).map_or(true, |relative| {
                         matches!(relative.components().next(), Some(Component::Normal(build)) if build.to_str().is_some_and(|id|crate::core_backend_release::hex(id,64)))
                     });
                     if managed_target && !verified_runtime.legacy && error.kind() == io::ErrorKind::NotFound {
-                        let relative = row.path().strip_prefix(prefix_path).map_err(|_| fail())?.to_owned();
-                        crate::core_save_import::retire_optional_link(compat, prefix, &relative, suffix, &target, verified_runtime)?;
+                        crate::core_save_import::retire_optional_link(compat,prefix,dir,&relative.join(row.file_name()),suffix,&target,verified_runtime)?;
                     }
                     continue;
                 }
-                if replacement == target { continue; }
                 let temporary = tempfile::Builder::new()
                     .prefix(".nexus-runtime-")
-                    .tempdir_in(path)?;
+                    .tempdir_in(&path)?;
                 let link = temporary.path().join("link");
                 symlink(&replacement, &link)?;
-                fs::rename(link, row.path())?;
+                let bound=descend_game_data(prefix.try_clone()?,relative,uid)?;
+                if !same_entry(&bound.metadata()?,&dir.metadata()?) || crate::core_install_state::evidence::mount_id(&bound)?!=mount
+                    || !same_entry(&info,&entry.symlink_metadata()?) || fs::read_link(&entry)?!=target {return Err(fail());}
+                fs::rename(link,&entry)?;
             }
         }
         Ok(())
@@ -434,8 +462,12 @@ fn rebase(prefix: &File, runtime: &crate::core_runtime::Resolved, compat: &File)
     let files=runtime.root.join("files");
     let active=crate::core_runtime_import::current_files(&runtime.root)?.unwrap_or_else(||files.clone());
     let managed_root=crate::core_runtime_import::managed_runtime_root(&runtime.root);
-    let path = beneath(prefix);
-    walk(&path,runtime.root.parent().ok_or_else(fail)?,&files,&active,managed_root,runtime,prefix,&path,compat,&mut 0,0)
+    fn same_entry(a:&fs::Metadata,b:&fs::Metadata)->bool {(a.dev(),a.ino(),a.mode(),a.uid())==(b.dev(),b.ino(),b.mode(),b.uid())}
+    walk(prefix,Path::new(""),runtime.root.parent().ok_or_else(fail)?,&files,&active,managed_root,runtime,prefix,compat,uid,mount,&mut 0,0)
+}
+#[cfg(test)]
+pub(crate) fn rebase_fixture(compat:&Path,runtime:&crate::core_runtime::Resolved)->io::Result<()> {
+    rebase(&directory(&compat.join("pfx"))?,runtime,&directory(compat)?)
 }
 fn missing(prefix: &Path) -> bool {
     ["libvkd3d-utils-1.dll", "dxgi.dll", "d3d12.dll"]

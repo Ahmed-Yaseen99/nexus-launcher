@@ -275,3 +275,45 @@ fn published_retention_retires_only_the_unreferenced_generation_after_three_upda
     assert_eq!(fs::metadata(&cache).unwrap().permissions().mode()&0o777,0o775);
     assert_eq!(cache.join("follows-current").canonicalize().unwrap(),retained[3].join("files/bin/wine"));
 }
+
+#[test]
+fn published_update_keeps_unscannable_prefixes_and_rebases_only_the_opened_title() {
+    use std::os::unix::fs::{PermissionsExt,symlink};
+    let first=ReleaseFixture::new("pinned-a");let second=ReleaseFixture::new("pinned-b");let third=ReleaseFixture::new("pinned-c");
+    let publish=|release:&ReleaseFixture| {
+        let approval=release.approval_for(&first.state);let job=work();
+        let stage=prepare_with(&first.profile,&approval,&job,|u,n|release.metadata(u,n),|u|release.archive(u,release.archive.clone())).unwrap();
+        let mut state=Publication::default();stage.publish(&first.profile,&job,&mut state).unwrap();assert!(state.committed);
+        crate::core_runtime::managed(&first.root,"nexus").unwrap()
+    };
+    let old=publish(&first);
+    let alias=crate::core_runtime_import::current_files(&old.root).unwrap().unwrap();
+    let compat=first._slot.path().join("compatdata/game");let prefix=compat.join("pfx");
+    let other=first._slot.path().join("compatdata/other/pfx/drive_c/windows/system32");
+    let dirty=prefix.join("drive_c/windows/Packer");
+    let system=prefix.join("drive_c/windows/system32");
+    for path in [&dirty,&other,&system]{fs::create_dir_all(path).unwrap();}
+    fs::set_permissions(&dirty,fs::Permissions::from_mode(0o777)).unwrap();
+    let save=prefix.join("canary.sav");fs::write(&save,b"unchanged save").unwrap();
+    let component="lib/wine/x86_64-windows/xgameruntime.dll";
+    for path in [&prefix,&system,&dirty,&other]{symlink(alias.join(component),path.join("xgameruntime.dll")).unwrap();}
+    let missing=alias.parent().unwrap().join("releases").join("d".repeat(64)).join("files/lib/wine/x86_64-windows/winhttp.dll");
+    symlink(&missing,system.join("winhttp.dll")).unwrap();
+
+    let intermediate=publish(&second);
+    let current=publish(&third);
+    for previous in [&old,&intermediate]{assert!(previous.root.is_dir());}
+    assert_eq!(alias.canonicalize().unwrap(),old.root.join("files"));
+    assert_eq!(fs::read_link(&alias).unwrap().components().next(),Some(std::path::Component::CurDir),
+        "the previous launcher must not be able to advance the now-frozen alias");
+    let family=Dir::capture(alias.parent().unwrap()).unwrap();
+    assert!(super::super::retention::set_link(&family,current.build_id.as_deref().unwrap()).is_err());
+    assert_eq!(crate::core_runtime_import::current_files(&current.root).unwrap().unwrap(),current.root.join("files"));
+
+    crate::core_proton::rebase_fixture(&compat,&current).unwrap();
+    assert_eq!(system.join("xgameruntime.dll").canonicalize().unwrap(),current.root.join("files").join(component));
+    for path in [&prefix,&other,&dirty]{assert_eq!(fs::read_link(path.join("xgameruntime.dll")).unwrap(),alias.join(component));}
+    assert_eq!(fs::read_link(system.join("winhttp.dll")).unwrap(),missing);
+    assert_eq!(fs::read(&save).unwrap(),b"unchanged save");
+    assert_eq!(dirty.metadata().unwrap().permissions().mode()&0o777,0o777);
+}
