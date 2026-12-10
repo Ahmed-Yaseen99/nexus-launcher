@@ -209,6 +209,13 @@ struct ActivationLease{event:crate::native_instance::Activation,handled:bool,lau
 impl ActivationLease{fn new(event:crate::native_instance::Activation)->Self{Self{event,handled:false,launcher:false,owns_launch:false,request_id:None,seen_operation:false,review_shown:false}}}
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let options = parse_options().map_err(|error| format!("{error}"))?;
+    let scale_override = crate::core_settings::ui::startup_scale(&options.profile);
+    let inherited_scale = std::env::var_os("SLINT_SCALE_FACTOR");
+    // Set the backend override before acquiring the instance or creating
+    // threads/windows. System default leaves Slint's normal DPI handling alone.
+    if let Some(scale) = &scale_override {
+        std::env::set_var("SLINT_SCALE_FACTOR", scale);
+    }
     let steam=crate::steam_context::Steam::current()?;
     // Read-only capture views are available only with an explicit screenshot.
     let capture_settings=options.screenshot.is_some()&&std::env::var("NEXUS_UI_CAPTURE_VIEW").as_deref()==Ok("game-settings");
@@ -239,7 +246,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("[nexus] Could not register the AppImage icon: {}",error.kind());
         }
     }
-    ui.window().set_size(LogicalSize::new(options.width, options.height));
+    if scale_override.is_some() {
+        // Magnify the contents, not the initial window footprint. A logical
+        // size here would make the default window 2880x1800 at 200%.
+        ui.window().set_size(slint::PhysicalSize::new(options.width.round() as u32, options.height.round() as u32));
+    } else {
+        ui.window().set_size(LogicalSize::new(options.width, options.height));
+    }
     #[cfg(debug_assertions)]
     {
         ui.set_probe_install_geometry(probe.is_some());
@@ -852,7 +865,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 current
             }
         };
-        let error=std::process::Command::new(binary).arg("--profile").arg(&options.profile).arg("--page").arg("settings").exec();
+        let mut restart=std::process::Command::new(binary);
+        // The new UI reads its saved setting again, even if the running UI
+        // had a different override and the user has restored System default.
+        if scale_override.is_some() {
+            if let Some(value) = &inherited_scale { restart.env("SLINT_SCALE_FACTOR",value); }
+            else { restart.env_remove("SLINT_SCALE_FACTOR"); }
+        }
+        let error=restart.arg("--profile").arg(&options.profile).arg("--page").arg("settings").exec();
         return Err(Box::new(error));
     }
     result.map_err(|error| Box::new(error) as Box<dyn std::error::Error>)
@@ -1567,6 +1587,41 @@ mod tray_tests {
             keyboard: RefCell::default(), download_notices: RefCell::default(), cloud_notice: RefCell::default(), started: Instant::now(),
         };
         (Rc::new(host), requests)
+    }
+
+    #[test]
+    fn interface_card_saves_desktop_language_and_controller_scale_together() {
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(FixturePlatform(window, Rc::new(Cell::new(Duration::ZERO))))).unwrap();
+        let ui = App::new().unwrap();
+        ui.show().unwrap();
+        let (host, requests) = fixture_host(Connection::Ready);
+        let mut controller = host.controller.borrow_mut();
+        use serde_json::json;
+        let snapshot=json!({"settings":{"firstRunCompleted":true,"interfaceLanguage":"en","interfaceScalePercent":0},
+            "editableSettings":["interfaceLanguage","interfaceScalePercent"]});
+        controller.implemented.push("update-settings".into());
+        controller.apply_snapshot(&ui,&snapshot);
+        controller.intent(&ui,&host.wire,"inert",&Connection::Ready,"navigate","settings","");
+        assert_eq!(ui.get_page(),"settings");
+        assert_eq!(ui.get_settings_interface_title(),"Interface settings");
+        assert_eq!(ui.get_settings_save_language(),"Save");
+        assert_eq!(ui.get_settings_scale_value(),"System default");
+        let language = crate::domain::json::language_display_name("de");
+        controller.intent(&ui,&host.wire,"inert",&Connection::Ready,"settings-language-select","",&language);
+        controller.intent(&ui,&host.wire,"inert",&Connection::Ready,"settings-scale-menu","","");
+        controller.intent(&ui,&host.wire,"inert",&Connection::Ready,"picker-pick","150","");
+        assert_eq!(ui.get_settings_scale_value(),"150%");
+        controller.apply_snapshot(&ui,&snapshot);
+        assert_eq!(ui.get_settings_scale_value(),"150%");
+        assert!(requests.try_recv().is_err());
+        controller.intent(&ui,&host.wire,"inert",&Connection::Ready,"settings-save-interface","","");
+        let frame:serde_json::Value=serde_json::from_slice(&requests.try_recv().unwrap()[4..]).unwrap();
+        assert_eq!(frame["method"],"update-settings");
+        assert_eq!(frame["args"],json!([{"interfaceLanguage":"de","interfaceScalePercent":150}]));
+        assert!(ui.get_settings_interface_saving());
+        controller.intent(&ui,&host.wire,"inert",&Connection::Ready,"settings-save-interface","","");
+        assert!(requests.try_recv().is_err());
     }
 
     #[test]

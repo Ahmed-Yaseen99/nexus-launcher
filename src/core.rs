@@ -363,7 +363,8 @@ fn snapshot_view(profile: &Path, include_hidden: bool) -> io::Result<Value> {
         || directory.as_ref().map(|d|setup_completed(d,owner)).transpose()?.unwrap_or(false);
     Ok(json!({
         "settings": { "firstRunCompleted":completed, "installRoot":install_root,
-            "interfaceLanguage": language, "market": market, "closeToTray":ui_preferences.get("closeToTray").or_else(|| settings.get("closeToTray")).and_then(Value::as_bool).unwrap_or(false),
+             "interfaceLanguage": language, "market": market, "closeToTray":ui_preferences.get("closeToTray").or_else(|| settings.get("closeToTray")).and_then(Value::as_bool).unwrap_or(false),
+             (crate::core_settings::ui::SCALE):ui_preferences.get(crate::core_settings::ui::SCALE).and_then(Value::as_i64).and_then(crate::core_settings::ui::scale).unwrap_or_default(),
             (crate::core_settings::AUTO_STEAM):settings[crate::core_settings::AUTO_STEAM].as_bool().unwrap_or(false),
             "parallelDownloads":crate::core_settings::parallel_downloads(settings),
             (crate::core_settings::AUTO_GAME_UPDATES):crate::core_settings::auto_game_updates(settings),

@@ -30,6 +30,14 @@ export component SettingsPage inherits Rectangle {
     in property <bool> pad: false;
     in property <[string]> language-options;
     in property <bool> language-enabled: false;
+    in property <string> interface-title;
+    in property <bool> interface-saving;
+    in property <bool> scale-visible;
+    in property <bool> scale-enabled;
+    in property <string> scale-label;
+    in property <string> scale-note;
+    in property <string> scale-value;
+    in property <[string]> scale-options;
     in property <bool> tray-editable: false;
     in property <bool> shader-enabled: false;
     callback language-selected(string);
@@ -278,6 +286,8 @@ export component SettingsPage inherits Rectangle {
     in property <bool> narrow: false;
 
     callback navigate-language;
+    callback navigate-scale;
+    callback scale-selected(string);
     callback save-language-clicked;
     callback tray-toggled(bool);
     callback check-updates;
@@ -329,37 +339,71 @@ export component SettingsPage inherits Rectangle {
                 Text { x: 0px; y: 0px; width: parent.width; height: parent.height; text: root.title; color: Tokens.text; font-size: root.narrow ? 28px : 34px; font-weight: 650; vertical-alignment: center; }
             }
 
-            // 1. Interface language.
+            // Interface preferences share one save action. At TV scale the
+            // available logical width can be small even on a wide screen.
             language-card := SettingsCard {
-                property <bool> stacked: self.width < 440px;
-                height: self.stacked ? 162px : 118px;
+                property <bool> stacked: self.width < (root.scale-visible ? 570px : 440px);
+                property <length> picker-width: self.stacked ? self.width - 48px
+                    : min(240px, (self.width - 48px - save-language-button.width - (root.scale-visible ? 28px : 14px)) / (root.scale-visible ? 2 : 1));
+                property <length> scale-x: self.stacked ? 24px : 24px + self.picker-width + 14px;
+                property <length> scale-y: self.stacked ? 132px : 52px;
+                height: root.scale-visible ? scale-help.y + scale-help.height + 22px : save-language-button.y + 66px;
                 Text {
                     x: 24px; y: 22px; width: parent.width - 48px; height: 18px;
-                    text: root.language-label; color: Tokens.text; font-size: 16px; font-weight: 650;
+                    text: root.interface-title; color: Tokens.text; font-size: 16px; font-weight: 650;
+                }
+                Text {
+                    x: 24px; y: 52px; width: language-card.picker-width; height: 18px;
+                    text: root.language-label; color: Tokens.muted; font-size: 13px;
                 }
                 if root.pad: SelectControl {
-                    x: 24px; y: 50px;
-                    enabled: !root.busy;
+                    x: 24px; y: 76px;
+                    enabled: !root.busy && root.language-enabled;
                     value: root.language-value;
                     focus-id: 6100;
-                    control-width: language-card.stacked ? parent.width - 48px : 240px;
+                    control-width: language-card.picker-width;
                     control-height: 44px;
                     opened => { root.navigate-language(); }
                 }
                 if !root.pad: DesktopSelect { surface-background: #222529;
-                    x: 24px; y: 50px;
-                    width: language-card.stacked ? parent.width - 48px : 240px;
+                    x: 24px; y: 76px;
+                    width: language-card.picker-width;
                     height: 44px; min-width: 0px;
                     model: root.language-options; current-value: root.language-value;
-                    enabled: !root.busy;
+                    enabled: !root.busy && root.language-enabled;
                     selected(value) => { root.language-selected(value); }
+                }
+                if root.scale-visible: Text {
+                    x: language-card.scale-x; y: language-card.scale-y; width: language-card.picker-width; height: 18px;
+                    text: root.scale-label; color: Tokens.muted; font-size: 13px;
+                }
+                if root.scale-visible && root.pad: SelectControl {
+                    x: language-card.scale-x; y: language-card.scale-y + 24px;
+                    enabled: !root.busy && root.scale-enabled;
+                    value: root.scale-value; focus-id: 6102;
+                    control-width: language-card.picker-width; control-height: 44px;
+                    opened => { root.navigate-scale(); }
+                }
+                if root.scale-visible && !root.pad: DesktopSelect {
+                    surface-background: #222529;
+                    x: language-card.scale-x; y: language-card.scale-y + 24px;
+                    width: language-card.picker-width; height: 44px; min-width: 0px;
+                    model: root.scale-options; current-value: root.scale-value;
+                    enabled: !root.busy && root.scale-enabled;
+                    selected(value) => { root.scale-selected(value); }
                 }
                 save-language-button := PrimaryButton {
                     x: parent.width - self.width - 24px;
-                    y: language-card.stacked ? 104px : 50px;
+                    y: language-card.stacked ? (root.scale-visible ? 212px : 132px) : 76px;
                     control-height: 44px;
                     label: root.save-language; enabled: !root.busy && root.language-enabled; focus-id: 6101;
+                    busy: root.interface-saving;
                     clicked => { root.save-language-clicked(); }
+                }
+                scale-help := Text {
+                    visible: root.scale-visible;
+                    x: 24px; y: save-language-button.y + 56px; width: parent.width - 48px;
+                    text: root.scale-note; color: Tokens.muted; font-size: 12px; wrap: word-wrap;
                 }
             }
 

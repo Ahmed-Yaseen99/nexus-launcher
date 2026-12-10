@@ -438,6 +438,14 @@ export component App inherits Window {
     in property <string> settings-language-value;
     in property <[string]> settings-language-options;
     in property <bool> settings-language-enabled;
+    in property <string> settings-interface-title;
+    in property <bool> settings-interface-saving;
+    in property <bool> settings-scale-visible;
+    in property <bool> settings-scale-enabled;
+    in property <string> settings-scale-label;
+    in property <string> settings-scale-note;
+    in property <string> settings-scale-value;
+    in property <[string]> settings-scale-options;
     in property <bool> settings-tray-editable;
     in property <bool> settings-shader-enabled;
     in property <bool> settings-tray-on: false;
@@ -1234,6 +1242,15 @@ export component App inherits Window {
                     pad: root.pad;
                     language-options: root.settings-language-options;
                     language-enabled: root.settings-language-enabled;
+                    interface-title: root.settings-interface-title;
+                    interface-saving: root.settings-interface-saving;
+                    scale-visible: root.settings-scale-visible;
+                    scale-enabled: root.settings-scale-enabled;
+                    scale-label: root.settings-scale-label;
+                    scale-note: root.settings-scale-note;
+                    scale-value: root.settings-scale-value;
+                    scale-options: root.settings-scale-options;
+                    scale-selected(value) => { root.intent("settings-scale-select", "", value); }
                     tray-editable: root.settings-tray-editable;
                     shader-enabled: root.settings-shader-enabled;
                     language-selected(value) => { root.intent("settings-language-select", "", value); }
@@ -1464,7 +1481,8 @@ export component App inherits Window {
                     avatar: root.avatar;
                     avatar-loaded: root.avatar-loaded;
                     navigate-language => { root.intent("settings-language-menu", "", ""); }
-                    save-language-clicked => { root.intent("settings-save-language", "", ""); }
+                    navigate-scale => { root.intent("settings-scale-menu", "", ""); }
+                    save-language-clicked => { root.intent("settings-save-interface", "", ""); }
                     tray-toggled(value) => { root.intent("settings-tray", value ? "true" : "false", ""); }
                     check-updates => { root.intent("settings-check-updates", "", ""); }
                      launcher-steam-clicked => { root.intent("add-launcher-to-steam", "", ""); }

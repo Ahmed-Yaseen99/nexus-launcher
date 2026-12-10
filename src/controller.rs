@@ -510,6 +510,7 @@ pub struct SettingsDraft {
     pub download_limit: String,
     pub verbose_logs: bool,
     pub interface_language: String,
+    pub interface_scale: u16,
     pub initialized: bool,
 }
 
@@ -525,6 +526,7 @@ impl SettingsDraft {
             download_limit: format!("{}", settings.download_limit_mib),
             verbose_logs: settings.verbose_logs,
             interface_language: settings.interface_language.clone(),
+            interface_scale: settings.interface_scale,
             initialized: true,
         }
     }
@@ -1458,6 +1460,9 @@ impl Controller {
 
     pub fn supports_setting(&self,key:&str)->bool{
         self.has_snapshot&&self.companion_note.is_empty()&&self.implemented("update-settings")&&self.snapshot.child("editableSettings").is_none_or(|keys|keys.items("").iter().any(|value|value.as_str()==Some(key)))
+    }
+    pub(crate) fn interface_saving(&self) -> bool {
+        self.pending_labels.values().any(|label| label == "save-interface")
     }
     pub fn can_edit_diagnostics(&self) -> bool {
         self.supports_setting("verboseLogs")
@@ -2781,6 +2786,7 @@ impl Controller {
                 // Core returns Settings directly, not an AppSnapshot. Apply a
                 // committed preference before a subsequent window close.
                 if let Some(settings) = result.as_object().map(|_| result) {
+                    let previous_scale = SettingsVm::from_json(&self.snapshot).interface_scale;
                     let mut clone = self.snapshot.clone();
                     clone.set("settings", Some(Json::from_value(settings)));
                     self.snapshot = clone;
@@ -2800,6 +2806,17 @@ impl Controller {
                         }
                     }
                     self.apply_language();
+                    if label == "save-interface" {
+                        let updated = SettingsVm::from_json(&self.snapshot);
+                        self.settings.interface_language = updated.interface_language;
+                        self.settings.interface_scale = updated.interface_scale;
+                        let message = if updated.interface_scale != previous_scale {
+                            self.lang.text_cs("Saved. Reopen Nexus to apply the interface scale.", "Uloženo. Znovu otevři Nexus, aby se použilo nové měřítko.")
+                        } else {
+                            self.lang.t("ui.settings_saved_ae493e2")
+                        };
+                        self.toast(ui,"success",&message);
+                    }
                     self.paint(ui);
                 }
             }
@@ -3110,6 +3127,9 @@ impl Controller {
             }
             if self.settings.interface_language.is_empty() {
                 self.settings.interface_language = settings.interface_language.clone();
+            }
+            if self.settings.interface_scale == previous_settings.interface_scale {
+                self.settings.interface_scale = settings.interface_scale;
             }
         }
         self.paint(ui);
@@ -3819,15 +3839,29 @@ impl Controller {
             "social-relationship-action" | "social-relationship-confirm" | "social-relationship-cancel" | "social-relationship-refresh" if ready => {
                 self.relationship_intent(ui, wire, action, target, value);
             }
-            "settings-language-menu" => self.open_language_picker(ui),
-            "settings-language-select" => {
+            "settings-language-menu" if ready && self.supports_setting("interfaceLanguage") && !self.interface_saving() => self.open_language_picker(ui),
+            "settings-language-select" if ready && self.supports_setting("interfaceLanguage") && !self.interface_saving() => {
                 if let Some((key,_,_))=self.interface_language_options().into_iter().find(|(_,label,_)|label==value){self.settings.interface_language=key;self.paint(ui);}
             }
-            "settings-save-language" => {
-                if ready {
-                    let language = self.settings.interface_language.clone();
-                    let _ = self.send(ui, wire, "update-settings", vec![json!({ "interfaceLanguage": language })], "save-language");
+            "settings-scale-menu" if ready && self.supports_setting(crate::core_settings::ui::SCALE) && !self.interface_saving() => {
+                self.picker=Some(PickerState{kind:"interface-scale".into(),title:self.lang.text_cs("Interface scale","Měřítko rozhraní"),options:self.interface_scale_options()});
+                self.paint(ui);
+            }
+            "settings-scale-select" if ready && self.supports_setting(crate::core_settings::ui::SCALE) && !self.interface_saving() => {
+                if let Some((key,_,_))=self.interface_scale_options().into_iter().find(|(_,label,_)|label==value) {
+                    self.pick_interface_scale(&key);
+                    self.paint(ui);
                 }
+            }
+            "settings-save-interface" if ready && self.page=="settings" && self.supports_setting("interfaceLanguage") && !self.interface_saving() => {
+                let mut patch=json!({"interfaceLanguage":self.settings.interface_language});
+                if self.supports_setting(crate::core_settings::ui::SCALE) {
+                    patch[crate::core_settings::ui::SCALE]=self.settings.interface_scale.into();
+                }
+                if let Err(message)=self.send(ui,wire,"update-settings",vec![patch],"save-interface") {
+                    self.toast(ui,"error",&self.lang.text(&message));
+                }
+                self.paint(ui);
             }
             "settings-tray" => {
                 let value = target == "true";
@@ -6819,10 +6853,11 @@ impl Controller {
             "guide-side" if picker.options.iter().any(|(choice, _, _)| choice == key) => {
                 self.set_guide_side(ui, key);
             }
-            "language" => {
+            "language" if picker.options.iter().any(|(option,_,_)| option==key) => {
                 self.settings.interface_language = key.to_string();
-                self.paint(ui);
             }
+            "interface-scale" if self.page=="settings" && self.supports_setting(crate::core_settings::ui::SCALE)
+                && !self.interface_saving() && picker.options.iter().any(|(option,_,_)| option==key) => self.pick_interface_scale(key),
             _ => {}
         }
         self.paint(ui);
@@ -6867,10 +6902,19 @@ impl Controller {
     }
 
     pub(crate) fn interface_language_options(&self)->Vec<(String,String,bool)> {
-        crate::i18n::interface_languages().into_iter().map(|language|{
+        std::iter::once("system").chain(crate::i18n::interface_languages()).map(|language|{
             let label=if language=="system"{self.lang.t("settings.system_language")}else{crate::domain::json::language_display_name(language)};
             (language.to_owned(),label,language==self.settings.interface_language)
         }).collect()
+    }
+    pub(crate) fn interface_scale_options(&self) -> Vec<(String,String,bool)> {
+        crate::core_settings::ui::SCALES.iter().map(|&percent| {
+            let label=if percent==0 {self.lang.t("settings.system_language")} else {format!("{percent}%")};
+            (percent.to_string(),label,self.settings.interface_scale==percent)
+        }).collect()
+    }
+    fn pick_interface_scale(&mut self, key: &str) {
+        if let Some(percent)=key.parse().ok().and_then(crate::core_settings::ui::scale) {self.settings.interface_scale=percent;}
     }
     fn open_language_picker(&mut self, ui: &App) {
         let options = self.interface_language_options();

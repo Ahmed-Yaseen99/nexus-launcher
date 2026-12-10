@@ -14,7 +14,7 @@ pub(crate) const AUTO_STEAM: &str = "autoAddGamesToSteam";
 /// Opt-in automatic installed-game updates. Default false: without an explicit
 /// opt-in nothing is queued and automatic checks stay read-only.
 pub(crate) const AUTO_GAME_UPDATES: &str = "autoUpdateGames";
-pub(crate) const KEYS: &[&str] = &["interfaceLanguage", "closeToTray", "runtimeRoot", "parallelDownloads", "verboseLogs", AUTO_STEAM, AUTO_GAME_UPDATES, crate::shader_cache::KEY, crate::core_download_limit::KEY];
+pub(crate) const KEYS: &[&str] = &["interfaceLanguage", ui::SCALE, "closeToTray", "runtimeRoot", "parallelDownloads", "verboseLogs", AUTO_STEAM, AUTO_GAME_UPDATES, crate::shader_cache::KEY, crate::core_download_limit::KEY];
 
 /// Only an explicit stored `true` opts in. A missing, null or malformed value
 /// means false, so an unreadable preference can never start a download.
