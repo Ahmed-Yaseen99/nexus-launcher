@@ -172,10 +172,10 @@ impl Runner {
 
     fn launch(&self, mut args: impl Iterator<Item = OsString>) -> io::Result<ExitStatus> {
         let first = args.next().ok_or_else(unsafe_context)?;
-        let exe = windows_argument(first);
+        let tools = self.shared.as_ref().and_then(|plan| plan.tools.as_ref());
+        let exe = game_entry_argument(first, &self.files, tools);
         let mut game_args = vec![OsString::from("run"), exe];
         game_args.extend(args);
-        let tools = self.shared.as_ref().and_then(|plan| plan.tools.as_ref());
         let overlay = self
             .shared
             .as_ref()
@@ -251,14 +251,33 @@ impl Runner {
     }
 }
 
-fn windows_argument(first: OsString) -> OsString {
-    if first.as_bytes().starts_with(b"/") {
-        let mut mapped = OsString::from("Z:");
-        mapped.push(first);
-        mapped
-    } else {
-        first
+fn game_entry_argument(
+    first: OsString,
+    files: &Path,
+    tools: Option<&crate::game_tools::Captured>,
+) -> OsString {
+    if !first.as_bytes().starts_with(b"/") {
+        return first;
     }
+    // UMU selects its Windows process launcher only for Unix paths. This lets
+    // Proton handle the original BattlEye launcher before it starts a service.
+    // Leave the established route alone for other games and older runtimes.
+    if tools.is_some_and(|tools| {
+        let env = &tools.environment;
+        env.get("UMU_USE_STEAM").map(String::as_str) != Some("1")
+            && env.get("PROTON_BATTLEYE_RUNTIME").is_some_and(|path| {
+                let path = Path::new(path);
+                path.is_absolute() && path.join("BEClient_x64.so").is_file()
+            })
+            && ["lib", "lib64"].iter().any(|lib| {
+                files.join(lib).join("wine/x86_64-windows/umu.exe").is_file()
+            })
+    }) {
+        return first;
+    }
+    let mut mapped = OsString::from("Z:");
+    mapped.push(first);
+    mapped
 }
 
 fn run() -> io::Result<ExitStatus> {
@@ -380,9 +399,47 @@ mod tests {
     #[test]
     fn only_unix_absolute_paths_map_to_z_drive() {
         assert_eq!(
-            windows_argument("/path with spaces/game.exe".into()),
+            game_entry_argument("/path with spaces/game.exe".into(), Path::new("/unused"), None),
             "Z:/path with spaces/game.exe"
         );
-        assert_eq!(windows_argument("C:\\game.exe".into()), "C:\\game.exe");
+        assert_eq!(
+            game_entry_argument("C:\\game.exe".into(), Path::new("/unused"), None),
+            "C:\\game.exe"
+        );
+    }
+
+    #[test]
+    fn configured_battleye_keeps_unix_entry_only_with_umu_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = dir.path().join("files");
+        let umu = files.join("lib/wine/x86_64-windows/umu.exe");
+        let client = dir.path().join("BattlEye Runtime");
+        std::fs::create_dir_all(umu.parent().unwrap()).unwrap();
+        std::fs::create_dir(&client).unwrap();
+        let mut tools = crate::game_tools::Options::parse(&serde_json::json!({
+            "launchOptions": format!("PROTON_BATTLEYE_RUNTIME=\"{}\" %command%", client.display())
+        }))
+        .unwrap()
+        .capture(dir.path(), false)
+        .unwrap();
+        let entry = "/fixture paths/game.exe";
+        let mapped = "Z:/fixture paths/game.exe";
+        let observe = |tools: &crate::game_tools::Captured| {
+            game_entry_argument(entry.into(), &files, Some(tools))
+        };
+        assert_eq!(observe(&tools), mapped);
+        std::fs::write(&umu, b"inert umu fixture").unwrap();
+        assert_eq!(observe(&tools), mapped);
+        std::fs::write(client.join("BEClient_x64.so"), b"inert client fixture").unwrap();
+        assert_eq!(observe(&tools), entry);
+        assert_eq!(
+            game_entry_argument("C:\\fixture\\game.exe".into(), &files, Some(&tools)),
+            "C:\\fixture\\game.exe"
+        );
+        tools.environment.insert("UMU_USE_STEAM".into(), "1".into());
+        assert_eq!(observe(&tools), mapped);
+        tools.environment.remove("UMU_USE_STEAM");
+        tools.environment.insert("PROTON_BATTLEYE_RUNTIME".into(), String::new());
+        assert_eq!(observe(&tools), mapped);
     }
 }
