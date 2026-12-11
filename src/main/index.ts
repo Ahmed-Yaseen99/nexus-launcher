@@ -187,6 +187,7 @@ let runtime: RuntimeManager;
 let connectivity: ConnectivityMonitor | undefined;
 const operations = new Map<string, ChildProcessWithoutNullStreams>();
 const gameProcesses = new Map<string, GameProcess>();
+const cancelForceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const gameFinalizations = new Map<string, Promise<void>>();
 const steamLeases = new Set<SteamLaunchLease>();
 let steamLauncherSession: { environment: SteamLaunchEnvironment; overlayFiltered: boolean; lease: SteamLaunchLease } | undefined;
@@ -1623,6 +1624,8 @@ async function prepareGameLaunch(id: string, steam?: SteamGameContext): Promise<
       gameOperation.phase = gameOperation.error;
       gameOperation.finishedAt = new Date().toISOString();
     }).finally(async () => {
+      const cancelForceTimer = cancelForceTimers.get(operationId);
+      if (cancelForceTimer) { clearTimeout(cancelForceTimer); cancelForceTimers.delete(operationId); }
       removeSteamStop();
       releaseDisplay();gameGuide?.unbind(id);
       finalizingGame = true;
@@ -2431,10 +2434,14 @@ function registerIpc(): void {
       const operationId = gameOperation.id;
       try { await gameProcess.stop(); }
       catch (error) { gameOperation.status = 'running'; emitSnapshot(); throw error; }
-      const forceTimer = setTimeout(() => {
-        if (gameProcesses.get(operationId) === gameProcess) void gameProcess.forceStop().catch((error) => console.error('Could not force-stop game:', error));
-      }, 8_000);
-      forceTimer.unref();
+      if (gameProcesses.get(operationId) === gameProcess && !cancelForceTimers.has(operationId)) {
+        const forceTimer = setTimeout(() => {
+          cancelForceTimers.delete(operationId);
+          if (gameProcesses.get(operationId) === gameProcess) void gameProcess.forceStop().catch((error) => console.error('Could not force-stop game:', error));
+        }, 8_000);
+        forceTimer.unref();
+        cancelForceTimers.set(operationId, forceTimer);
+      }
     } else if (child) {
       child.kill('SIGINT');
     }
@@ -2982,6 +2989,7 @@ app.on('before-quit', (event) => {
       new Promise<void>((resolve) => setTimeout(resolve, 8_000)),
     ]);
     await Promise.all([...gameProcesses.values()].map((process) => process.forceStop().catch((error) => console.error('Could not force-stop game on exit:', error))));
+    await Promise.allSettled([...gameFinalizations.values()]);
     await Promise.all([...gameInviteBridges.values()].map(bridge=>bridge.stop().catch(()=>{})));
     await Promise.all([...serviceSessions.values()].map((session) => session.stop().catch((error) => console.error('Account service cleanup failed on exit:', error))));
   })().catch((error) => console.error('Launcher shutdown cleanup failed:', error)).finally(async () => {

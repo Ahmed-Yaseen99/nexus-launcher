@@ -71,4 +71,68 @@ describe('game process', () => {
       expect(game.child.signalCode).toBe('SIGKILL');
     } finally { await game.cleanup(); await rm(directory, { recursive: true, force: true }); }
   });
+
+  it('runs stopPrefix during cleanup when stop() triggers an immediate SIGINT exit', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'nexus-game-stop-immediate-'));
+    const marker = path.join(directory, 'prefix-stops');
+    const lines: string[] = [];
+    const game = await spawnGameProcess(process.execPath, ['-e', "process.on('SIGINT',()=>process.exit(130));console.log('READY');setInterval(()=>{},1000)"], {
+      onLine: (line) => lines.push(line),
+    }, { stopPrefix: { command: process.execPath, args: ['-e', 'require("fs").appendFileSync(process.argv[1],"x\\n")', marker] } });
+    try {
+      await ready(() => lines.includes('READY'));
+      await game.stop();
+      expect((await game.result).code).toBe(130);
+      await game.cleanup();
+      expect(await readFile(marker, 'utf8')).toBe('x\n');
+    } finally { await game.cleanup(); await rm(directory, { recursive: true, force: true }); }
+  });
+
+  it('runs stopPrefix during cleanup after an abnormal non-zero exit', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'nexus-game-abnormal-'));
+    const marker = path.join(directory, 'prefix-stops');
+    const game = await spawnGameProcess(process.execPath, ['-e', 'process.exit(3)'], {}, {
+      stopPrefix: { command: process.execPath, args: ['-e', 'require("fs").appendFileSync(process.argv[1],"x\\n")', marker] },
+    });
+    try {
+      expect((await game.result).code).toBe(3);
+      await game.cleanup();
+      expect(await readFile(marker, 'utf8')).toBe('x\n');
+    } finally { await game.cleanup(); await rm(directory, { recursive: true, force: true }); }
+  });
+
+  it('does not run stopPrefix during cleanup after a clean code 0 exit', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'nexus-game-clean-'));
+    const marker = path.join(directory, 'prefix-stops');
+    const game = await spawnGameProcess(process.execPath, ['-e', 'process.exit(0)'], {}, {
+      stopPrefix: { command: process.execPath, args: ['-e', 'require("fs").appendFileSync(process.argv[1],"x\\n")', marker] },
+    });
+    try {
+      expect((await game.result).code).toBe(0);
+      await game.cleanup();
+      await expect(readFile(marker, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally { await game.cleanup(); await rm(directory, { recursive: true, force: true }); }
+  });
+
+  it('treats idle wineserver -k exit code 1 as clean, runs stopPrefix once, and rejects code 2', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'nexus-game-idle-stop-'));
+    const marker = path.join(directory, 'prefix-stops');
+    const lines: string[] = [];
+    const idleGame = await spawnGameProcess(process.execPath, ['-e', "console.log('READY');setInterval(()=>{},1000)"], {
+      onLine: (line) => lines.push(line),
+    }, { stopPrefix: { command: process.execPath, args: ['-e', 'require("fs").appendFileSync(process.argv[1],"x\\n");process.exit(1)', marker] } });
+    try {
+      await ready(() => lines.includes('READY'));
+      await idleGame.forceStop();
+      await idleGame.result;
+      await idleGame.cleanup();
+      expect(await readFile(marker, 'utf8')).toBe('x\n');
+
+      const failingGame = await spawnGameProcess(process.execPath, ['-e', 'setInterval(()=>{},1000)'], {}, {
+        stopPrefix: { command: process.execPath, args: ['-e', 'process.exit(2)'] },
+      });
+      await expect(failingGame.forceStop()).rejects.toThrow("Could not stop the game's Wine prefix");
+      await failingGame.result;
+    } finally { await idleGame.cleanup(); await rm(directory, { recursive: true, force: true }); }
+  });
 });

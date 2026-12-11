@@ -30,6 +30,9 @@ export async function spawnGameProcess(
     outputDrainMs: lifecycle.stopPrefix ? 1_000 : options.outputDrainMs,
   });
   let prefixStop: Promise<void> | undefined;
+  let stopRequested = false;
+  const isIdlePrefixExit = (error: { code?: unknown; killed?: boolean; signal?: NodeJS.Signals | null }) =>
+    !error.killed && !error.signal && error.code === 1;
   const signal = (kind: NodeJS.Signals) => {
     if (grouped && tracked.child.pid) {
       try { process.kill(-tracked.child.pid, kind); }
@@ -51,17 +54,30 @@ export async function spawnGameProcess(
     if (!lifecycle.stopPrefix) { resolve(); return; }
     execFile(lifecycle.stopPrefix.command, lifecycle.stopPrefix.args, {
       env: externalLauncherEnvironment(options.env), timeout: 5_000, maxBuffer: 16_384,
-    }, (error) => error ? reject(new Error(`Could not stop the game's Wine prefix: ${error.message}`)) : resolve());
+    }, (error) => {
+      if (!error || isIdlePrefixExit(error)) { resolve(); return; }
+      reject(new Error(`Could not stop the game's Wine prefix: ${error.message}`));
+    });
   });
+  const cleanup = async () => {
+    const abnormalExit = tracked.child.exitCode !== 0 || tracked.child.signalCode !== null;
+    if (stopRequested || abnormalExit) {
+      try { await stopPrefix(); }
+      finally { await drainGroup(); }
+      return;
+    }
+    await drainGroup();
+  };
   return {
     ...tracked,
-    stop: async () => { signal('SIGINT'); },
+    stop: async () => { stopRequested = true; signal('SIGINT'); },
     forceStop: async () => {
+      stopRequested = true;
       // Wine services detach from the launch process group. Stop only the
       // managed game prefix, never the user's default/global wineserver.
       try { await stopPrefix(); }
       finally { await drainGroup(); }
     },
-    cleanup: drainGroup,
+    cleanup,
   };
 }
