@@ -741,6 +741,74 @@ exit 0
     await prepareProtonRunner(wine, compat, path.join(root, 'steam'));
     expect(await readlink(prefixDll)).toBe(currentDll);
   });
+
+  it('rebases matching symlinks and removes stale foreign-family DLL symlinks across managed families', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'xodus-nexus-proton-cross-family-'));
+    created.push(root);
+    const previousRuntime = path.join(root, 'variants', 'nexus-cachyos', 'releases', 'build-a');
+    const currentRuntime = path.join(root, 'variants', 'nexus', 'releases', 'build-b');
+    const wine = path.join(currentRuntime, 'files', 'bin', 'wine');
+    const proton = path.join(currentRuntime, 'proton');
+    const previousShared = path.join(previousRuntime, 'files', 'lib', 'wine', 'x86_64-windows', 'xgameruntime.dll');
+    const currentShared = path.join(currentRuntime, 'files', 'lib', 'wine', 'x86_64-windows', 'xgameruntime.dll');
+    const cachyOnlyWayland = path.join(previousRuntime, 'files', 'lib', 'wine', 'x86_64-windows', 'winewayland.drv');
+    const cachyOnlyIcu = path.join(previousRuntime, 'files', 'lib', 'wine', 'x86_64-windows', 'icuin.dll');
+    const externalTarget = path.join(root, 'external', 'custom.dll');
+    const compat = path.join(root, 'compat');
+    const system32 = path.join(compat, 'pfx', 'drive_c', 'windows', 'system32');
+    const userSaves = path.join(compat, 'pfx', 'drive_c', 'users', 'steamuser', 'AppData');
+    const dosdevices = path.join(compat, 'pfx', 'dosdevices');
+
+    await mkdir(path.dirname(wine), { recursive: true });
+    await mkdir(path.join(currentRuntime, 'files', 'share', 'default_pfx'), { recursive: true });
+    await mkdir(path.dirname(previousShared), { recursive: true });
+    await mkdir(path.dirname(currentShared), { recursive: true });
+    await mkdir(path.dirname(externalTarget), { recursive: true });
+    await mkdir(system32, { recursive: true });
+    await mkdir(userSaves, { recursive: true });
+    await mkdir(dosdevices, { recursive: true });
+    await writeFile(wine, '#!/bin/sh\nexit 0\n');
+    await chmod(wine, 0o700);
+    await writeFile(proton, '#!/bin/sh\nexit 0\n');
+    await chmod(proton, 0o700);
+    await writeFile(previousShared, 'old');
+    await writeFile(currentShared, 'new');
+    await writeFile(cachyOnlyWayland, 'cachy-wayland');
+    await writeFile(cachyOnlyIcu, 'cachy-icu');
+    await writeFile(externalTarget, 'custom');
+
+    const sharedLink = path.join(system32, 'xgameruntime.dll');
+    const waylandLink = path.join(system32, 'winewayland.drv');
+    const icuLink = path.join(system32, 'icuin.dll');
+    const externalLink = path.join(system32, 'custom.dll');
+    const sameFamilyMissingLink = path.join(system32, 'same-family-only.dll');
+    const userDataForeignLink = path.join(userSaves, 'kept-user-link.dll');
+    const dosDriveLink = path.join(dosdevices, 'd:');
+    const sameFamilyOld = path.join(root, 'variants', 'nexus', 'releases', 'build-prev', 'files', 'lib', 'wine', 'x86_64-windows', 'same-family-only.dll');
+    await mkdir(path.dirname(sameFamilyOld), { recursive: true });
+    await writeFile(sameFamilyOld, 'same-family-only');
+
+    await symlink(previousShared, sharedLink);
+    await symlink(cachyOnlyWayland, waylandLink);
+    await symlink(cachyOnlyIcu, icuLink);
+    await symlink(externalTarget, externalLink);
+    await symlink(sameFamilyOld, sameFamilyMissingLink);
+    await symlink(cachyOnlyIcu, userDataForeignLink);
+    await symlink('/mnt/games', dosDriveLink);
+    for (const dll of ['libvkd3d-utils-1.dll', 'dxgi.dll', 'd3d12.dll']) {
+      await writeFile(path.join(system32, dll), 'ready');
+    }
+
+    await prepareProtonRunner(wine, compat, path.join(root, 'steam'));
+
+    expect(await readlink(sharedLink)).toBe(currentShared);
+    await expect(readlink(waylandLink)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(readlink(icuLink)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await readlink(externalLink)).toBe(externalTarget);
+    expect(await readlink(sameFamilyMissingLink)).toBe(sameFamilyOld);
+    expect(await readlink(userDataForeignLink)).toBe(cachyOnlyIcu);
+    expect(await readlink(dosDriveLink)).toBe('/mnt/games');
+  });
 });
 
 describe('syncPrefixUserLocale', () => {

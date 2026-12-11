@@ -10,6 +10,7 @@ import { windowsGameLocale } from '../shared/game-language.js';
 import { prepareShaderCache } from './shader-cache.js';
 import { DEFAULT_SHADER_CACHE_GIB, shaderCacheLimits } from '../shared/shader-cache.js';
 import { layoutOfWine, protonRootOf, type ProtonLayout } from './proton-layout.js';
+import { runtimeFamilies, type RuntimeFamily } from '../shared/runtime-selection.js';
 
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'"'"'`)}'`;
@@ -187,8 +188,48 @@ async function missingPrefixFiles(compatibilityDataPath: string, layout: ProtonL
   return missing;
 }
 
-async function rebaseRuntimeSymlinks(prefix: string, protonRoot: string): Promise<number> {
+function isStrictDescendant(parent: string, child: string): boolean {
+  const relative = path.relative(parent, child);
+  return Boolean(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+interface ManagedRuntimeSymlink {
+  subpath: string[];
+  crossFamily: boolean;
+}
+
+function managedRuntimeSymlinkTarget(target: string, protonRoot: string): ManagedRuntimeSymlink | undefined {
   const releasesRoot = path.dirname(protonRoot);
+  if (isStrictDescendant(releasesRoot, target)) {
+    const components = path.relative(releasesRoot, target).split(path.sep);
+    if (components.length >= 3 && components[1] === 'files') {
+      return { subpath: components.slice(2), crossFamily: false };
+    }
+  }
+
+  if (path.basename(releasesRoot) !== 'releases') return undefined;
+  const familyDir = path.dirname(releasesRoot);
+  const activeFamily = path.basename(familyDir);
+  const variantsRoot = path.dirname(familyDir);
+  if (path.basename(variantsRoot) !== 'variants' || !runtimeFamilies.includes(activeFamily as RuntimeFamily)) return undefined;
+  if (!isStrictDescendant(variantsRoot, target)) return undefined;
+
+  const components = path.relative(variantsRoot, target).split(path.sep);
+  if (
+    components.length >= 5
+    && runtimeFamilies.includes(components[0] as RuntimeFamily)
+    && components[0] !== activeFamily
+    && components[1] === 'releases'
+    && Boolean(components[2])
+    && components[3] === 'files'
+  ) {
+    return { subpath: components.slice(4), crossFamily: true };
+  }
+  return undefined;
+}
+
+async function rebaseRuntimeSymlinks(prefix: string, protonRoot: string): Promise<number> {
+  const windowsDir = path.join(prefix, 'drive_c', 'windows');
   const currentFiles = path.join(protonRoot, 'files');
   let updated = 0;
   let serial = 0;
@@ -211,15 +252,20 @@ async function rebaseRuntimeSymlinks(prefix: string, protonRoot: string): Promis
 
       const target = await fs.readlink(entryPath);
       if (!path.isAbsolute(target)) continue;
-      const relative = path.relative(releasesRoot, target);
-      if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) continue;
-      const components = relative.split(path.sep);
-      if (components.length < 3 || components[1] !== 'files') continue;
+      const match = managedRuntimeSymlinkTarget(target, protonRoot);
+      if (!match) continue;
 
-      const replacement = path.join(currentFiles, ...components.slice(2));
+      const replacement = path.join(currentFiles, ...match.subpath);
       if (replacement === target) continue;
-      try { await fs.access(replacement, constants.R_OK); }
-      catch { continue; }
+      try {
+        await fs.access(replacement, constants.R_OK);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT' && match.crossFamily && isStrictDescendant(windowsDir, entryPath)) {
+          await fs.unlink(entryPath);
+          updated += 1;
+        }
+        continue;
+      }
 
       const temporary = `${entryPath}.xodus-runtime-${process.pid}-${serial++}`;
       try {
